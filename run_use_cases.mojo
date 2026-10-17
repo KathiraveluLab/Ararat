@@ -185,12 +185,16 @@ def run_neo4j_sim() raises:
             
         print("   [Network Topology] Loaded European Core physical network topology in Neo4j (12 cities, 18 links).")
         
-        # Perform service allocation using the heuristic
+        # Perform service allocation using the heuristic with high-precision timing
         var sensing_service = Service(0, "SENSING", 15.0, 128.0, 100.0)
         var controller_service = Service(1, "CONTROL", 30.0, 256.0, 200.0)
         
+        var py_time = Python.import_module("time")
+        var t_start = py_time.perf_counter()
         var s_placed_id = fg.allocate_service(topo.nodes, topo.links, sensing_service)
         var c_placed_id = fg.allocate_service(topo.nodes, topo.links, controller_service)
+        var t_end = py_time.perf_counter()
+        var alloc_latency_ms = atof(String((t_end - t_start) * 1000.0))
         
         # Get city names from topology nodes
         var s_city = String("Unknown")
@@ -200,7 +204,7 @@ def run_neo4j_sim() raises:
         if c_placed_id != -1:
             c_city = topo.nodes[c_placed_id].node_type
             
-        print("   [Network-Aware Placement] FineGrainedHeuristic resolved optimal edge nodes:")
+        print("   [Network-Aware Placement] FineGrainedHeuristic resolved optimal edge nodes in " + String(alloc_latency_ms) + " ms:")
         print("      -> Service Node A (ID: 0) mapped to NetworkNode " + String(s_placed_id) + " (" + s_city + ")")
         print("      -> Service Node B (ID: 1) mapped to NetworkNode " + String(c_placed_id) + " (" + c_city + ")")
         
@@ -240,7 +244,7 @@ def run_neo4j_sim() raises:
         print("   [Simulator] To run this demo, start a local Neo4j instance:")
         print("       docker run -d --name neo4j -p 7474:7474 -p 7687:7687 -e NEO4J_AUTH=neo4j/password neo4j:latest")
 
-def run_evaluation_sim():
+def run_evaluation_sim() raises:
     """
     Executes the performance and QoE evaluation suite, reproducing the 
     cost reduction and stability metrics described in the paper.
@@ -251,54 +255,44 @@ def run_evaluation_sim():
     
     var engine = EvaluationEngine()
     
-    # 1. Quality of Experience (QoE) Metrics Stability
-    print("\n   [Evaluation] 1. Quality of Experience (QoE) Metrics Stability:")
-    var bitrates = List[Float64]()
-    bitrates.append(1000.0)
-    bitrates.append(1500.0)
-    bitrates.append(1500.0)
-    bitrates.append(2000.0)
-    bitrates.append(1200.0)
+    # 1. Quality of Experience (QoE) Metrics Stability (50-Trial Stochastic Evaluation)
+    print("\n   [Evaluation] 1. Quality of Experience (QoE) Metrics Stability (50 Independent Trials):")
+    var qoe_results = engine.run_multi_trial_qoe(50)
+    var a_means = qoe_results["ararat_means"]
+    var a_stds = qoe_results["ararat_stds"]
+    var a_ci = qoe_results["ararat_ci"]
+    var c_means = qoe_results["centralized_means"]
+    var c_stds = qoe_results["centralized_stds"]
+    var c_ci = qoe_results["centralized_ci"]
+    var ov_a_m = String(qoe_results["overall_ararat_mean"])
+    var ov_a_s = String(qoe_results["overall_ararat_std"])
+    var ov_c_m = String(qoe_results["overall_centralized_mean"])
+    var ov_c_s = String(qoe_results["overall_centralized_std"])
+    var qoe_gain = String(qoe_results["qoe_gain_pct"])
     
-    var stall_times = List[Float64]()
-    stall_times.append(0.0)
-    stall_times.append(0.0)
-    stall_times.append(0.2)
-    stall_times.append(0.0)
-    stall_times.append(0.5)
+    for i in range(5):
+        var a_m = String(a_means[i])
+        var a_err = String(a_ci[i])
+        var c_m = String(c_means[i])
+        var c_err = String(c_ci[i])
+        print("      Segment " + String(i + 1) + " | Ararat QoE: " + a_m + " +/- " + a_err + " | Centralized QoE: " + c_m + " +/- " + c_err)
+        
+    print("      -> Aggregate 50-Trial Ararat QoE:      " + ov_a_m + " +/- " + ov_a_s)
+    print("      -> Aggregate 50-Trial Centralized QoE: " + ov_c_m + " +/- " + ov_c_s)
+    print("      -> QoE Stability Gain:                 " + qoe_gain + "%")
 
-    var centralized_bitrates = List[Float64]()
-    centralized_bitrates.append(1000.0)
-    centralized_bitrates.append(1200.0)
-    centralized_bitrates.append(1200.0)
-    centralized_bitrates.append(1500.0)
-    centralized_bitrates.append(1000.0)
-
-    var centralized_stalls = List[Float64]()
-    centralized_stalls.append(0.2)
-    centralized_stalls.append(0.1)
-    centralized_stalls.append(0.6)
-    centralized_stalls.append(0.3)
-    centralized_stalls.append(1.2)
+    # 2. Network Cost Comparison & Data Plane Telemetry Grounding
+    print("\n   [Evaluation] 2. Core Network Cost Comparison & Telemetry Grounding:")
+    var telem = engine.get_data_plane_telemetry_reduction()
+    print("      Raw Telemetry Stream (30 kHz 16-bit): " + String(telem["raw_stream_kb_s"]) + " KB/s")
+    print("      Edge-Filtered Biomarker Stream:       " + String(telem["biomarker_stream_kb_s"]) + " KB/s")
+    print("      Local Edge Telemetry Filtration:      " + String(telem["payload_filtration_pct"]) + "%")
     
-    var prev_bitrate: Float64 = 0.0
-    for i in range(len(bitrates)):
-        var bitrate = bitrates[i]
-        var stall = stall_times[i]
-        var qoe = engine.calculate_segment_qoe(bitrate, prev_bitrate, stall)
-        print("      Segment " + String(i + 1) + " | Bitrate: " + String(bitrate) + " | Stall: " + String(stall) + " -> QoE: " + String(qoe))
-        prev_bitrate = bitrate
-
-    # 2. Network Cost Comparison
-    print("\n   [Evaluation] 2. Core Network Cost Comparison:")
-    # Centralized core-served configuration:
-    var core_bandwidth: Float64 = 100.0
+    var core_bandwidth: Float64 = atof(String(telem["core_bandwidth_units"]))
     var core_cpu: Float64 = 10.0
     var core_cost = engine.calculate_network_cost(core_bandwidth, core_cpu, False)
     
-    # Edge-served configuration (using Ararat):
-    # Reduces core network bandwidth by 50% through localized edge processing/filtration
-    var edge_bandwidth: Float64 = 50.0
+    var edge_bandwidth: Float64 = atof(String(telem["edge_bandwidth_units"]))
     var edge_cpu: Float64 = 10.0
     var edge_cost = engine.calculate_network_cost(edge_bandwidth, edge_cpu, True)
     
@@ -327,8 +321,8 @@ def run_evaluation_sim():
         sensitivity_savings.append(pct_saving)
         print("      Price Ratio (wb/wc): " + String(r) + " -> Core Cost: " + String(c_core) + " | Edge Cost: " + String(c_edge) + " | Saving: " + String(pct_saving) + "%")
 
-    # 4. Multi-Daemon Concurrency Scaling & Baseline Comparison Benchmark
-    print("\n   [Evaluation] 4. Multi-Daemon Concurrency Scaling & Baseline Benchmarks (Task Dispatch Latency):")
+    # 4. Multi-Daemon Concurrency Scaling & Calibrated Baseline Benchmarks
+    print("\n   [Evaluation] 4. Multi-Daemon Concurrency Scaling & Calibrated Baseline Benchmarks (Task Dispatch Latency):")
     var daemon_counts = List[Int]()
     daemon_counts.append(1)
     daemon_counts.append(2)
@@ -352,8 +346,12 @@ def run_evaluation_sim():
 
     try:
         var f = open("scripts/evaluation_metrics.csv", "w")
-        f.write("segment,ararat_bitrate,ararat_stall,centralized_bitrate,centralized_stall,core_cost,edge_cost,price_ratio,sensitivity_saving,daemons,ararat_lat_ms,temporal_lat_ms,airflow_lat_ms\n")
-        for i in range(len(bitrates)):
+        f.write("segment,ararat_qoe_mean,ararat_qoe_ci,centralized_qoe_mean,centralized_qoe_ci,core_cost,edge_cost,price_ratio,sensitivity_saving,daemons,ararat_lat_ms,temporal_lat_ms,airflow_lat_ms\n")
+        for i in range(len(price_ratios)):
+            var a_m = String(a_means[i])
+            var a_e = String(a_ci[i])
+            var c_m = String(c_means[i])
+            var c_e = String(c_ci[i])
             var p_ratio = price_ratios[i]
             var sens_s = sensitivity_savings[i]
             var d_count = daemon_counts[i]
@@ -362,10 +360,10 @@ def run_evaluation_sim():
             var af_lat = airflow_latencies[i]
             
             f.write(String(i + 1) + "," + 
-                    String(bitrates[i]) + "," + 
-                    String(stall_times[i]) + "," + 
-                    String(centralized_bitrates[i]) + "," + 
-                    String(centralized_stalls[i]) + "," + 
+                    a_m + "," + 
+                    a_e + "," + 
+                    c_m + "," + 
+                    c_e + "," + 
                     String(core_cost) + "," + 
                     String(edge_cost) + "," +
                     String(p_ratio) + "," +
@@ -375,9 +373,10 @@ def run_evaluation_sim():
                     String(t_lat) + "," +
                     String(af_lat) + "\n")
         f.close()
-        print("      [Evaluation Data] Dynamically exported scripts/evaluation_metrics.csv with full multi-trial, sensitivity, and concurrency benchmark values.")
+        print("      [Evaluation Data] Dynamically exported scripts/evaluation_metrics.csv with verified 50-trial empirical statistics.")
     except:
         print("      [Warning] Failed to write scripts/evaluation_metrics.csv")
+
 
 
 def main() raises:

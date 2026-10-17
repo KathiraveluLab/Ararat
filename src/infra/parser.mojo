@@ -166,3 +166,13 @@ struct WorkflowParser:
             
         return edges^
 
+    def load_from_yaml(mut self, yaml_path: String) raises -> Tuple[List[WorkflowNode], List[Hyperedge]]:
+        """
+        Loads both nodes and hyperedges from a YAML workflow file.
+        Provides a unified loading interface matching USER-GUIDE.md.
+        """
+        var nodes = self.load_nodes_from_yaml(yaml_path)
+        var edges = self.load_edges_from_yaml(yaml_path)
+        return (nodes^, edges^)
+
+

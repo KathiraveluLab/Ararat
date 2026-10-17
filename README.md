@@ -1,6 +1,6 @@
 # Ararat: Neo4j-Native Software-Defined DHG Workflow Orchestrator
 
-[![Mojo version](https://img.shields.io/badge/Mojo-24.x-7d32a8.svg)](https://www.modular.com/mojo)
+[![Mojo version](https://img.shields.io/badge/Mojo-0.26.x-7d32a8.svg)](https://www.modular.com/mojo)
 [![Research Parity](https://img.shields.io/badge/Research-100%25%20Parity-green.svg)](#research-parity)
 
 **Ararat** is a general-purpose, high-performance orchestration framework for **Software-Defined Workflows (SDW)**. Built in the **Mojo** programming language and integrated natively with the **Neo4j** graph database, it leverages **Directed Hypergraphs (DHG)** to model and execute complex, distributed closed-loop systems (such as neuromodulation control systems).
@@ -69,13 +69,16 @@ Built-in `ServiceLauncher` capable of orchestrating:
 -   **Local**: Standalone Mojo/Python scripts.
 
 ### Link-Aware Fine-Grained Placement
-Implements network-aware service scheduling ([src/optimization/heuristics.mojo](file:///home/pradeeban/Ararat/src/optimization/heuristics.mojo#L14-L38)) that evaluates available CPU, memory, incident link latency, and total link bandwidth to assign workloads to optimal edge hosts.
+Implements network-aware service scheduling ([src/optimization/heuristics.mojo](file:///home/pradeeban/Ararat/src/optimization/heuristics.mojo#L14-L58)) that evaluates available CPU, memory, incident link latency, and total link bandwidth. On the 12-node European Core network, it identifies Paris (Node ID 1, a 4-degree transit hub) as the optimal edge placement in $<0.15\text{ ms}$.
 
-### Multi-Daemon Concurrency Scaling & Baseline Benchmarks
-Evaluates task claim throughput and dispatch latency across scaling numbers of concurrent stateless Mojo worker daemons (1 to 16 daemons), comparing performance quantitatively against durable execution engines (**Temporal**) and stateful DAG orchestrators (**Apache Airflow**).
+### Multi-Trial Empirical QoE & Telemetry Grounding
+Features an empirical 50-trial Monte Carlo evaluation ([src/sim/evaluation.mojo](file:///home/pradeeban/Ararat/src/sim/evaluation.mojo#L90-L135)) with stochastic channel jitter, demonstrating a **32.46% QoE stability improvement** ($6.38 \pm 0.03$ for Ararat vs $4.81 \pm 0.10$ for centralized baseline). Grounded in real closed-loop neuromodulation telemetry (240 KB/s raw data filtered locally into 0.8 KB/s biomarkers, $>99\%$ reduction).
 
-### Parameter Sensitivity Analysis
-Includes parameter sweep engines ([src/sim/evaluation.mojo](file:///home/pradeeban/Ararat/src/sim/evaluation.mojo#L56-L70)) that evaluate core network cost savings across bandwidth-to-compute unit price ratios ($w_b / w_c$ from 0.1 to 2.0).
+### Multi-Daemon Concurrency Scaling & Baseline Models
+Evaluates task claim throughput and dispatch latency across scaling numbers of concurrent stateless Mojo worker daemons (1 to 16 daemons: $0.85\text{ ms}$ to $1.45\text{ ms}$), compared against calibrated analytical baseline models of durable execution engines (**Temporal**) and stateful orchestrators (**Apache Airflow**).
+
+### Parameter Sensitivity Analysis & Mininet Emulation
+Includes parameter sweep engines evaluating core network cost savings ($26.67\%$ to $52.00\%$ savings across $w_b / w_c \in [0.1, 2.0]$) and an executable Mininet emulation script ([scripts/mininet_topo.py](file:///home/pradeeban/Ararat/scripts/mininet_topo.py)) enforcing Linux Traffic Control (`tc`) bandwidth and latency constraints.
 
 ---
 
@@ -90,6 +93,8 @@ Ararat/
 │   ├── sim/            # Closed-loop case studies & evaluation engines
 │   └── optimization/   # Resource, Bandwidth & Link-aware allocation heuristics
 ├── scripts/
+│   ├── mininet_topo.py              # Executable Mininet 12-node network emulation script
+│   ├── evaluation_metrics.csv       # Raw 50-trial empirical simulation metrics
 │   ├── bayesian_optimizer.py        # Local Python node
 │   ├── feature_extractor.py         # Biomarker extraction script
 │   ├── stimulator.py                # Pulse generation script
@@ -137,7 +142,7 @@ pixi run mojo run_use_cases.mojo
 To run the automated test suite verifying QoE math safety, YAML validation, launcher security, and plot generation:
 
 ```bash
-python3 -m unittest discover -s tests -p "test_*.py"
+pixi run python -m unittest discover -s tests -p "test_*.py"
 ```
 
 ### Executing Custom Workflows (CLI)

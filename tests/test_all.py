@@ -123,5 +123,12 @@ class TestPlotGeneration(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertTrue(os.path.exists("scripts/evaluation_results.pdf"))
 
+    def test_mininet_dry_run(self):
+        import subprocess
+        result = subprocess.run([sys.executable, "scripts/mininet_topo.py", "--dry-run"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("European Core Network Topology Emulation", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
