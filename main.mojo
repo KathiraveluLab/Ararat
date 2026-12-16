@@ -9,7 +9,7 @@ def run_workflow(yaml_path: String, iterations: Int = 5, backend: String = "memo
     """
     Utility function to load and execute a user-developed workflow safely.
     Supports both the in-memory orchestrator ('memory') and the Neo4j graph state machine ('neo4j').
-    Returns False if a node failed (reported by the in-memory backend only).
+    Returns False if a node failed.
     """
     var os = Python.import_module("os")
 
@@ -32,8 +32,9 @@ def run_workflow(yaml_path: String, iterations: Int = 5, backend: String = "memo
         for _ in range(iterations):
             if not neo.run_orchestration_loop("cli-worker"):
                 break
+        var succeeded = neo.report_failed_nodes()
         neo.close()
-        return True
+        return succeeded
 
     var parser = WorkflowParser()
     var orchestrator = AraratOrchestrator()
