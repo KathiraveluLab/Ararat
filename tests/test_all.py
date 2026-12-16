@@ -15,6 +15,8 @@ import sys
 import tempfile
 import threading
 import unittest
+import contextlib
+import io
 import urllib.error
 import urllib.request
 
@@ -288,9 +290,12 @@ class TestNorthboundDatabaseUnavailable(unittest.TestCase):
                 ("/policy", {"policy": "CARBON_AWARE"}),
             ):
                 with self.subTest(code=code, path=path, payload=payload):
-                    status, body = self._request(path, payload)
+                    log = io.StringIO()
+                    with contextlib.redirect_stderr(log):
+                        status, body = self._request(path, payload)
                     self.assertEqual(status, 503)
-                    self.assertEqual(body, {"error": "Database unavailable"})
+                    self.assertEqual(body, {"error": "Cannot access database"})
+                    self.assertIn(code, log.getvalue())
 
 
 class TestDomainScriptsAndJsonPipeline(unittest.TestCase):

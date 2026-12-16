@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import json
 import os
+import sys
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -366,16 +367,23 @@ def make_handler(driver, api_token=None):
         def _reply_or_503(self, handle):
             from neo4j.exceptions import AuthError, ClientError, ServiceUnavailable, SessionExpired
 
-            unavailable = {"error": "Database unavailable"}
             try:
                 handle()
-            except (ServiceUnavailable, SessionExpired, AuthError):
-                self._send_json(503, unavailable)
+            except (ServiceUnavailable, SessionExpired) as exc:
+                self._send_503("Database unavailable", exc)
+            except AuthError as exc:
+                self._send_503("Cannot access database", exc)
             except ClientError as exc:
                 # Neo4j sends this after repeated wrong passwords. Other client errors are not outages.
                 if exc.code != "Neo.ClientError.Security.AuthenticationRateLimit":
                     raise
-                self._send_json(503, unavailable)
+                self._send_503("Cannot access database", exc)
+
+        def _send_503(self, message, exc):
+            # The caller gets a short message; the reason goes to the server log only.
+            reason = getattr(exc, "code", None) or exc
+            print(f"[Northbound API] {message}: {type(exc).__name__}: {reason}", file=sys.stderr, flush=True)
+            self._send_json(503, {"error": message})
 
         def _handle_health(self):
             body = {"status": "ok", "database": "ok", "auth_enabled": bool(api_token)}
