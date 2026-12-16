@@ -183,6 +183,19 @@ class TestWorkflowParserValidation(unittest.TestCase):
         )
         self.assertNotEqual(rc_empty_dst, 0)
 
+    def test_unknown_backend_is_rejected(self):
+        mojo_bin = shutil.which("mojo")
+        if mojo_bin is None:
+            self.skipTest("mojo binary not installed in host environment")
+        for args in (["--backend", "neo4jj"], ["--backend", "Neo4j"], ["--backend"]):
+            with self.subTest(args=args):
+                res = subprocess.run(
+                    [mojo_bin, "main.mojo", "workflows/multisource_fusion.yaml", "--iterations", "1"] + args,
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("Backend must be 'memory' or 'neo4j'", res.stdout + res.stderr)
+
 
 class TestRunFailureStatus(unittest.TestCase):
     def setUp(self):
