@@ -5,10 +5,11 @@ from src.controller.neo4j_orchestrator import Neo4jOrchestrator
 from src.infra.parser import WorkflowParser
 
 
-def run_workflow(yaml_path: String, iterations: Int = 5, backend: String = "memory", place_topology: Bool = False) raises:
+def run_workflow(yaml_path: String, iterations: Int = 5, backend: String = "memory", place_topology: Bool = False) raises -> Bool:
     """
     Utility function to load and execute a user-developed workflow safely.
     Supports both the in-memory orchestrator ('memory') and the Neo4j graph state machine ('neo4j').
+    Returns False if a node failed (reported by the in-memory backend only).
     """
     var os = Python.import_module("os")
 
@@ -32,7 +33,7 @@ def run_workflow(yaml_path: String, iterations: Int = 5, backend: String = "memo
             if not neo.run_orchestration_loop("cli-worker"):
                 break
         neo.close()
-        return
+        return True
 
     var parser = WorkflowParser()
     var orchestrator = AraratOrchestrator()
@@ -41,7 +42,7 @@ def run_workflow(yaml_path: String, iterations: Int = 5, backend: String = "memo
     var edges = parser.load_edges_from_yaml(yaml_path)
 
     orchestrator.initialize_workflow(nodes^, edges^)
-    orchestrator.run_simulation(iterations)
+    return orchestrator.run_simulation(iterations)
 
 
 def main() raises:
@@ -79,4 +80,5 @@ def main() raises:
         else:
             idx += 1
 
-    run_workflow(yaml_path, iterations, backend, place_topology)
+    if not run_workflow(yaml_path, iterations, backend, place_topology):
+        raise Error("[Ararat Framework] Workflow run failed: one or more nodes did not complete.")
