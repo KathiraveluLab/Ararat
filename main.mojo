@@ -19,6 +19,9 @@ def run_workflow(yaml_path: String, iterations: Int = 5, backend: String = "memo
     if not os.path.exists(yaml_path):
         raise Error("[Error] Specified workflow file does not exist: " + yaml_path)
 
+    if backend != "memory" and backend != "neo4j":
+        raise Error("[Configuration Error] Backend must be 'memory' or 'neo4j'.")
+
     print("[Ararat Framework] Initializing workflow execution (backend=" + backend + ")...")
 
     if backend == "neo4j":
@@ -75,6 +78,8 @@ def main() raises:
         elif args[idx] == "--backend" and idx + 1 < len(args):
             backend = args[idx + 1]
             idx += 2
+        elif args[idx] == "--backend":
+            raise Error("[Configuration Error] Backend must be 'memory' or 'neo4j'.")
         elif args[idx] == "--place":
             place_topology = True
             idx += 1
