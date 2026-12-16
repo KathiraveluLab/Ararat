@@ -170,15 +170,14 @@ def validate_hotswap_payload(payload, valid_node_ids=None):
     return True, None
 
 
-def detect_feedback_edges(edges):
+def _find_back_edges(edges, feedback):
     """
-    Returns the ids of the hyperedges that close a loop.
-    An explicit 'is_feedback' value is respected; otherwise back-edges are found with DFS,
-    starting from nodes with no incoming edges, then from the lowest unvisited node id.
-    Must stay consistent with detect_feedback_edges in src/controller/neo4j_orchestrator.mojo.
+    Runs one DFS over the workflow, ignoring the edges already in 'feedback'.
+    Returns (back_edges, replacements): the unflagged edges that close a loop, and the edges to
+    use instead when a loop closes on an edge marked is_feedback=False.
+    Uses a stack instead of recursion so long workflows do not hit the recursion limit.
     """
     WHITE, GREY, BLACK = 0, 1, 2  # unvisited, on current path, done
-    feedback = {e["id"] for e in edges if e.get("is_feedback") is True}
     neighbours = {}
     in_degree = {}
     for e in edges:
@@ -192,29 +191,69 @@ def detect_feedback_edges(edges):
             for d in e["destinations"]:
                 neighbours[s].append((d, e))
                 in_degree[d] += 1
-    state = {n: WHITE for n in neighbours}
 
-    def visit(node):
-        state[node] = GREY
-        for nxt, e in neighbours[node]:
-            if state[nxt] == GREY:
-                if e.get("is_feedback") is None:
-                    feedback.add(e["id"])
-            elif state[nxt] == WHITE:
-                visit(nxt)
-        state[node] = BLACK
+    state = {n: WHITE for n in neighbours}
+    back_edges = set()
+    replacements = set()
+
+    def replace_false_edge(loop):
+        """Picks the nearest unflagged edge, walking back along the loop."""
+        if any(e["id"] in replacements for e in loop):
+            return
+        for e in reversed(loop):
+            if e.get("is_feedback") is None:
+                replacements.add(e["id"])
+                return
+        raise ValueError("A loop has 'is_feedback' set to false on every edge, so it can never start.")
 
     entries = sorted(n for n in in_degree if in_degree[n] == 0)
-    for node in entries + sorted(state):
-        if state[node] == WHITE:
-            visit(node)
-    return feedback
+    for start in entries + sorted(state):
+        if state[start] != WHITE:
+            continue
+        state[start] = GREY
+        path = [start]  # nodes on the current path
+        path_edges = []  # path_edges[k] leads from path[k] to path[k + 1]
+        arrows = [iter(neighbours[start])]  # arrows still to check for each node on the path
+        while path:
+            nxt, e = next(arrows[-1], (None, None))
+            if e is None:  # every arrow of this node is checked
+                state[path.pop()] = BLACK
+                arrows.pop()
+                if path_edges:
+                    path_edges.pop()
+            elif state[nxt] == GREY:
+                if e.get("is_feedback") is None:
+                    back_edges.add(e["id"])
+                else:
+                    replace_false_edge(path_edges[path.index(nxt):])
+            elif state[nxt] == WHITE:
+                state[nxt] = GREY
+                path.append(nxt)
+                path_edges.append(e)
+                arrows.append(iter(neighbours[nxt]))
+    return back_edges, replacements
+
+
+def detect_feedback_edges(edges):
+    """
+    Returns the ids of the hyperedges that close a loop.
+    An explicit 'is_feedback' value is respected; otherwise back-edges are found with DFS,
+    starting from nodes with no incoming edges, then from the lowest unvisited node id.
+    Must stay consistent with detect_feedback_edges in src/controller/neo4j_orchestrator.mojo.
+    """
+    feedback = {e["id"] for e in edges if e.get("is_feedback") is True}
+    while True:
+        back_edges, replacements = _find_back_edges(edges, feedback)
+        if not replacements:
+            return feedback | back_edges
+        feedback |= replacements
 
 
 def apply_hotswap_neo4j(driver, edges):
     """
     Atomically replaces :Hyperedge vertices and :OUTFLOW/:INFLOW relationships in Neo4j.
     """
+    feedback_ids = detect_feedback_edges(edges)
     t0 = time.perf_counter_ns()
     with driver.session() as session:
         tx = session.begin_transaction()
@@ -234,7 +273,6 @@ def apply_hotswap_neo4j(driver, edges):
                     tx.rollback()
                     raise ValueError(f"Edge at index {idx} references unknown destination node ID: {d}.")
         tx.run("MATCH (e:Hyperedge) DETACH DELETE e")
-        feedback_ids = detect_feedback_edges(edges)
         for edge in edges:
             if "sources" in edge and edge["sources"] is not None:
                 sources = [int(s) for s in edge["sources"]]
@@ -417,6 +455,7 @@ def make_handler(driver, api_token=None):
                     edges = [dict(r) for r in session.run(
                         "MATCH (s:ServiceNode)-[:OUTFLOW]->(e:Hyperedge)-[:INFLOW]->(d:ServiceNode) "
                         "RETURN e.id AS id, e.label AS label, e.status AS status, e.is_blocking AS is_blocking, "
+                        "coalesce(e.is_feedback, false) AS is_feedback, "
                         "collect(DISTINCT s.id) AS sources, min(s.id) AS source, "
                         "collect(DISTINCT d.id) AS destinations ORDER BY e.id"
                     )]

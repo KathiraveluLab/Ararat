@@ -562,7 +562,10 @@ class TestFeedbackEdgeDetection(unittest.TestCase):
         ("non_monotonic_loop", [(1, [0], [2], None), (2, [2], [1], None), (3, [1], [0], None)], [3]),
         ("loop_after_entry_node", [(1, [5], [3], None), (2, [3], [1], None), (3, [1], [3], None)], [3]),
         ("explicit_flag_wins", [(1, [1], [0], None), (2, [0], [1], True)], [2]),
-        ("explicit_false_respected", [(1, [0], [1], None), (2, [1], [0], False)], []),
+        ("explicit_false_uses_other_edge", [(1, [0], [1], None), (2, [1], [0], False)], [1]),
+        ("explicit_false_swapped_ids", [(1, [1], [0], None), (2, [0], [1], False)], [1]),
+        ("explicit_false_three_nodes", [(1, [0], [1], False), (2, [1], [2], None), (3, [2], [0], False)], [2]),
+        ("explicit_false_no_loop", [(1, [1], [0], False)], []),
         ("self_loop", [(1, [0], [0], None)], [1]),
     ]
 
@@ -606,6 +609,23 @@ class TestFeedbackEdgeDetection(unittest.TestCase):
         for name, _, expected in self.CASES:
             with self.subTest(name):
                 self.assertIn(f"{name}:" + "".join(f"{i}," for i in expected) + "\n", res.stdout)
+
+    def test_long_workflows_do_not_hit_recursion_limit(self):
+        from scripts.northbound_api import detect_feedback_edges
+        size = 5000
+        chain = [{"id": i, "sources": [i], "destinations": [i + 1]} for i in range(size)]
+        self.assertEqual(detect_feedback_edges(chain), set())
+        ring = chain[:-1] + [{"id": size - 1, "sources": [size - 1], "destinations": [0]}]
+        self.assertEqual(detect_feedback_edges(ring), {size - 1})
+
+    def test_loop_with_every_edge_false_is_rejected(self):
+        from scripts.northbound_api import detect_feedback_edges
+        edges = [
+            {"id": 1, "sources": [0], "destinations": [1], "is_feedback": False},
+            {"id": 2, "sources": [1], "destinations": [0], "is_feedback": False},
+        ]
+        with self.assertRaises(ValueError):
+            detect_feedback_edges(edges)
 
     def test_hotswap_rejects_non_boolean_flag(self):
         from scripts.northbound_api import validate_hotswap_payload
