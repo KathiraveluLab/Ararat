@@ -179,6 +179,60 @@ class TestWorkflowParserValidation(unittest.TestCase):
         self.assertNotEqual(rc_empty_dst, 0)
 
 
+class TestRunFailureStatus(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def _write(self, filename, text):
+        path = os.path.join(self.temp_dir.name, filename)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return path
+
+    def _run_single_node(self, script, iterations):
+        mojo_bin = shutil.which("mojo")
+        if mojo_bin is None:
+            self.skipTest("mojo binary not installed in host environment")
+        wf = {
+            "workflow_name": "Failure Status Test",
+            "nodes": [{"id": 0, "name": "Worker", "platform": "local", "image": script}],
+            "edges": [{"id": 1, "label": "SELF_LOOP", "source": 0, "destinations": [0], "is_blocking": 0}],
+        }
+        path = self._write("wf.yaml", yaml.safe_dump(wf))
+        res = subprocess.run(
+            [mojo_bin, "main.mojo", path, "--iterations", str(iterations), "--backend", "memory"],
+            capture_output=True, text=True,
+        )
+        return res.returncode, (res.stdout or "") + (res.stderr or "")
+
+    @unittest.skipUnless(HAS_YAML, "pyyaml not installed in host Python")
+    def test_failed_node_is_reported_and_exits_nonzero(self):
+        rc, out = self._run_single_node(os.path.join(self.temp_dir.name, "missing.py"), 1)
+        self.assertNotEqual(rc, 0, msg=out)
+        self.assertIn("WORKFLOW COMPLETED WITH FAILURES", out)
+        self.assertIn("Node 0 (Worker) failed in iteration 1", out)
+        self.assertNotIn("WORKFLOW COMPLETED SUCCESSFULLY", out)
+
+    @unittest.skipUnless(HAS_YAML, "pyyaml not installed in host Python")
+    def test_later_success_does_not_mask_earlier_failure(self):
+        # Fails on its first three runs (all launcher retries of iteration 1), then succeeds.
+        script = self._write("flaky.py", (
+            "import pathlib, sys\n"
+            "counter = pathlib.Path(__file__).with_suffix('.count')\n"
+            "runs = int(counter.read_text()) + 1 if counter.exists() else 1\n"
+            "counter.write_text(str(runs))\n"
+            "sys.exit(1 if runs <= 3 else 0)\n"
+        ))
+        rc, out = self._run_single_node(script, 2)
+        self.assertNotEqual(rc, 0, msg=out)
+        self.assertIn("Node 0 (Worker) failed in iteration 1", out)
+        self.assertNotIn("failed in iteration 2", out)
+        self.assertNotIn("WORKFLOW COMPLETED SUCCESSFULLY", out)
+
+
 class TestLauncherSafety(unittest.TestCase):
     def test_argument_list_construction(self):
         import shlex

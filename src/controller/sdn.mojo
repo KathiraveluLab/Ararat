@@ -13,6 +13,8 @@ struct AraratOrchestrator:
     var launcher: ServiceLauncher
     var node_status: Dict[Int, String]
     var ack_signals: Dict[Int, Bool]
+    var failures: List[String]
+    var pass_count: Int
     
     def __init__(out self):
         self.nodes = List[WorkflowNode]()
@@ -20,6 +22,8 @@ struct AraratOrchestrator:
         self.launcher = ServiceLauncher()
         self.node_status = Dict[Int, String]()
         self.ack_signals = Dict[Int, Bool]()
+        self.failures = List[String]()
+        self.pass_count = 0
         
     def _validate_edges_against_nodes(self, edges: List[Hyperedge]) raises:
         """
@@ -50,6 +54,8 @@ struct AraratOrchestrator:
         self.nodes = nodes.copy()
         self.node_status.clear()
         self.ack_signals.clear()
+        self.failures.clear()
+        self.pass_count = 0
         
         # Algorithm 1: serviceInit for all nodes
         for i in range(len(self.nodes)):
@@ -81,9 +87,10 @@ struct AraratOrchestrator:
         for i in range(len(self.hyperedges)):
             print("   -> New Path Active: " + self.hyperedges[i].label)
 
-    def run_simulation(mut self, iterations: Int):
+    def run_simulation(mut self, iterations: Int) -> Bool:
         """
         Executes the closed-loop workflow for N iterations as defined in Equation 2.
+        Returns False if any node failed in any pass, True otherwise.
         """
         print("\n" + "="*40)
         print(" Ararat SOFTWARE-DEFINED WORKFLOW ENGINE")
@@ -101,15 +108,24 @@ struct AraratOrchestrator:
             
             self.orchestrate_pass()
             
+        var succeeded = len(self.failures) == 0
         print("\n" + "="*40)
-        print(" WORKFLOW COMPLETED SUCCESSFULLY")
+        if succeeded:
+            print(" WORKFLOW COMPLETED SUCCESSFULLY")
+        else:
+            print(" WORKFLOW COMPLETED WITH FAILURES")
+            for i in range(len(self.failures)):
+                print("   -> " + self.failures[i])
         print("="*40)
+        return succeeded
 
     def orchestrate_pass(mut self):
         """
         Orchestrates Algorithm 2: Service Executions across the DHG.
         Supports both Synchronous (Blocking) and Asynchronous (Thin) hyperedges.
         """
+        self.pass_count += 1
+
         # Reset ACK signals for fresh pass
         for k in range(len(self.nodes)):
             self.ack_signals[self.nodes[k].id] = False
@@ -129,6 +145,8 @@ struct AraratOrchestrator:
                 except err:
                     print("   [Orchestrator] ERROR: Service execution failed for Node " + String(node.id) + ": " + String(err))
                     self.node_status[node.id] = "FAILED"
+                    # node_status is overwritten by later passes, so keep a separate record
+                    self.failures.append("Node " + String(node.id) + " (" + node.name + ") failed in iteration " + String(self.pass_count))
                     execution_success = False
             else:
                 var dummy_input = Dict[String, Float64]()

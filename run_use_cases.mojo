@@ -56,7 +56,7 @@ def run_neuromodulation_sim() raises:
     edges.append(e4^)
 
     orchestrator.initialize_workflow(nodes^, edges^)
-    orchestrator.run_simulation(20)
+    _ = orchestrator.run_simulation(20)
 
 
 def run_yaml_driven_sim() raises:
@@ -64,7 +64,7 @@ def run_yaml_driven_sim() raises:
     Loads a DHG from a YAML definition and orchestrates it via main.mojo's run_workflow.
     """
     print("\n[Simulator] Initializing YAML-driven Workflow...")
-    run_workflow("workflows/neuromodulation.yaml", 5)
+    _ = run_workflow("workflows/neuromodulation.yaml", 5)
 
 
 def run_hot_swap_sim() raises:
