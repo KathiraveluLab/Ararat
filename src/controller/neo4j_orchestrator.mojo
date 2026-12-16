@@ -471,6 +471,27 @@ struct Neo4jOrchestrator:
             session.close()
             return False
 
+    def report_failed_nodes(self) raises -> Bool:
+        """
+        Prints every ServiceNode marked FAILED. Returns False if there is at least one.
+        """
+        var session = self.driver.session()
+        var builtins = Python.import_module("builtins")
+        var records = builtins.list(session.run(
+            "MATCH (n:ServiceNode {status: 'FAILED'}) "
+            "RETURN n.id AS id, n.name AS name ORDER BY n.id"
+        ))
+        session.close()
+        if len(records) == 0:
+            return True
+        print("\n" + "="*40)
+        print(" WORKFLOW STOPPED WITH FAILURES")
+        for i in range(len(records)):
+            var record = records[i]
+            print("   -> Node " + String(record["id"]) + " (" + String(record["name"]) + ") failed")
+        print("="*40)
+        return False
+
     def check_cycles(self) raises -> Bool:
         """
         Runs a cycle detection query with a depth cap (1..20) to check for loop dependencies

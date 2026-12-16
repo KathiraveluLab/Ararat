@@ -238,6 +238,70 @@ class TestRunFailureStatus(unittest.TestCase):
         self.assertNotIn("WORKFLOW COMPLETED SUCCESSFULLY", out)
 
 
+class TestNeo4jRunFailureStatus(unittest.TestCase):
+    # A stand-in `neo4j` package, so the run needs no database.
+    FAKE_NEO4J = '''
+class _Session:
+    def __init__(self):
+        self.claimed = self.failed = False
+
+    def run(self, query, params=None):
+        if "SET n.status = 'RUNNING'" in query and not self.claimed:
+            self.claimed = True
+            return [{"id": 0, "name": "Worker", "platform": "local", "image": IMAGE}]
+        if "SET n.status = 'FAILED'" in query:
+            _Driver.failed = True
+        if query.startswith("MATCH (n:ServiceNode {status: 'FAILED'})") and _Driver.failed:
+            return [{"id": 0, "name": "Worker"}]
+        return []
+
+    def close(self):
+        pass
+
+
+class _Driver:
+    failed = False
+
+    def session(self):
+        return _Session()
+
+    def close(self):
+        pass
+
+
+class GraphDatabase:
+    @staticmethod
+    def driver(uri, auth=None):
+        return _Driver()
+'''
+
+    @unittest.skipUnless(HAS_YAML, "pyyaml not installed in host Python")
+    def test_failed_node_is_reported_and_exits_nonzero(self):
+        mojo_bin = shutil.which("mojo")
+        if mojo_bin is None:
+            self.skipTest("mojo binary not installed in host environment")
+        with tempfile.TemporaryDirectory() as tmp:
+            image = os.path.join(tmp, "missing.py")
+            with open(os.path.join(tmp, "neo4j.py"), "w", encoding="utf-8") as f:
+                f.write(f"IMAGE = {image!r}\n" + self.FAKE_NEO4J)
+            path = os.path.join(tmp, "wf.yaml")
+            with open(path, "w", encoding="utf-8") as f:
+                yaml.safe_dump({
+                    "workflow_name": "Neo4j Failure Status Test",
+                    "nodes": [{"id": 0, "name": "Worker", "platform": "local", "image": image}],
+                    "edges": [{"id": 1, "label": "SELF_LOOP", "source": 0, "destinations": [0]}],
+                }, f)
+            env = dict(os.environ, PYTHONPATH=tmp, NEO4J_PASSWORD="unused")
+            res = subprocess.run(
+                [mojo_bin, "main.mojo", path, "--backend", "neo4j"],
+                capture_output=True, text=True, env=env,
+            )
+        out = (res.stdout or "") + (res.stderr or "")
+        self.assertNotEqual(res.returncode, 0, msg=out)
+        self.assertIn("WORKFLOW STOPPED WITH FAILURES", out)
+        self.assertIn("Node 0 (Worker) failed", out)
+
+
 class TestLauncherSafety(unittest.TestCase):
     def test_argument_list_construction(self):
         import shlex
