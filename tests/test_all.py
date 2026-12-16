@@ -227,13 +227,16 @@ class TestNorthboundDatabaseUnavailable(unittest.TestCase):
         from scripts.northbound_api import make_handler
 
         class DownDriver:
+            error = ServiceUnavailable("down")
+
             def session(self):
-                raise ServiceUnavailable("down")
+                raise self.error
 
             def verify_connectivity(self):
-                raise ServiceUnavailable("down")
+                raise self.error
 
-        self.server = HTTPServer(("127.0.0.1", 0), make_handler(DownDriver()))
+        self.driver = DownDriver()
+        self.server = HTTPServer(("127.0.0.1", 0), make_handler(self.driver))
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.addCleanup(self.server.server_close)
@@ -267,6 +270,27 @@ class TestNorthboundDatabaseUnavailable(unittest.TestCase):
                 code, body = self._request(path, payload)
                 self.assertEqual(code, 503)
                 self.assertEqual(body, {"error": "Database unavailable"})
+
+    def test_login_failures_return_503_json(self):
+        from neo4j.exceptions import AuthError, ClientError, Neo4jError
+
+        for code, expected_type in (
+            ("Neo.ClientError.Security.Unauthorized", AuthError),
+            ("Neo.ClientError.Security.AuthenticationRateLimit", ClientError),
+        ):
+            # Build the exception the same way the driver does from a server reply.
+            self.driver.error = Neo4jError._hydrate_neo4j(code=code, message="refused")
+            self.assertIs(type(self.driver.error), expected_type)
+            for path, payload in (
+                ("/topology", None),
+                ("/policy", None),
+                ("/provenance", None),
+                ("/policy", {"policy": "CARBON_AWARE"}),
+            ):
+                with self.subTest(code=code, path=path, payload=payload):
+                    status, body = self._request(path, payload)
+                    self.assertEqual(status, 503)
+                    self.assertEqual(body, {"error": "Database unavailable"})
 
 
 class TestDomainScriptsAndJsonPipeline(unittest.TestCase):

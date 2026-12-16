@@ -364,12 +364,18 @@ def make_handler(driver, api_token=None):
             self._reply_or_503(self._handle_post)
 
         def _reply_or_503(self, handle):
-            from neo4j.exceptions import ServiceUnavailable, SessionExpired
+            from neo4j.exceptions import AuthError, ClientError, ServiceUnavailable, SessionExpired
 
+            unavailable = {"error": "Database unavailable"}
             try:
                 handle()
-            except (ServiceUnavailable, SessionExpired):
-                self._send_json(503, {"error": "Database unavailable"})
+            except (ServiceUnavailable, SessionExpired, AuthError):
+                self._send_json(503, unavailable)
+            except ClientError as exc:
+                # Neo4j sends this after repeated wrong passwords. Other client errors are not outages.
+                if exc.code != "Neo.ClientError.Security.AuthenticationRateLimit":
+                    raise
+                self._send_json(503, unavailable)
 
         def _handle_health(self):
             body = {"status": "ok", "database": "ok", "auth_enabled": bool(api_token)}
