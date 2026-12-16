@@ -13,7 +13,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.error
+import urllib.request
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -212,6 +215,58 @@ class TestLauncherSafety(unittest.TestCase):
         )
         cmd_list_malicious = build_cmd("local", "scripts/bayesian_optimizer.py", "; echo hacked")
         self.assertEqual(cmd_list_malicious[2], ";")
+
+
+class TestNorthboundDatabaseUnavailable(unittest.TestCase):
+    def setUp(self):
+        try:
+            from neo4j.exceptions import ServiceUnavailable
+        except ImportError:
+            self.skipTest("neo4j driver is not installed")
+        from http.server import HTTPServer
+        from scripts.northbound_api import make_handler
+
+        class DownDriver:
+            def session(self):
+                raise ServiceUnavailable("down")
+
+            def verify_connectivity(self):
+                raise ServiceUnavailable("down")
+
+        self.server = HTTPServer(("127.0.0.1", 0), make_handler(DownDriver()))
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def _request(self, path, payload=None):
+        url = f"http://127.0.0.1:{self.server.server_address[1]}{path}"
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        try:
+            with urllib.request.urlopen(url, data=data, timeout=10) as res:
+                return res.status, json.load(res)
+        except urllib.error.HTTPError as err:
+            with err:
+                return err.code, json.load(err)
+
+    def test_health_reports_database_unavailable(self):
+        code, body = self._request("/health")
+        self.assertEqual(code, 503)
+        self.assertEqual(body["database"], "unavailable")
+
+    def test_routes_return_503_json(self):
+        edges = [{"id": 1, "label": "E", "sources": [0], "destinations": [1]}]
+        for path, payload in (
+            ("/topology", None),
+            ("/policy", None),
+            ("/provenance", None),
+            ("/policy", {"policy": "CARBON_AWARE"}),
+            ("/hotswap", {"edges": edges}),
+        ):
+            with self.subTest(path=path, payload=payload):
+                code, body = self._request(path, payload)
+                self.assertEqual(code, 503)
+                self.assertEqual(body, {"error": "Database unavailable"})
 
 
 class TestDomainScriptsAndJsonPipeline(unittest.TestCase):

@@ -358,8 +358,32 @@ def make_handler(driver, api_token=None):
             self.wfile.write(body)
 
         def do_GET(self):
+            self._reply_or_503(self._handle_get)
+
+        def do_POST(self):
+            self._reply_or_503(self._handle_post)
+
+        def _reply_or_503(self, handle):
+            from neo4j.exceptions import ServiceUnavailable, SessionExpired
+
+            try:
+                handle()
+            except (ServiceUnavailable, SessionExpired):
+                self._send_json(503, {"error": "Database unavailable"})
+
+        def _handle_health(self):
+            body = {"status": "ok", "database": "ok", "auth_enabled": bool(api_token)}
+            try:
+                driver.verify_connectivity()
+            except Exception:
+                body["status"] = body["database"] = "unavailable"
+                self._send_json(503, body)
+                return
+            self._send_json(200, body)
+
+        def _handle_get(self):
             if self.path == "/health":
-                self._send_json(200, {"status": "ok", "auth_enabled": bool(api_token)})
+                self._handle_health()
             elif self.path == "/policy":
                 self._send_json(200, get_policy_neo4j(driver))
             elif self.path == "/provenance":
@@ -380,7 +404,7 @@ def make_handler(driver, api_token=None):
             else:
                 self._send_json(404, {"error": "Not found"})
 
-        def do_POST(self):
+        def _handle_post(self):
             if self.path not in ("/hotswap", "/policy"):
                 self._send_json(404, {"error": "Not found"})
                 return
