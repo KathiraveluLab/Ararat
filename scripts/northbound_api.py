@@ -155,6 +155,8 @@ def validate_hotswap_payload(payload, valid_node_ids=None):
         if edge["id"] in seen_ids:
             return False, f"Duplicate hyperedge id: {edge['id']}."
         seen_ids.add(edge["id"])
+        if edge.get("is_feedback") is not None and not isinstance(edge["is_feedback"], bool):
+            return False, f"Edge at index {idx} must have boolean 'is_feedback' when provided."
         dests = edge["destinations"]
         if not isinstance(dests, list) or len(dests) == 0 or not all(isinstance(d, int) and not isinstance(d, bool) for d in dests):
             return False, f"Edge at index {idx} must have a non-empty list of integer 'destinations'."
@@ -166,6 +168,47 @@ def validate_hotswap_payload(payload, valid_node_ids=None):
                 if d not in valid_set:
                     return False, f"Edge at index {idx} references unknown destination node ID: {d}."
     return True, None
+
+
+def detect_feedback_edges(edges):
+    """
+    Returns the ids of the hyperedges that close a loop.
+    An explicit 'is_feedback' value is respected; otherwise back-edges are found with DFS,
+    starting from nodes with no incoming edges, then from the lowest unvisited node id.
+    Must stay consistent with detect_feedback_edges in src/controller/neo4j_orchestrator.mojo.
+    """
+    WHITE, GREY, BLACK = 0, 1, 2  # unvisited, on current path, done
+    feedback = {e["id"] for e in edges if e.get("is_feedback") is True}
+    neighbours = {}
+    in_degree = {}
+    for e in edges:
+        sources = e["sources"] if e.get("sources") is not None else [e["source"]]
+        for n in sources + e["destinations"]:
+            neighbours.setdefault(n, [])
+            in_degree.setdefault(n, 0)
+        if e["id"] in feedback:
+            continue
+        for s in sources:
+            for d in e["destinations"]:
+                neighbours[s].append((d, e))
+                in_degree[d] += 1
+    state = {n: WHITE for n in neighbours}
+
+    def visit(node):
+        state[node] = GREY
+        for nxt, e in neighbours[node]:
+            if state[nxt] == GREY:
+                if e.get("is_feedback") is None:
+                    feedback.add(e["id"])
+            elif state[nxt] == WHITE:
+                visit(nxt)
+        state[node] = BLACK
+
+    entries = sorted(n for n in in_degree if in_degree[n] == 0)
+    for node in entries + sorted(state):
+        if state[node] == WHITE:
+            visit(node)
+    return feedback
 
 
 def apply_hotswap_neo4j(driver, edges):
@@ -191,13 +234,14 @@ def apply_hotswap_neo4j(driver, edges):
                     tx.rollback()
                     raise ValueError(f"Edge at index {idx} references unknown destination node ID: {d}.")
         tx.run("MATCH (e:Hyperedge) DETACH DELETE e")
+        feedback_ids = detect_feedback_edges(edges)
         for edge in edges:
             if "sources" in edge and edge["sources"] is not None:
                 sources = [int(s) for s in edge["sources"]]
             else:
                 sources = [int(edge["source"])]
             dests = [int(d) for d in edge["destinations"]]
-            is_fb = any(d <= s for s in sources for d in dests)
+            is_fb = edge["id"] in feedback_ids
             init_status = "ACTIVE" if is_fb else "IDLE"
             is_blocking = bool(edge.get("is_blocking", True))
             tx.run(

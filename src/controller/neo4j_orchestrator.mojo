@@ -1,5 +1,5 @@
 from std.python import Python, PythonObject
-from std.collections import List
+from std.collections import Dict, List
 from src.infra.launcher import ServiceLauncher
 from src.infra.parser import WorkflowParser
 from src.core.workflow_node import WorkflowNode
@@ -10,17 +10,66 @@ from src.optimization.bandwidth_allocation import BandwidthAllocator
 from src.core.service import Service
 
 
-def _is_feedback_edge(edge: Hyperedge) -> Bool:
+def _visit_for_back_edges(
+    node: Int,
+    edges: List[Hyperedge],
+    mut state: Dict[Int, Int],
+    mut feedback: List[Int],
+) raises:
     """
-    Returns True if a hyperedge closes a cycle by targeting any node with id <= source_id.
-    Supports both single-source and multi-source (|T| >= 1) directed hyperedges.
+    One DFS step. Node states: 0 = white (unvisited), 1 = grey (on current path), 2 = black (done).
+    An edge that reaches a grey node closes a loop.
     """
-    for i in range(len(edge.source_ids)):
-        var src_id = edge.source_ids[i]
-        for j in range(len(edge.destination_ids)):
-            if edge.destination_ids[j] <= src_id:
-                return True
-    return False
+    state[node] = 1
+    for i in range(len(edges)):
+        if edges[i].is_feedback is not None and edges[i].is_feedback.value():
+            continue
+        if not edges[i].has_source(node):
+            continue
+        for j in range(len(edges[i].destination_ids)):
+            var nxt = edges[i].destination_ids[j]
+            if state[nxt] == 1:
+                if edges[i].is_feedback is None and edges[i].id not in feedback:
+                    feedback.append(edges[i].id)
+            elif state[nxt] == 0:
+                _visit_for_back_edges(nxt, edges, state, feedback)
+    state[node] = 2
+
+
+def detect_feedback_edges(edges: List[Hyperedge]) raises -> List[Int]:
+    """
+    Returns the ids of the hyperedges that close a loop.
+    An explicit is_feedback value is respected; otherwise back-edges are found with DFS,
+    starting from nodes with no incoming edges, then from the lowest unvisited node id.
+    Must stay consistent with detect_feedback_edges in scripts/northbound_api.py.
+    """
+    var feedback = List[Int]()
+    var state = Dict[Int, Int]()
+    var in_degree = Dict[Int, Int]()
+    var node_ids = List[Int]()
+    for i in range(len(edges)):
+        var endpoints = edges[i].source_ids.copy()
+        for j in range(len(edges[i].destination_ids)):
+            endpoints.append(edges[i].destination_ids[j])
+        for j in range(len(endpoints)):
+            if endpoints[j] not in state:
+                state[endpoints[j]] = 0
+                in_degree[endpoints[j]] = 0
+                node_ids.append(endpoints[j])
+        if edges[i].is_feedback is not None and edges[i].is_feedback.value():
+            feedback.append(edges[i].id)
+            continue
+        for j in range(len(edges[i].destination_ids)):
+            in_degree[edges[i].destination_ids[j]] += 1
+
+    sort(node_ids)
+    for i in range(len(node_ids)):
+        if in_degree[node_ids[i]] == 0 and state[node_ids[i]] == 0:
+            _visit_for_back_edges(node_ids[i], edges, state, feedback)
+    for i in range(len(node_ids)):
+        if state[node_ids[i]] == 0:
+            _visit_for_back_edges(node_ids[i], edges, state, feedback)
+    return feedback^
 
 
 struct Neo4jOrchestrator:
@@ -70,7 +119,7 @@ struct Neo4jOrchestrator:
         """
         Persists a DHG workflow (ServiceNodes and intermediate Hyperedge vertices) into Neo4j.
         Initializes all ServiceNodes to PENDING, forward hyperedges to IDLE, and cycle-closing
-        feedback hyperedges (dst <= src) to ACTIVE (is_feedback=true) so closed-loop workflows
+        feedback hyperedges (see detect_feedback_edges) to ACTIVE (is_feedback=true) so closed-loop workflows
         bootstrap without deadlocking the entry node.
         """
         var declared_ids = List[Int]()
@@ -133,9 +182,10 @@ struct Neo4jOrchestrator:
             "MATCH (e:Hyperedge {id: $eid}), (dst:ServiceNode {id: $dst}) "
             "CREATE (e)-[:INFLOW]->(dst)"
         )
+        var feedback_ids = detect_feedback_edges(edges)
         for i in range(len(edges)):
             var edge = edges[i].copy()
-            var is_fb = _is_feedback_edge(edge)
+            var is_fb = edge.id in feedback_ids
             var init_status = String("ACTIVE") if is_fb else String("IDLE")
             var eparams = Python.dict()
             eparams["id"] = edge.id
@@ -336,9 +386,10 @@ struct Neo4jOrchestrator:
             "MATCH (e:Hyperedge {id: $eid}), (dst:ServiceNode {id: $dst}) "
             "CREATE (e)-[:INFLOW]->(dst)"
         )
+        var feedback_ids = detect_feedback_edges(new_edges)
         for i in range(len(new_edges)):
             var edge = new_edges[i].copy()
-            var is_fb = _is_feedback_edge(edge)
+            var is_fb = edge.id in feedback_ids
             var init_status = String("ACTIVE") if is_fb else String("IDLE")
             var eparams = Python.dict()
             eparams["id"] = edge.id

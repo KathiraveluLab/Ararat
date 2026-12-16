@@ -550,6 +550,72 @@ class TestNorthboundAndBandwidth(unittest.TestCase):
             self.assertIn("gamma_power=", data["sample_stdout"])
 
 
+class TestFeedbackEdgeDetection(unittest.TestCase):
+    """Feedback edges must come from the graph structure, not from node id order."""
+
+    # (name, [(edge id, sources, destinations, is_feedback)], expected feedback edge ids)
+    CASES = [
+        ("reversed_ids_no_loop", [(1, [1], [0], None)], []),
+        ("reversed_multi_source_no_loop", [(1, [4, 5], [2, 3], None), (2, [2, 3], [0], None)], []),
+        ("diamond_no_loop", [(1, [3], [1, 2], None), (2, [1], [0], None), (3, [2], [0], None)], []),
+        ("ordered_loop", [(1, [0], [1], None), (2, [1], [0], None)], [2]),
+        ("non_monotonic_loop", [(1, [0], [2], None), (2, [2], [1], None), (3, [1], [0], None)], [3]),
+        ("loop_after_entry_node", [(1, [5], [3], None), (2, [3], [1], None), (3, [1], [3], None)], [3]),
+        ("explicit_flag_wins", [(1, [1], [0], None), (2, [0], [1], True)], [2]),
+        ("explicit_false_respected", [(1, [0], [1], None), (2, [1], [0], False)], []),
+        ("self_loop", [(1, [0], [0], None)], [1]),
+    ]
+
+    def test_python_detection(self):
+        from scripts.northbound_api import detect_feedback_edges
+        for name, edges, expected in self.CASES:
+            payload = [
+                {"id": i, "label": name, "sources": s, "destinations": d, "is_feedback": f}
+                for i, s, d, f in edges
+            ]
+            with self.subTest(name):
+                self.assertEqual(sorted(detect_feedback_edges(payload)), expected)
+
+    def test_mojo_detection_matches(self):
+        mojo_bin = shutil.which("mojo")
+        if mojo_bin is None:
+            self.skipTest("mojo binary not installed in host environment")
+        lines = [
+            "from std.collections import List",
+            "from src.core.hyperedge import Hyperedge",
+            "from src.controller.neo4j_orchestrator import detect_feedback_edges",
+            "",
+            "def main() raises:",
+        ]
+        for name, edges, _ in self.CASES:
+            lines.append(f"    var {name} = List[Hyperedge]()")
+            for i, s, d, f in edges:
+                lines.append(
+                    f"    {name}.append(Hyperedge({i}, \"{name}\", {s}, {d}, True, {f}))"
+                )
+            lines.append(f"    var out_{name} = String(\"{name}:\")")
+            lines.append(f"    for edge_id in detect_feedback_edges({name}):")
+            lines.append(f"        out_{name} += String(edge_id) + \",\"")
+            lines.append(f"    print(out_{name})")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "check_feedback.mojo")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+            res = subprocess.run([mojo_bin, "run", "-I", os.getcwd(), path], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        for name, _, expected in self.CASES:
+            with self.subTest(name):
+                self.assertIn(f"{name}:" + "".join(f"{i}," for i in expected) + "\n", res.stdout)
+
+    def test_hotswap_rejects_non_boolean_flag(self):
+        from scripts.northbound_api import validate_hotswap_payload
+        edge = {"id": 1, "label": "E", "sources": [0], "destinations": [1]}
+        for flag, valid in ((True, True), (False, True), (None, True), ("yes", False), (1, False)):
+            with self.subTest(flag=flag):
+                ok, _ = validate_hotswap_payload({"edges": [dict(edge, is_feedback=flag)]})
+                self.assertEqual(ok, valid)
+
+
 class TestPlotAndTopologyScripts(unittest.TestCase):
     @unittest.skipUnless(HAS_NUMPY, "numpy/matplotlib not installed in host Python")
     def test_generate_plots_script(self):

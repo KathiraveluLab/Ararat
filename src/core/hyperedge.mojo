@@ -8,6 +8,7 @@ struct Hyperedge(Copyable, Movable):
     var source_ids: List[Int]
     var destination_ids: List[Int]
     var is_blocking: Bool
+    var is_feedback: Optional[Bool]
 
     def __init__(
         out self,
@@ -16,6 +17,7 @@ struct Hyperedge(Copyable, Movable):
         source_id: Int,
         destination_ids: List[Int],
         is_blocking: Bool = True,
+        is_feedback: Optional[Bool] = None,
     ):
         self.id = id
         self.label = label
@@ -24,6 +26,7 @@ struct Hyperedge(Copyable, Movable):
         self.source_ids.append(source_id)
         self.destination_ids = destination_ids.copy()
         self.is_blocking = is_blocking
+        self.is_feedback = is_feedback
 
     def __init__(
         out self,
@@ -32,6 +35,7 @@ struct Hyperedge(Copyable, Movable):
         source_ids: List[Int],
         destination_ids: List[Int],
         is_blocking: Bool = True,
+        is_feedback: Optional[Bool] = None,
     ):
         self.id = id
         self.label = label
@@ -39,6 +43,7 @@ struct Hyperedge(Copyable, Movable):
         self.source_id = source_ids[0] if len(source_ids) > 0 else -1
         self.destination_ids = destination_ids.copy()
         self.is_blocking = is_blocking
+        self.is_feedback = is_feedback
 
     def __copyinit__(out self, other: Self):
         self.id = other.id
@@ -47,6 +52,7 @@ struct Hyperedge(Copyable, Movable):
         self.source_ids = other.source_ids.copy()
         self.destination_ids = other.destination_ids.copy()
         self.is_blocking = other.is_blocking
+        self.is_feedback = other.is_feedback
 
     def __moveinit__(out self, owned other: Self):
         self.id = other.id
@@ -55,6 +61,7 @@ struct Hyperedge(Copyable, Movable):
         self.source_ids = other.source_ids^
         self.destination_ids = other.destination_ids^
         self.is_blocking = other.is_blocking
+        self.is_feedback = other.is_feedback
 
     def copy(self) -> Self:
         var res = Hyperedge(
@@ -63,6 +70,7 @@ struct Hyperedge(Copyable, Movable):
             self.source_ids.copy(),
             self.destination_ids.copy(),
             self.is_blocking,
+            self.is_feedback,
         )
         return res^
 
