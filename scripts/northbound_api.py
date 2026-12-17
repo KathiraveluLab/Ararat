@@ -421,11 +421,11 @@ def apply_hotswap_neo4j(driver, edges):
     return round((time.perf_counter_ns() - t0) / 1e6, 3)
 
 
-# RO-Crate 1.1 requires a license on the root; the crate uses the project's license.
+# RO-Crate 1.1 requires a license on the root; CC-BY-4.0 is the usual license for provenance metadata.
 CRATE_LICENSE = {
-    "@id": "https://spdx.org/licenses/Apache-2.0",
+    "@id": "https://spdx.org/licenses/CC-BY-4.0",
     "@type": "CreativeWork",
-    "name": "Apache License 2.0",
+    "name": "Creative Commons Attribution 4.0 International",
 }
 
 
