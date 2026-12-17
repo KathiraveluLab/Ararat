@@ -421,6 +421,18 @@ def apply_hotswap_neo4j(driver, edges):
     return round((time.perf_counter_ns() - t0) / 1e6, 3)
 
 
+# RO-Crate 1.1 requires a license on the root; the crate uses the project's license.
+CRATE_LICENSE = {
+    "@id": "https://spdx.org/licenses/Apache-2.0",
+    "@type": "CreativeWork",
+    "name": "Apache License 2.0",
+}
+
+
+def _count(n, noun):
+    return f"{n} {noun}" + ("" if n == 1 else "s")
+
+
 def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="Ararat Workflow", workflow_sha256=""):
     """
     Builds a standards-compliant Workflow Run RO-Crate 1.1 JSON-LD document with
@@ -472,10 +484,19 @@ def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="
             },
         })
 
+    if records:
+        description = f"Provenance of {_count(len(records), 'node execution')} of the Ararat workflow '{workflow_name}'."
+    else:
+        description = (
+            f"The Ararat workflow '{workflow_name}' with "
+            f"{_count(len(nodes), 'node')} and {_count(len(edges), 'hyperedge')}."
+        )
     root_dataset = {
         "@id": "./",
         "@type": "Dataset",
         "name": workflow_name,
+        "description": description,
+        "license": {"@id": CRATE_LICENSE["@id"]},
         "datePublished": now_iso,
         "conformsTo": {"@id": "https://w3id.org/ro/wfrun/provenance/0.1"},
         "mainEntity": {"@id": wf_id},
@@ -506,7 +527,7 @@ def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="
             "https://w3id.org/ro/crate/1.1/context",
             {"prov": "http://www.w3.org/ns/prov#", "ararat": "https://github.com/kathiravelulab/ararat#"},
         ],
-        "@graph": [metadata_desc, root_dataset, workflow_entity] + list(agents.values()) + graph_entities,
+        "@graph": [metadata_desc, root_dataset, workflow_entity, CRATE_LICENSE] + list(agents.values()) + graph_entities,
     }
 
 
