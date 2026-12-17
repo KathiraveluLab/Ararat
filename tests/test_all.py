@@ -620,6 +620,18 @@ class TestNorthboundEndpoints(_NorthboundServer):
                 self.assertIn("error", body)
         self.assertEqual(self.driver.writes, [])
 
+    def test_post_rejects_invalid_content_length(self):
+        # A negative length made the server read until the client hung up, blocking every other request.
+        import socket
+
+        for length in (b"abc", b"-1", b"1.5"):
+            with self.subTest(length=length):
+                with socket.create_connection(self.server.server_address, timeout=5) as sock:
+                    sock.sendall(b"POST /policy HTTP/1.1\r\nHost: x\r\nContent-Length: " + length + b"\r\n\r\n{}")
+                    reply = sock.recv(65536)
+                self.assertTrue(reply.startswith(b"HTTP/1.0 400 "), reply)
+        self.assertEqual(self.driver.writes, [])
+
     def test_unknown_paths_return_404(self):
         self.assertEqual(self._request("/nope"), (404, {"error": "Not found"}))
         self.assertEqual(self._request("/nope", {}), (404, {"error": "Not found"}))

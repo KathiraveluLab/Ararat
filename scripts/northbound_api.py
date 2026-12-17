@@ -536,7 +536,14 @@ def make_handler(driver, api_token=None):
             if not check_bearer_auth(self.headers, api_token):
                 self._send_json(401, {"error": "Unauthorized: valid Bearer token required."})
                 return
-            length = int(self.headers.get("Content-Length", "0"))
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = -1
+            if length < 0:
+                # read(-1) would wait for the client to close the connection, blocking the server.
+                self._send_json(400, {"error": "Content-Length must be a non-negative integer."})
+                return
             raw = self.rfile.read(length)
             try:
                 payload = json.loads(raw.decode("utf-8"))
