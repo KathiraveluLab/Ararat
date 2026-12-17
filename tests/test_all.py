@@ -356,8 +356,7 @@ class TestNorthboundDatabaseUnavailable(unittest.TestCase):
             from neo4j.exceptions import ServiceUnavailable
         except ImportError:
             self.skipTest("neo4j driver is not installed")
-        from http.server import HTTPServer
-        from scripts.northbound_api import make_handler
+        from scripts.northbound_api import NorthboundServer
 
         class DownDriver:
             error = ServiceUnavailable("down")
@@ -369,7 +368,7 @@ class TestNorthboundDatabaseUnavailable(unittest.TestCase):
                 raise self.error
 
         self.driver = DownDriver()
-        self.server = HTTPServer(("127.0.0.1", 0), make_handler(self.driver))
+        self.server = NorthboundServer(("127.0.0.1", 0), self.driver)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.addCleanup(self.server.server_close)
@@ -497,11 +496,10 @@ class _NorthboundServer(unittest.TestCase):
             import neo4j  # noqa: F401
         except ImportError:
             self.skipTest("neo4j driver is not installed")
-        from http.server import HTTPServer
-        from scripts.northbound_api import make_handler
+        from scripts.northbound_api import NorthboundServer
 
         self.driver = _FakeNeo4j()
-        self.server = HTTPServer(("127.0.0.1", 0), make_handler(self.driver, api_token=self.api_token))
+        self.server = NorthboundServer(("127.0.0.1", 0), self.driver, api_token=self.api_token)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.addCleanup(self.server.server_close)
