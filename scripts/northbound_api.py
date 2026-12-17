@@ -16,8 +16,80 @@ import json
 import math
 import os
 import sys
+import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+@dataclass(frozen=True)
+class NorthboundLimits:
+    workers: int = 16
+    request_timeout: float = 15.0
+    max_body_bytes: int = 1024 * 1024
+
+    def __post_init__(self):
+        if type(self.workers) is not int or self.workers < 1:
+            raise ValueError("--workers must be a positive integer.")
+        if type(self.request_timeout) not in (int, float) or not 0 < self.request_timeout < threading.TIMEOUT_MAX:
+            raise ValueError("--request-timeout must be a positive, finite socket timeout in seconds.")
+        if type(self.max_body_bytes) is not int or not 1 <= self.max_body_bytes <= sys.maxsize:
+            raise ValueError("--max-body-bytes must be a positive integer supported by the platform.")
+
+
+DEFAULT_LIMITS = NorthboundLimits()
+
+
+class NorthboundServer(ThreadingHTTPServer):
+    """Run independent requests concurrently, up to the configured connection limit."""
+
+    # ThreadingMixIn.server_close() drains non-daemon workers before the driver closes.
+    daemon_threads = False
+    _busy_body = b'{"error": "Northbound API is busy. Retry later."}'
+    _busy_reply = (
+        b"HTTP/1.0 503 Service Unavailable\r\n"
+        b"Content-Type: application/json\r\n"
+        b"Content-Length: " + str(len(_busy_body)).encode("ascii") + b"\r\n"
+        b"Connection: close\r\n\r\n" + _busy_body
+    )
+
+    def __init__(self, address, driver, api_token=None, *, limits=DEFAULT_LIMITS):
+        self._limits = limits
+        self._workers = threading.BoundedSemaphore(limits.workers)
+        handler = make_handler(driver, api_token, max_body_bytes=limits.max_body_bytes)
+        super().__init__(address, handler)
+
+    def get_request(self):
+        request, address = super().get_request()
+        try:
+            request.settimeout(self._limits.request_timeout)
+        except OSError:
+            request.close()
+            raise
+        return request, address
+
+    def process_request(self, request, client_address):
+        if not self._workers.acquire(blocking=False):
+            # A busy response must never leave the accept loop waiting on a client.
+            try:
+                request.setblocking(False)
+                request.sendall(self._busy_reply)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._workers.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._workers.release()
 
 
 def check_bearer_auth(headers, api_token):
@@ -471,7 +543,12 @@ def get_provenance_neo4j(driver):
     return crate
 
 
-def make_handler(driver, api_token=None):
+def make_handler(driver, api_token=None, *, max_body_bytes=DEFAULT_LIMITS.max_body_bytes):
+    # Requests share a driver, while helpers open sessions per operation. Preserve serial
+    # writes within this server, especially when two requests replace the full topology.
+    mutation_lock = threading.Lock()
+    body_limit = str(max_body_bytes)
+
     class NorthboundHandler(BaseHTTPRequestHandler):
         def _send_json(self, code, obj, content_type="application/json"):
             body = json.dumps(obj).encode("utf-8")
@@ -541,6 +618,32 @@ def make_handler(driver, api_token=None):
             else:
                 self._send_json(404, {"error": "Not found"})
 
+        def _read_post_body(self):
+            if "Transfer-Encoding" in self.headers:
+                self._send_json(400, {"error": "Transfer-Encoding is unsupported. Send a Content-Length."})
+                return None
+            lengths = self.headers.get_all("Content-Length", [])
+            length_header = lengths[0].strip(" \t") if len(lengths) == 1 else ""
+            if not length_header.isascii() or not length_header.isdecimal():
+                self._send_json(400, {"error": "Content-Length must be a single non-negative integer."})
+                return None
+
+            # Compare decimal strings first so even a very large declaration fits in this check.
+            digits = length_header.lstrip("0") or "0"
+            if (len(digits), digits) > (len(body_limit), body_limit):
+                self._send_json(413, {"error": f"Request body exceeds {max_body_bytes} bytes."})
+                return None
+            length = int(digits)
+            try:
+                raw = self.rfile.read(length)
+            except TimeoutError:
+                self._send_json(408, {"error": "Timed out reading request body."})
+                return None
+            if len(raw) != length:
+                self._send_json(400, {"error": "Request body ended before Content-Length bytes were received."})
+                return None
+            return raw
+
         def _handle_post(self):
             if self.path not in ("/hotswap", "/policy"):
                 self._send_json(404, {"error": "Not found"})
@@ -548,18 +651,12 @@ def make_handler(driver, api_token=None):
             if not check_bearer_auth(self.headers, api_token):
                 self._send_json(401, {"error": "Unauthorized: valid Bearer token required."})
                 return
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                length = -1
-            if length < 0:
-                # read(-1) would wait for the client to close the connection, blocking the server.
-                self._send_json(400, {"error": "Content-Length must be a non-negative integer."})
+            raw = self._read_post_body()
+            if raw is None:
                 return
-            raw = self.rfile.read(length)
             try:
                 payload = json.loads(raw.decode("utf-8"))
-            except Exception as exc:
+            except (ValueError, RecursionError) as exc:
                 self._send_json(400, {"error": f"Invalid JSON: {exc}"})
                 return
             if self.path == "/policy":
@@ -567,7 +664,8 @@ def make_handler(driver, api_token=None):
                 if not ok:
                     self._send_json(400, {"error": err})
                     return
-                res = set_policy_neo4j(driver, payload["policy"], payload)
+                with mutation_lock:
+                    res = set_policy_neo4j(driver, payload["policy"], payload)
                 self._send_json(200, res)
                 return
             ok, err = validate_hotswap_payload(payload)
@@ -575,7 +673,8 @@ def make_handler(driver, api_token=None):
                 self._send_json(400, {"error": err})
                 return
             try:
-                latency_ms = apply_hotswap_neo4j(driver, payload["edges"])
+                with mutation_lock:
+                    latency_ms = apply_hotswap_neo4j(driver, payload["edges"])
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
@@ -587,12 +686,28 @@ def make_handler(driver, api_token=None):
     return NorthboundHandler
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description="Ararat Northbound HTTP Control Interface")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--api-token", default=os.getenv("ARARAT_API_TOKEN", ""))
-    args = parser.parse_args()
+    parser.add_argument(
+        "--workers", type=int, default=DEFAULT_LIMITS.workers,
+        help="maximum simultaneous connections (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--request-timeout", type=float, default=DEFAULT_LIMITS.request_timeout,
+        help="socket I/O timeout in seconds (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--max-body-bytes", type=int, default=DEFAULT_LIMITS.max_body_bytes,
+        help="maximum POST body size in bytes (default: %(default)s)",
+    )
+    args = parser.parse_args(argv)
+    try:
+        limits = NorthboundLimits(args.workers, args.request_timeout, args.max_body_bytes)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     from neo4j import GraphDatabase
 
@@ -602,17 +717,16 @@ def main():
     if not password:
         raise RuntimeError("NEO4J_PASSWORD environment variable must be set.")
 
-    driver = GraphDatabase.driver(uri, auth=(user, password))
     api_token = args.api_token.strip() or None
-    server = HTTPServer((args.host, args.port), make_handler(driver, api_token=api_token))
-    print(f"[Northbound API] Listening on http://{args.host}:{args.port} (Neo4j={uri}, auth={'enabled' if api_token else 'disabled'})")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
-        driver.close()
+    with GraphDatabase.driver(uri, auth=(user, password)) as driver:
+        with NorthboundServer((args.host, args.port), driver, api_token, limits=limits) as server:
+            host, port = server.server_address
+            auth = "enabled" if api_token else "disabled"
+            print(f"[Northbound API] Listening on http://{host}:{port} (Neo4j={uri}, auth={auth})", flush=True)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
 
 
 if __name__ == "__main__":

@@ -132,3 +132,39 @@ def run_api() raises:
 ## 3. Northbound HTTP Control Interface
 
 When Neo4j is running, `scripts/northbound_api.py` exposes `GET /health`, `GET /topology`, `POST /hotswap`, `GET /policy`, `POST /policy`, and `GET /provenance` (Workflow Run RO-Crate JSON-LD) to inspect workflow state and provenance, switch active energy/carbon/cost placement policies, and commit atomic hyperedge updates over HTTP without restarting workers. Mutating `POST` routes enforce Bearer authentication when `ARARAT_API_TOKEN` (or `--api-token`) is set. Offline or live RO-Crate metadata can also be generated via `scripts/export_rocrate.py`.
+
+### Connection and request limits
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `--workers` | 16 | Maximum number of active HTTP connections per API process. |
+| `--request-timeout` | 15 seconds | Idle timeout for socket reads and writes. Neo4j operations use the driver's own timeouts. |
+| `--max-body-bytes` | 1,048,576 | Maximum request body size in bytes for `POST /policy` and `POST /hotswap`. |
+
+```bash
+pixi run python scripts/northbound_api.py --port 8080 \
+  --workers 8 --request-timeout 10 --max-body-bytes 2097152
+```
+
+Read requests can proceed concurrently. Policy updates and topology hot-swaps run one at a time within each API process, while their Neo4j transactions retain their existing commit behavior.
+
+Send POST bodies as UTF-8 JSON with one `Content-Length` header. The size limit includes UTF-8 bytes and any JSON whitespace. Clients using an HTTP library can pass a JSON body and let the library set the header.
+
+| Status | Meaning |
+| --- | --- |
+| `400 Bad Request` | Invalid body framing, incomplete body, or invalid JSON. |
+| `408 Request Timeout` | Reading a POST body timed out. |
+| `413 Content Too Large` | The declared body exceeds the configured size limit. |
+| `503 Service Unavailable` | All worker slots are in use or the database is unavailable. The JSON response identifies the cause when the connection can still carry a reply. |
+
+### Live concurrency test
+
+The regular Python tests exercise the server against simulated Neo4j operations. To also check concurrent hot-swaps and a policy update against Neo4j, point the integration test at an empty, disposable instance. The test creates service nodes and writes topology and policy data.
+
+```bash
+export ARARAT_NORTHBOUND_TEST_URI=bolt://localhost:7687
+export ARARAT_NORTHBOUND_TEST_PASSWORD="$NEO4J_PASSWORD"
+pixi run --locked python -m unittest discover -s tests -p test_northbound_server.py
+```
+
+Set `ARARAT_NORTHBOUND_TEST_USER` if the disposable instance uses an account other than `neo4j`.
