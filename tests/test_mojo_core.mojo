@@ -1,0 +1,515 @@
+from std.collections import Dict, List
+from std.math import log
+from std.testing import (
+    TestSuite,
+    assert_almost_equal,
+    assert_equal,
+    assert_false,
+    assert_raises,
+    assert_true,
+)
+
+from src.controller.neo4j_orchestrator import detect_feedback_edges
+from src.controller.sdn import AraratOrchestrator
+from src.core.hyperedge import Hyperedge
+from src.core.link import Link
+from src.core.node import Node
+from src.core.service import Service
+from src.core.workflow_node import WorkflowNode
+from src.infra.parser import WorkflowParser
+from src.optimization.bandwidth_allocation import BandwidthAllocator
+from src.optimization.heuristics import (
+    CoarseGrainedHeuristic,
+    FineGrainedHeuristic,
+    reserve_resources,
+)
+from src.sim.evaluation import EvaluationEngine
+from src.sim.topology import EuropeanCoreTopology
+
+
+def _ids1(a: Int) -> List[Int]:
+    var out = List[Int]()
+    out.append(a)
+    return out^
+
+
+def _ids2(a: Int, b: Int) -> List[Int]:
+    var out = List[Int]()
+    out.append(a)
+    out.append(b)
+    return out^
+
+
+def _ids3(a: Int, b: Int, c: Int) -> List[Int]:
+    var out = List[Int]()
+    out.append(a)
+    out.append(b)
+    out.append(c)
+    return out^
+
+
+def _assert_int_list_equal(actual: List[Int], expected: List[Int]) raises:
+    assert_equal(len(actual), len(expected))
+    for i in range(len(actual)):
+        assert_equal(actual[i], expected[i])
+
+
+def test_hyperedge_single_and_multi_source() raises:
+    var e1 = Hyperedge(1, "SYNC_FANOUT", 0, _ids2(1, 2), True, None)
+    assert_equal(e1.id, 1)
+    assert_equal(e1.label, "SYNC_FANOUT")
+    assert_equal(e1.source_id, 0)
+    _assert_int_list_equal(e1.source_ids, _ids1(0))
+    _assert_int_list_equal(e1.destination_ids, _ids2(1, 2))
+    assert_true(e1.has_source(0))
+    assert_false(e1.has_source(99))
+    assert_true(e1.is_blocking)
+    assert_true(e1.is_feedback is None)
+
+    var e2 = Hyperedge(2, "COHORT_FUSION", _ids2(0, 1), _ids2(4, 5), False, True)
+    assert_equal(e2.source_id, 0)
+    _assert_int_list_equal(e2.source_ids, _ids2(0, 1))
+    _assert_int_list_equal(e2.destination_ids, _ids2(4, 5))
+    assert_true(e2.has_source(0))
+    assert_true(e2.has_source(1))
+    assert_false(e2.has_source(2))
+    assert_false(e2.is_blocking)
+    assert_true(e2.is_feedback is not None)
+    assert_true(e2.is_feedback.value())
+
+    var e2_copy = e2.copy()
+    e2.destination_ids.append(6)
+    e2.is_feedback = Optional[Bool](False)
+    _assert_int_list_equal(e2_copy.destination_ids, _ids2(4, 5))
+    assert_true(e2_copy.is_feedback.value())
+
+
+def test_workflow_node_context_and_copy() raises:
+    var n = WorkflowNode(10, "Sensor", "local", "scripts/sensor.py")
+    assert_equal(n.id, 10)
+    assert_equal(n.name, "Sensor")
+    assert_equal(n.platform, "local")
+    assert_equal(n.image, "scripts/sensor.py")
+    assert_equal(n.join_mode, "ALL")
+
+    assert_almost_equal(n.get_context("missing"), 0.0, atol=1e-9)
+    n.update_context("gamma_power", 42.5)
+    assert_almost_equal(n.get_context("gamma_power"), 42.5, atol=1e-9)
+
+    var empty_inputs = Dict[String, Float64]()
+    var out = n.process(empty_inputs)
+    assert_almost_equal(out["gamma_power"], 42.5, atol=1e-9)
+    assert_almost_equal(out["processed_timestamp"], 1.0, atol=1e-9)
+
+    var n_copy = n.copy()
+    n.update_context("gamma_power", 99.0)
+    assert_almost_equal(n_copy.get_context("gamma_power"), 42.5, atol=1e-9)
+
+
+def test_node_power_and_carbon_model() raises:
+    var node = Node(0, "EDGE", 100.0, 1024.0, 100.0, 300.0, 1.25, 200.0, 0.05)
+    assert_false(node.is_active())
+    assert_almost_equal(node.current_power_w(), 0.0, atol=1e-9)
+    assert_almost_equal(node.carbon_rate_g_per_hr(), 0.0, atol=1e-9)
+
+    # Activate at 50% CPU utilization: P = 1.25 * (100 + (300 - 100) * 0.5) = 250.0 W
+    node.available_cpu = 50.0
+    assert_true(node.is_active())
+    assert_almost_equal(node.current_power_w(), 250.0, atol=1e-6)
+    # Carbon rate: (250.0 / 1000.0) * 200.0 = 50.0 gCO2e/h
+    assert_almost_equal(node.carbon_rate_g_per_hr(), 50.0, atol=1e-6)
+
+    var zero_cap = Node(1, "EDGE", 0.0, 512.0, 50.0, 100.0, 1.2, 100.0, 0.01)
+    assert_false(zero_cap.is_active())
+    assert_almost_equal(zero_cap.current_power_w(), 0.0, atol=1e-9)
+
+
+def test_link_and_service_copy() raises:
+    var link = Link(0, 1, 10000.0, 10.0, 0.002, 0.005)
+    assert_almost_equal(link.available_bandwidth, 10000.0, atol=1e-9)
+    var link_copy = link.copy()
+    link.available_bandwidth = 2500.0
+    assert_almost_equal(link_copy.available_bandwidth, 10000.0, atol=1e-9)
+    assert_almost_equal(link_copy.energy_per_mbps_w, 0.002, atol=1e-9)
+    assert_almost_equal(link_copy.unit_bw_cost, 0.005, atol=1e-9)
+
+    var svc = Service(3, "TRANSCODING", 12.0, 256.0, 500.0)
+    var svc_copy = svc.copy()
+    svc.cpu_required = 99.0
+    assert_equal(svc_copy.id, 3)
+    assert_equal(svc_copy.service_type, "TRANSCODING")
+    assert_almost_equal(svc_copy.cpu_required, 12.0, atol=1e-9)
+    assert_almost_equal(svc_copy.memory_required, 256.0, atol=1e-9)
+    assert_almost_equal(svc_copy.bandwidth_required, 500.0, atol=1e-9)
+
+
+def test_european_core_topology_structure() raises:
+    var topo = EuropeanCoreTopology()
+    assert_equal(len(topo.nodes), 12)
+    assert_equal(len(topo.links), 36)
+
+    assert_equal(topo.nodes[1].node_type, "Paris")
+    assert_almost_equal(topo.nodes[1].carbon_intensity, 50.0, atol=1e-6)
+    assert_equal(topo.nodes[7].node_type, "Zurich")
+    assert_almost_equal(topo.nodes[7].carbon_intensity, 30.0, atol=1e-6)
+    assert_equal(topo.nodes[5].node_type, "Warsaw")
+    assert_almost_equal(topo.nodes[5].carbon_intensity, 614.0, atol=1e-6)
+
+    for i in range(len(topo.links)):
+        assert_almost_equal(topo.links[i].bandwidth, 10000.0, atol=1e-6)
+        assert_almost_equal(topo.links[i].latency, 10.0, atol=1e-6)
+
+
+def test_evaluation_engine_segment_qoe() raises:
+    var eng = EvaluationEngine()
+    var q0 = eng.calculate_segment_qoe(1000.0, 0.0, 0.0)
+    assert_almost_equal(q0, log(Float64(1000.0)), atol=1e-6)
+
+    var q1 = eng.calculate_segment_qoe(1500.0, 1000.0, 0.2)
+    var expected_q1 = (
+        log(Float64(1500.0))
+        - abs(log(Float64(1500.0)) - log(Float64(1000.0)))
+        - 4.3 * 0.2
+    )
+    assert_almost_equal(q1, expected_q1, atol=1e-6)
+
+    assert_almost_equal(eng.calculate_segment_qoe(0.0, 0.0, 0.0), 0.0, atol=1e-9)
+    assert_almost_equal(eng.calculate_segment_qoe(-10.0, 0.0, 0.0), 0.0, atol=1e-9)
+
+
+def test_fine_grained_heuristic_paris_vs_london() raises:
+    var topo = EuropeanCoreTopology()
+    var heuristic = FineGrainedHeuristic()
+    # Paris (id 1) has 4 outgoing spans (40,000 Mbps) -> 597.4
+    var paris_score = heuristic.score_node(topo.nodes[1], topo.links)
+    # London (id 0) has 2 outgoing spans (20,000 Mbps) -> 397.4
+    var london_score = heuristic.score_node(topo.nodes[0], topo.links)
+
+    assert_almost_equal(paris_score, 597.4, atol=1e-4)
+    assert_almost_equal(london_score, 397.4, atol=1e-4)
+
+
+def test_marginal_power_carbon_and_cost() raises:
+    var heuristic = FineGrainedHeuristic()
+    var node = Node(1, "EDGE", 100.0, 1024.0, 100.0, 300.0, 1.25, 200.0, 0.05)
+    var links = List[Link]()
+    links.append(Link(1, 0, 1000.0, 5.0, 0.002, 0.01))
+    var svc = Service(0, "ANALYTICS", 10.0, 100.0, 50.0)
+
+    # Idle host: compute = 1.25 * 200 * 0.1 + 1.25 * 100 = 150.0 W, net = 50 * 0.002 = 0.1 W
+    var idle_power = heuristic.marginal_power_w(node, links, svc)
+    assert_almost_equal(idle_power, 150.1, atol=1e-6)
+    assert_almost_equal(
+        heuristic.marginal_carbon_g_hr(node, links, svc),
+        (150.1 / 1000.0) * 200.0,
+        atol=1e-6,
+    )
+    assert_almost_equal(
+        heuristic.marginal_cost_hr(node, links, svc),
+        (10.0 * 0.05) + (50.0 * 0.01),
+        atol=1e-6,
+    )
+
+    # Active host omits idle wake penalty: 25.0 + 0.1 = 25.1 W
+    node.available_cpu = 90.0
+    var active_power = heuristic.marginal_power_w(node, links, svc)
+    assert_almost_equal(active_power, 25.1, atol=1e-6)
+
+
+def test_fine_grained_heuristic_named_policies_and_filters() raises:
+    var heuristic = FineGrainedHeuristic()
+    var nodes = List[Node]()
+    # Node 0: SDN control node with huge CPU (must always be excluded)
+    nodes.append(Node(0, "SDN", 9999.0, 99999.0, 0.0, 0.0, 1.0, 0.0, 0.0))
+    # Node 1: Active EDGE host (avoids idle wake penalty under ENERGY_AWARE)
+    var n1 = Node(1, "EDGE", 100.0, 1024.0, 200.0, 300.0, 1.25, 500.0, 0.10)
+    n1.available_cpu = 80.0
+    nodes.append(n1^)
+    # Node 2: Idle FOG host with ultra-low carbon intensity
+    nodes.append(Node(2, "FOG", 100.0, 1024.0, 200.0, 300.0, 1.25, 5.0, 0.10))
+    # Node 3: Idle CLOUD host with highest bandwidth and lowest unit cost
+    nodes.append(Node(3, "CLOUD", 100.0, 1024.0, 200.0, 300.0, 1.25, 500.0, 0.001))
+
+    var links = List[Link]()
+    links.append(Link(1, 0, 5000.0, 10.0, 0.002, 0.01))
+    links.append(Link(2, 0, 5000.0, 10.0, 0.002, 0.01))
+    links.append(Link(3, 0, 15000.0, 10.0, 0.002, 0.0001))
+
+    var svc = Service(1, "ANALYTICS", 10.0, 100.0, 10.0)
+    assert_equal(heuristic.allocate_service_by_policy(nodes, links, svc, "LATENCY_FIRST"), 3)
+    assert_equal(heuristic.allocate_service_by_policy(nodes, links, svc, "ENERGY_AWARE"), 1)
+    assert_equal(heuristic.allocate_service_by_policy(nodes, links, svc, "CARBON_AWARE"), 2)
+    assert_equal(heuristic.allocate_service_by_policy(nodes, links, svc, "COST_AWARE"), 3)
+
+    var bal = heuristic.allocate_service_by_policy(nodes, links, svc, "BALANCED_GREEN")
+    assert_true(bal == 1 or bal == 2 or bal == 3)
+
+    var oversized = Service(2, "HUGE", 500.0, 100.0, 10.0)
+    assert_equal(heuristic.allocate_service_by_policy(nodes, links, oversized, "LATENCY_FIRST"), -1)
+
+
+def test_reserve_resources_and_coarse_heuristic() raises:
+    var nodes = List[Node]()
+    nodes.append(Node(0, "SDN", 500.0, 4096.0))
+    nodes.append(Node(1, "CLIENT", 400.0, 4096.0))
+    nodes.append(Node(2, "EDGE", 40.0, 512.0))
+    nodes.append(Node(3, "CLOUD", 100.0, 1024.0))
+
+    var svc = Service(0, "STREAMING", 25.0, 256.0, 100.0)
+    var coarse = CoarseGrainedHeuristic()
+    assert_equal(coarse.allocate_service(nodes, svc), 3)
+
+    assert_true(reserve_resources(nodes, 3, svc))
+    assert_almost_equal(nodes[3].available_cpu, 75.0, atol=1e-6)
+    assert_almost_equal(nodes[3].available_memory, 768.0, atol=1e-6)
+
+    var too_large = Service(1, "BIG", 90.0, 100.0, 10.0)
+    assert_false(reserve_resources(nodes, 3, too_large))
+    assert_almost_equal(nodes[3].available_cpu, 75.0, atol=1e-6)
+    assert_false(reserve_resources(nodes, 999, svc))
+    assert_equal(coarse.allocate_service(nodes, too_large), -1)
+
+
+def test_bandwidth_allocator() raises:
+    var alloc = BandwidthAllocator()
+    assert_almost_equal(alloc.calculate_required_bandwidth(1000.0, 1.25), 1250.0, atol=1e-6)
+
+    var links = List[Link]()
+    links.append(Link(0, 1, 1000.0, 5.0))
+    links.append(Link(1, 0, 1000.0, 5.0))
+
+    assert_true(alloc.allocate_bandwidth(links, 0, 1, 400.0))
+    assert_almost_equal(links[0].available_bandwidth, 600.0, atol=1e-6)
+    assert_almost_equal(links[1].available_bandwidth, 1000.0, atol=1e-6)
+
+    assert_false(alloc.allocate_bandwidth(links, 0, 1, 700.0))
+    assert_almost_equal(links[0].available_bandwidth, 600.0, atol=1e-6)
+    assert_false(alloc.allocate_bandwidth(links, 0, 2, 100.0))
+
+
+def test_detect_feedback_edges_acyclic_and_cycles() raises:
+    # Reversed node IDs without cycle -> []
+    var rev = List[Hyperedge]()
+    rev.append(Hyperedge(1, "E1", _ids1(1), _ids1(0), True, None))
+    _assert_int_list_equal(detect_feedback_edges(rev), List[Int]())
+
+    # Reversed multi-source chain -> []
+    var multi_rev = List[Hyperedge]()
+    multi_rev.append(Hyperedge(1, "E1", _ids2(4, 5), _ids2(2, 3), True, None))
+    multi_rev.append(Hyperedge(2, "E2", _ids2(2, 3), _ids1(0), True, None))
+    _assert_int_list_equal(detect_feedback_edges(multi_rev), List[Int]())
+
+    # Diamond DAG -> []
+    var diamond = List[Hyperedge]()
+    diamond.append(Hyperedge(1, "E1", _ids1(3), _ids2(1, 2), True, None))
+    diamond.append(Hyperedge(2, "E2", _ids1(1), _ids1(0), True, None))
+    diamond.append(Hyperedge(3, "E3", _ids1(2), _ids1(0), True, None))
+    _assert_int_list_equal(detect_feedback_edges(diamond), List[Int]())
+
+    # Ordered 2-cycle -> [2]
+    var loop2 = List[Hyperedge]()
+    loop2.append(Hyperedge(1, "E1", _ids1(0), _ids1(1), True, None))
+    loop2.append(Hyperedge(2, "E2", _ids1(1), _ids1(0), True, None))
+    _assert_int_list_equal(detect_feedback_edges(loop2), _ids1(2))
+
+    # Non-monotonic 3-cycle -> [3]
+    var loop3 = List[Hyperedge]()
+    loop3.append(Hyperedge(1, "E1", _ids1(0), _ids1(2), True, None))
+    loop3.append(Hyperedge(2, "E2", _ids1(2), _ids1(1), True, None))
+    loop3.append(Hyperedge(3, "E3", _ids1(1), _ids1(0), True, None))
+    _assert_int_list_equal(detect_feedback_edges(loop3), _ids1(3))
+
+    # Cycle after entry node: 5 -> 3 <-> 1 -> [3]
+    var after_entry = List[Hyperedge]()
+    after_entry.append(Hyperedge(1, "E1", _ids1(5), _ids1(3), True, None))
+    after_entry.append(Hyperedge(2, "E2", _ids1(3), _ids1(1), True, None))
+    after_entry.append(Hyperedge(3, "E3", _ids1(1), _ids1(3), True, None))
+    _assert_int_list_equal(detect_feedback_edges(after_entry), _ids1(3))
+
+    # Self-loop -> [1]
+    var self_loop = List[Hyperedge]()
+    self_loop.append(Hyperedge(1, "E1", _ids1(0), _ids1(0), True, None))
+    _assert_int_list_equal(detect_feedback_edges(self_loop), _ids1(1))
+
+    # Explicit is_feedback=True wins; explicit is_feedback=False shifts selection to other edge
+    var explicit_true = List[Hyperedge]()
+    explicit_true.append(Hyperedge(1, "E1", _ids1(1), _ids1(0), True, None))
+    explicit_true.append(Hyperedge(2, "E2", _ids1(0), _ids1(1), True, True))
+    _assert_int_list_equal(detect_feedback_edges(explicit_true), _ids1(2))
+
+    var explicit_false = List[Hyperedge]()
+    explicit_false.append(Hyperedge(1, "E1", _ids1(0), _ids1(1), True, None))
+    explicit_false.append(Hyperedge(2, "E2", _ids1(1), _ids1(0), True, False))
+    _assert_int_list_equal(detect_feedback_edges(explicit_false), _ids1(1))
+
+
+def test_detect_feedback_edges_errors() raises:
+    var no_loop_true = List[Hyperedge]()
+    no_loop_true.append(Hyperedge(1, "E1", _ids1(0), _ids1(1), True, True))
+    with assert_raises(contains="Hyperedge 1 has 'is_feedback' set to true"):
+        _ = detect_feedback_edges(no_loop_true)
+
+    var rev_true = List[Hyperedge]()
+    rev_true.append(Hyperedge(1, "E1", _ids1(1), _ids1(0), True, True))
+    with assert_raises(contains="Hyperedge 1 has 'is_feedback' set to true"):
+        _ = detect_feedback_edges(rev_true)
+
+    var entering_true = List[Hyperedge]()
+    entering_true.append(Hyperedge(1, "E1", _ids1(2), _ids1(0), True, True))
+    entering_true.append(Hyperedge(2, "E2", _ids1(0), _ids1(1), True, None))
+    entering_true.append(Hyperedge(3, "E3", _ids1(1), _ids1(0), True, None))
+    with assert_raises(contains="Hyperedge 1 has"):
+        _ = detect_feedback_edges(entering_true)
+
+    var leaving_true = List[Hyperedge]()
+    leaving_true.append(Hyperedge(1, "E1", _ids1(0), _ids1(1), True, None))
+    leaving_true.append(Hyperedge(2, "E2", _ids1(1), _ids1(0), True, None))
+    leaving_true.append(Hyperedge(3, "E3", _ids1(1), _ids1(2), True, True))
+    with assert_raises(contains="Hyperedge 3 has"):
+        _ = detect_feedback_edges(leaving_true)
+
+    var all_false = List[Hyperedge]()
+    all_false.append(Hyperedge(1, "E1", _ids1(0), _ids1(1), True, False))
+    all_false.append(Hyperedge(2, "E2", _ids1(1), _ids1(0), True, False))
+    with assert_raises(contains="set to false on every edge"):
+        _ = detect_feedback_edges(all_false)
+
+
+def test_detect_feedback_edges_deep_graph_iterative() raises:
+    var chain = List[Hyperedge]()
+    var n = 2000
+    for i in range(n - 1):
+        chain.append(Hyperedge(i, "C", _ids1(i), _ids1(i + 1), True, None))
+    _assert_int_list_equal(detect_feedback_edges(chain), List[Int]())
+
+    chain.append(Hyperedge(n - 1, "BACK", _ids1(n - 1), _ids1(0), True, None))
+    _assert_int_list_equal(detect_feedback_edges(chain), _ids1(n - 1))
+
+
+def test_sdn_orchestrator_validation_and_hotswap() raises:
+    var nodes = List[WorkflowNode]()
+    nodes.append(WorkflowNode(0, "N0"))
+    nodes.append(WorkflowNode(1, "N1"))
+
+    var valid_edges = List[Hyperedge]()
+    valid_edges.append(Hyperedge(1, "LINK", _ids1(0), _ids1(1), True))
+
+    var orch = AraratOrchestrator()
+    orch.initialize_workflow(nodes, valid_edges)
+    assert_equal(orch.node_status[0], "PENDING")
+    assert_equal(orch.node_status[1], "PENDING")
+    assert_false(orch.ack_signals[0])
+    assert_false(orch.ack_signals[1])
+
+    orch.emit_control_event(0, "ACK_RECEIVED")
+    assert_true(orch.ack_signals[0])
+    assert_false(orch.ack_signals[1])
+
+    var swap_edges = List[Hyperedge]()
+    swap_edges.append(Hyperedge(2, "SWAP", _ids1(1), _ids1(0), False))
+    orch.update_topology(swap_edges)
+    assert_equal(len(orch.hyperedges), 1)
+    assert_equal(orch.hyperedges[0].label, "SWAP")
+
+    var bad_dst = List[Hyperedge]()
+    bad_dst.append(Hyperedge(3, "BAD_DST", _ids1(0), _ids1(99), True))
+    with assert_raises(contains="unknown destination node ID: 99"):
+        orch.update_topology(bad_dst)
+
+    var bad_src = List[Hyperedge]()
+    bad_src.append(Hyperedge(4, "BAD_SRC", _ids1(88), _ids1(1), True))
+    with assert_raises(contains="unknown source node ID: 88"):
+        orch.initialize_workflow(nodes, bad_src)
+
+    var empty_src = List[Hyperedge]()
+    empty_src.append(Hyperedge(5, "EMPTY_SRC", List[Int](), _ids1(1), True))
+    with assert_raises(contains="empty sources"):
+        orch.initialize_workflow(nodes, empty_src)
+
+    var empty_dst = List[Hyperedge]()
+    empty_dst.append(Hyperedge(6, "EMPTY_DST", _ids1(0), List[Int](), True))
+    with assert_raises(contains="empty destinations"):
+        orch.initialize_workflow(nodes, empty_dst)
+
+
+def test_parser_security_and_edge_validation() raises:
+    var parser = WorkflowParser()
+    parser._validate_image_name("scripts/stimulator.py")
+    parser._validate_image_name("kathiravelulab/neuromod-pm:latest")
+
+    var forbidden = List[String]()
+    forbidden.append(";")
+    forbidden.append("&")
+    forbidden.append("|")
+    forbidden.append("`")
+    forbidden.append("$")
+    forbidden.append("(")
+    forbidden.append(")")
+    forbidden.append("<")
+    forbidden.append(">")
+    forbidden.append("\n")
+    forbidden.append("\r")
+    for i in range(len(forbidden)):
+        var bad_img = "img" + forbidden[i] + "evil"
+        with assert_raises(contains="Malicious character"):
+            parser._validate_image_name(bad_img)
+
+    var nodes = List[WorkflowNode]()
+    nodes.append(WorkflowNode(0, "N0"))
+    nodes.append(WorkflowNode(1, "N1"))
+
+    var ok_edges = List[Hyperedge]()
+    ok_edges.append(Hyperedge(1, "OK", _ids1(0), _ids1(1), True))
+    parser.validate_edge_references(nodes, ok_edges)
+
+    var empty_src = List[Hyperedge]()
+    empty_src.append(Hyperedge(1, "E", List[Int](), _ids1(1), True))
+    with assert_raises(contains="empty sources"):
+        parser.validate_edge_references(nodes, empty_src)
+
+    var empty_dst = List[Hyperedge]()
+    empty_dst.append(Hyperedge(1, "E", _ids1(0), List[Int](), True))
+    with assert_raises(contains="empty destinations"):
+        parser.validate_edge_references(nodes, empty_dst)
+
+    var unknown_src = List[Hyperedge]()
+    unknown_src.append(Hyperedge(1, "E", _ids1(8), _ids1(1), True))
+    with assert_raises(contains="unknown source node ID: 8"):
+        parser.validate_edge_references(nodes, unknown_src)
+
+    var unknown_dst = List[Hyperedge]()
+    unknown_dst.append(Hyperedge(1, "E", _ids1(0), _ids1(9), True))
+    with assert_raises(contains="unknown destination node ID: 9"):
+        parser.validate_edge_references(nodes, unknown_dst)
+
+
+def test_parser_loads_repo_workflows() raises:
+    var parser = WorkflowParser()
+
+    var neuro = parser.load_with_policy_from_yaml("workflows/neuromodulation.yaml")
+    var neuro_nodes = neuro[0].copy()
+    var neuro_edges = neuro[1].copy()
+    var neuro_policy = neuro[2]
+    assert_equal(len(neuro_nodes), 4)
+    assert_equal(len(neuro_edges), 4)
+    assert_equal(neuro_policy, "LATENCY_FIRST")
+    _assert_int_list_equal(detect_feedback_edges(neuro_edges), _ids1(4))
+
+    var multi = parser.load_with_policy_from_yaml("workflows/multisource_fusion.yaml")
+    var multi_nodes = multi[0].copy()
+    var multi_edges = multi[1].copy()
+    var multi_policy = multi[2]
+    assert_equal(len(multi_nodes), 6)
+    assert_equal(multi_nodes[4].join_mode, "ANY")
+    assert_equal(multi_nodes[5].join_mode, "ANY")
+    assert_equal(len(multi_edges), 2)
+    assert_equal(len(multi_edges[0].source_ids), 2)
+    assert_equal(len(multi_edges[0].destination_ids), 2)
+    assert_equal(len(multi_edges[1].source_ids), 2)
+    assert_equal(len(multi_edges[1].destination_ids), 2)
+    assert_equal(multi_policy, "LATENCY_FIRST")
+    _assert_int_list_equal(detect_feedback_edges(multi_edges), List[Int]())
+
+
+def main() raises:
+    TestSuite.discover_tests[__functions_in_module()]().run()

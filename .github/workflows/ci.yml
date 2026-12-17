@@ -17,6 +17,9 @@ jobs:
         with:
           pixi-version: v0.73.0
 
+      - name: Run Native Mojo Unit Tests
+        run: pixi run mojo run -I . tests/test_mojo_core.mojo
+
       - name: Run Python Automated Test Suite
         run: pixi run python -m unittest discover -s tests
 

@@ -118,7 +118,7 @@ Ararat/
 │   └── neuromod-pm/                 # Dockerized neural plant model (python:3.12-slim + plant_model.py)
 ├── workflows/          # YAML-based DHG workflow definitions
 ├── docs/               # Tutorial (docs/Tutorial.md) and User Guide (docs/USER-GUIDE.md)
-├── tests/              # Automated Python test suite (tests/test_all.py)
+├── tests/              # Native Mojo unit tests (test_mojo_core.mojo) & Python integration suite
 ├── CITATION.cff        # FAIR4RS CFF 1.2.0 software citation descriptor
 ├── codemeta.json       # FAIR4RS CodeMeta 2.0 JSON-LD descriptor
 ├── main.mojo           # CLI runner supporting --backend memory|neo4j
@@ -167,7 +167,10 @@ bash setup.sh
 ### Running Use Cases, CLI, and Tests
 
 ```bash
-# Run automated tests
+# Run native Mojo unit tests
+pixi run mojo run -I . tests/test_mojo_core.mojo
+
+# Run Python integration and API tests
 pixi run python -m unittest discover -s tests -p "test_*.py"
 
 # Run research use-case suite
