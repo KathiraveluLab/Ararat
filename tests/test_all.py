@@ -615,6 +615,14 @@ class TestNorthboundEndpoints(_NorthboundServer):
                 self.assertEqual(self._request("/hotswap", {"edges": [dict(edge, is_blocking=flag)]})[0], 200)
                 self.assertIs(self._created_edges()[1]["is_blocking"], stored)
 
+    def test_post_hotswap_rejects_boolean_id(self):
+        # true was accepted and stored as hyperedge id 1, because bool is a subclass of int.
+        edge = {"id": True, "label": "E", "source": 0, "destinations": [1]}
+        code, body = self._request("/hotswap", {"edges": [edge]})
+        self.assertEqual(code, 400)
+        self.assertIn("integer 'id'", body["error"])
+        self.assertEqual(self.driver.writes, [])
+
     def test_post_hotswap_rejects_unknown_node(self):
         edges = [{"id": 1, "label": "E", "source": 0, "destinations": [99]}]
         code, body = self._request("/hotswap", {"edges": edges})

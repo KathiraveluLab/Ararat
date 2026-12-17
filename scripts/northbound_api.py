@@ -150,7 +150,7 @@ def validate_hotswap_payload(payload, valid_node_ids=None):
         has_source = "source" in edge and edge["source"] is not None
         if not has_sources and not has_source:
             return False, f"Edge at index {idx} must provide integer 'source' or non-empty list 'sources'."
-        if not isinstance(edge["id"], int):
+        if not isinstance(edge["id"], int) or isinstance(edge["id"], bool):
             return False, f"Edge at index {idx} must have integer 'id'."
         if has_sources:
             srcs = edge["sources"]
