@@ -156,6 +156,8 @@ def validate_hotswap_payload(payload, valid_node_ids=None):
         if edge["id"] in seen_ids:
             return False, f"Duplicate hyperedge id: {edge['id']}."
         seen_ids.add(edge["id"])
+        if edge.get("is_feedback") is not None and not isinstance(edge["is_feedback"], bool):
+            return False, f"Edge at index {idx} must have boolean 'is_feedback' when provided."
         dests = edge["destinations"]
         if not isinstance(dests, list) or len(dests) == 0 or not all(isinstance(d, int) and not isinstance(d, bool) for d in dests):
             return False, f"Edge at index {idx} must have a non-empty list of integer 'destinations'."
@@ -169,10 +171,119 @@ def validate_hotswap_payload(payload, valid_node_ids=None):
     return True, None
 
 
+def _edge_sources(edge):
+    return edge["sources"] if edge.get("sources") is not None else [edge["source"]]
+
+
+def _check_true_flags(edges):
+    """
+    Raises ValueError if an edge marked is_feedback=True is not part of a loop, i.e. none of its
+    destinations leads back to one of its sources.
+    """
+    neighbours = {}
+    for e in edges:
+        for s in _edge_sources(e):
+            neighbours.setdefault(s, []).extend(e["destinations"])
+    for e in edges:
+        if e.get("is_feedback") is not True:
+            continue
+        reached = set(e["destinations"])
+        to_visit = list(reached)
+        while to_visit:
+            for nxt in neighbours.get(to_visit.pop(), []):
+                if nxt not in reached:
+                    reached.add(nxt)
+                    to_visit.append(nxt)
+        if reached.isdisjoint(_edge_sources(e)):
+            raise ValueError(f"Hyperedge {e['id']} has 'is_feedback' set to true but is not part of a loop.")
+
+
+def _find_back_edges(edges, feedback):
+    """
+    Runs one DFS over the workflow, ignoring the edges already in 'feedback'.
+    Returns (back_edges, replacements): the unflagged edges that close a loop, and the edges to
+    use instead when a loop closes on an edge marked is_feedback=False.
+    Uses a stack instead of recursion so long workflows do not hit the recursion limit.
+    """
+    WHITE, GREY, BLACK = 0, 1, 2  # unvisited, on current path, done
+    neighbours = {}
+    in_degree = {}
+    for e in edges:
+        sources = _edge_sources(e)
+        for n in sources + e["destinations"]:
+            neighbours.setdefault(n, [])
+            in_degree.setdefault(n, 0)
+        if e["id"] in feedback:
+            continue
+        for s in sources:
+            for d in e["destinations"]:
+                neighbours[s].append((d, e))
+                in_degree[d] += 1
+
+    state = {n: WHITE for n in neighbours}
+    back_edges = set()
+    replacements = set()
+
+    def replace_false_edge(loop):
+        """Picks the nearest unflagged edge, walking back along the loop."""
+        if any(e["id"] in replacements for e in loop):
+            return
+        for e in reversed(loop):
+            if e.get("is_feedback") is None:
+                replacements.add(e["id"])
+                return
+        raise ValueError("A loop has 'is_feedback' set to false on every edge, so it can never start.")
+
+    entries = sorted(n for n in in_degree if in_degree[n] == 0)
+    for start in entries + sorted(state):
+        if state[start] != WHITE:
+            continue
+        state[start] = GREY
+        path = [start]  # nodes on the current path
+        path_edges = []  # path_edges[k] leads from path[k] to path[k + 1]
+        arrows = [iter(neighbours[start])]  # arrows still to check for each node on the path
+        while path:
+            nxt, e = next(arrows[-1], (None, None))
+            if e is None:  # every arrow of this node is checked
+                state[path.pop()] = BLACK
+                arrows.pop()
+                if path_edges:
+                    path_edges.pop()
+            elif state[nxt] == GREY:
+                if e.get("is_feedback") is None:
+                    back_edges.add(e["id"])
+                else:
+                    replace_false_edge(path_edges[path.index(nxt):])
+            elif state[nxt] == WHITE:
+                state[nxt] = GREY
+                path.append(nxt)
+                path_edges.append(e)
+                arrows.append(iter(neighbours[nxt]))
+    return back_edges, replacements
+
+
+def detect_feedback_edges(edges):
+    """
+    Returns the ids of the hyperedges that close a loop.
+    An explicit 'is_feedback' value is respected; otherwise back-edges are found with DFS,
+    starting from nodes with no incoming edges, then from the lowest unvisited node id.
+    Raises ValueError if an edge marked true is not in a loop, or a loop has only false edges.
+    Must stay consistent with detect_feedback_edges in src/controller/neo4j_orchestrator.mojo.
+    """
+    _check_true_flags(edges)
+    feedback = {e["id"] for e in edges if e.get("is_feedback") is True}
+    while True:
+        back_edges, replacements = _find_back_edges(edges, feedback)
+        if not replacements:
+            return feedback | back_edges
+        feedback |= replacements
+
+
 def apply_hotswap_neo4j(driver, edges):
     """
     Atomically replaces :Hyperedge vertices and :OUTFLOW/:INFLOW relationships in Neo4j.
     """
+    feedback_ids = detect_feedback_edges(edges)
     t0 = time.perf_counter_ns()
     with driver.session() as session:
         tx = session.begin_transaction()
@@ -198,7 +309,7 @@ def apply_hotswap_neo4j(driver, edges):
             else:
                 sources = [int(edge["source"])]
             dests = [int(d) for d in edge["destinations"]]
-            is_fb = any(d <= s for s in sources for d in dests)
+            is_fb = edge["id"] in feedback_ids
             init_status = "ACTIVE" if is_fb else "IDLE"
             is_blocking = bool(edge.get("is_blocking", True))
             tx.run(

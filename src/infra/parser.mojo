@@ -212,6 +212,12 @@ struct WorkflowParser:
                     blocking_int = 1
             var sync = blocking_int == 1
             
+            var is_feedback: Optional[Bool] = None
+            if "is_feedback" in y_edge and y_edge["is_feedback"] is not None:
+                if not builtins.isinstance(y_edge["is_feedback"], builtins.bool):
+                    raise Error("[Parser Error] Hyperedge 'is_feedback' must be true or false for edge ID " + String(id_val))
+                is_feedback = Bool(y_edge["is_feedback"])
+
             var dests = List[Int]()
             var y_dests = y_edge["destinations"]
             if y_dests is None or not builtins.isinstance(y_dests, builtins.list) or len(y_dests) == 0:
@@ -234,7 +240,7 @@ struct WorkflowParser:
                         raise Error("[Parser Error] Hyperedge '" + label + "' (ID " + String(id_val) + ") references unknown destination node ID: " + String(dst_id))
                 
             print("   -> Hyperedge [" + label + "]: " + String(len(source_ids)) + " source(s) -> " + String(len(dests)) + " destination(s)")
-            edges.append(Hyperedge(id_val, label, source_ids, dests, sync))
+            edges.append(Hyperedge(id_val, label, source_ids, dests, sync, is_feedback))
             
         return edges^
 
