@@ -204,13 +204,15 @@ struct WorkflowParser:
             seen_edge_ids.append(id_val)
             
             var label = String(y_edge["label"])
-            var blocking_int: Int = 1
+            var sync = True
             if "is_blocking" in y_edge:
-                try:
-                    blocking_int = atol(String(y_edge["is_blocking"]))
-                except:
-                    blocking_int = 1
-            var sync = blocking_int == 1
+                var blocking = y_edge["is_blocking"]
+                if builtins.isinstance(blocking, builtins.bool):
+                    sync = Bool(blocking)
+                elif builtins.isinstance(blocking, builtins.int) and String(blocking) in ("0", "1"):
+                    sync = String(blocking) == "1"
+                else:
+                    raise Error("[Parser Error] Hyperedge 'is_blocking' must be true/false or 1/0 for edge ID " + String(id_val))
             
             var is_feedback: Optional[Bool] = None
             if "is_feedback" in y_edge and y_edge["is_feedback"] is not None:
