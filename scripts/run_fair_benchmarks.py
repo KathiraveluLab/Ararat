@@ -191,7 +191,7 @@ def bench_fair_http_and_security(driver, n=50, warmup=5):
             assert c_s200 == 200
             swap_200_times.append(dt_s200)
 
-        activities = [e for e in last_crate["@graph"] if "CreateAction" in e.get("@type", [])]
+        activities = [e for e in last_crate["@graph"] if "prov:Activity" in e.get("@type", [])]
         return {
             "get_provenance_rocrate": summarize(prov_times),
             "rocrate_payload_bytes": last_bytes,

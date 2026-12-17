@@ -165,6 +165,11 @@ class TestProfilesAndReferences(unittest.TestCase):
             self.assertEqual(language["@type"], "ComputerLanguage")
             self.assertTrue(language["name"])
 
+    def test_crate_without_runs_has_no_actions(self):
+        graph = by_id(crate_without_runs())
+        self.assertEqual(graph["./"]["mentions"], [])
+        self.assertFalse([e for e in graph.values() if any(t.endswith("Action") for t in types(e))])
+
     @unittest.skipUnless(HAS_YAML, "pyyaml not installed in host Python")
     def test_offline_exports(self):
         crates = export_crates()
@@ -175,6 +180,98 @@ class TestProfilesAndReferences(unittest.TestCase):
                 self.assertEqual(ref_ids(root["conformsTo"]), [WORKFLOW_RO_CRATE])
                 self.assertTrue(root["description"] and root["license"])
                 self.assert_references_resolve(crate)
+
+
+class TestRunProvenance(unittest.TestCase):
+    """Provenance Run Crate 0.5 (https://w3id.org/ro/wfrun/provenance/0.5) for crates with runs."""
+
+    def setUp(self):
+        self.crate = crate_with_runs()
+        self.graph = by_id(self.crate)
+        self.workflow = self.graph["#workflow-ararat"]
+
+    def of_type(self, type_name):
+        return [e for e in self.crate["@graph"] if type_name in types(e)]
+
+    def executions(self):
+        """The CreateActions of single nodes, in record order."""
+        execs = [a for a in self.of_type("CreateAction") if a["instrument"]["@id"] != "#workflow-ararat"]
+        self.assertEqual(len(execs), len(RECORDS))
+        return execs
+
+    def test_one_action_for_the_whole_run(self):
+        # Workflow Run Crate: a CreateAction MUST have the main workflow as instrument.
+        runs = [a for a in self.of_type("CreateAction") if a["instrument"]["@id"] == "#workflow-ararat"]
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0]["actionStatus"], "http://schema.org/CompletedActionStatus")
+        self.assertEqual(runs[0]["endTime"], "2026-12-01T10:00:03+00:00")
+        self.assertIn(runs[0]["@id"], ref_ids(self.graph["./"]["mentions"]))
+
+    def test_each_execution_is_an_action_of_its_node(self):
+        # Process Run Crate: the action's instrument is the tool that ran, not the whole workflow.
+        execs = self.executions()
+        self.assertEqual([a["instrument"]["@id"] for a in execs], ["#node-0", "#node-1", "#node-0"])
+        self.assertEqual(self.graph["#node-0"]["@type"], "SoftwareApplication")
+        self.assertEqual(self.graph["#node-1"]["name"], "Fusion")
+        self.assertEqual(self.graph["#node-0"]["ararat:image"], "scripts/multisource_agents/sensor.py")
+        self.assertEqual(execs[1]["agent"], {"@id": "#agent-worker-1"})
+        mentioned = ref_ids(self.graph["./"]["mentions"])
+        for action in execs:
+            self.assertIn(action["@id"], mentioned)
+
+    def test_record_time_is_the_end_of_the_execution(self):
+        # The orchestrator writes timestamp_utc after the node finishes, so it is not a start time.
+        for action, record in zip(self.executions(), RECORDS):
+            self.assertEqual(action["endTime"], record["timestamp_utc"])
+            self.assertNotIn("startTime", action)
+
+    def test_policy_stays_with_each_execution(self):
+        self.assertEqual([a["prov:used"]["policy"] for a in self.executions()],
+                         ["LATENCY_FIRST", "LATENCY_FIRST", "CARBON_AWARE"])
+
+    def test_outputs_are_entities(self):
+        for action in self.executions():
+            output = self.graph[action["result"]["@id"]]
+            self.assertEqual(output["@type"], "CreativeWork")
+            self.assertEqual((output["sha256"], output["contentSize"]), ("ab" * 32, 42))
+            self.assertEqual(output["encodingFormat"], "application/json")
+
+    def test_workflow_lists_the_executed_tools_and_their_steps(self):
+        # Provenance Run Crate: tools in hasPart MUST be the instrument of an action, so a node
+        # that never ran (node 2 here) is not listed. A workflow with steps MUST be a HowTo.
+        self.assertEqual(ref_ids(self.workflow["hasPart"]), ["#node-0", "#node-1"])
+        self.assertIn("HowTo", types(self.workflow))
+        steps = [self.graph[s] for s in ref_ids(self.workflow["step"])]
+        self.assertEqual([s["@type"] for s in steps], ["HowToStep", "HowToStep"])
+        self.assertEqual([s["workExample"]["@id"] for s in steps], ["#node-0", "#node-1"])
+        self.assertEqual([s["position"] for s in steps], [0, 1])
+        self.assertEqual(self.workflow["ararat:nodeCount"], 3)
+
+    def test_control_action_per_execution(self):
+        controls = self.of_type("ControlAction")
+        execs = self.executions()
+        self.assertEqual([c["object"]["@id"] for c in controls], [a["@id"] for a in execs])
+        self.assertEqual([c["instrument"]["@id"] for c in controls], ["#step-0", "#step-1", "#step-0"])
+
+    def test_organize_action_ties_engine_steps_and_run(self):
+        organize = self.of_type("OrganizeAction")
+        self.assertEqual(len(organize), 1)
+        engine = self.graph[organize[0]["instrument"]["@id"]]
+        self.assertEqual(engine["@type"], "SoftwareApplication")
+        self.assertEqual(ref_ids(organize[0]["object"]), [c["@id"] for c in self.of_type("ControlAction")])
+        run = self.graph[organize[0]["result"]["@id"]]
+        self.assertEqual(run["instrument"], {"@id": "#workflow-ararat"})
+
+    def test_failed_execution_fails_the_run(self):
+        records = RECORDS + [_record(NODES[1], "FAILED", "2026-12-01T10:00:04+00:00")]
+        crate = crate_with_runs(records)
+        failed = "http://schema.org/FailedActionStatus"
+        statuses = {e["@id"]: e.get("actionStatus") for e in crate["@graph"]}
+        self.assertEqual(statuses["#exec-3-1"], failed)
+        self.assertEqual(statuses["#control-3-1"], failed)
+        self.assertEqual(statuses["#run"], failed)
+        self.assertEqual(statuses["#organize"], failed)
+        self.assertEqual(statuses["#exec-0-0"], "http://schema.org/CompletedActionStatus")
 
 
 if __name__ == "__main__":

@@ -441,6 +441,12 @@ RUN_CRATE_PROFILES = [
      "name": f"{kind.capitalize()} Run Crate", "version": "0.5"}
     for kind in ("process", "workflow", "provenance")
 ]
+ARARAT_ENGINE = {
+    "@id": "https://github.com/KathiraveluLab/Ararat",
+    "@type": "SoftwareApplication",
+    "name": "Ararat",
+    "url": "https://github.com/KathiraveluLab/Ararat",
+}
 WORKFLOW_LANGUAGE = {
     "@id": "https://mojolang.org/docs/",
     "@type": "ComputerLanguage",
@@ -455,20 +461,38 @@ def _count(n, noun):
 
 def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="Ararat Workflow", workflow_sha256=""):
     """
-    Builds a standards-compliant Workflow Run RO-Crate 1.1 JSON-LD document with
-    W3C PROV activity, agent, and entity lineage across workflow executions.
+    Builds an RO-Crate 1.1 JSON-LD document for an Ararat workflow.
+
+    With execution records it follows the Provenance Run Crate 0.5 profile: each executed
+    ServiceNode is a tool in the workflow's hasPart with a HowToStep, each :ExecutionRecord is
+    a CreateAction of that tool with a ControlAction linking it to its step, one CreateAction
+    stands for the whole run, and an OrganizeAction ties the run to the Ararat engine.
+    Without records it describes only the workflow, as a Workflow RO-Crate 1.0.
     """
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
     wf_id = "#workflow-ararat"
     policy_name = policy_info.get("policy", "LATENCY_FIRST") if policy_info else "LATENCY_FIRST"
+    completed = "http://schema.org/CompletedActionStatus"
+    failed = "http://schema.org/FailedActionStatus"
 
-    action_ids = []
     agents = {}
-    graph_entities = []
+    tools = {}  # node id -> tool, in order of first execution
+    executions = []
+    controls = []
+    outputs = []
 
     for idx, rec in enumerate(records):
-        act_id = f"#exec-{idx}-{rec.get('node_id', idx)}"
-        action_ids.append({"@id": act_id})
+        node_id = rec.get("node_id", idx)
+        node_name = rec.get("node_name", "ServiceNode")
+        tool_id = f"#node-{node_id}"
+        if node_id not in tools:
+            tools[node_id] = {
+                "@id": tool_id,
+                "@type": "SoftwareApplication",
+                "name": node_name,
+                "ararat:platform": rec.get("platform", ""),
+                "ararat:image": rec.get("image", ""),
+            }
         worker_id = str(rec.get("worker_id", "worker-0"))
         agent_id = f"#agent-{worker_id}"
         if agent_id not in agents:
@@ -477,32 +501,72 @@ def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="
                 "@type": ["SoftwareApplication", "prov:Agent"],
                 "name": worker_id,
             }
-        status = str(rec.get("status", "COMPLETED"))
-        action_status = (
-            "http://schema.org/CompletedActionStatus"
-            if status == "COMPLETED"
-            else "http://schema.org/FailedActionStatus"
-        )
-        graph_entities.append({
+        action_status = completed if str(rec.get("status", "COMPLETED")) == "COMPLETED" else failed
+        act_id = f"#exec-{idx}-{node_id}"
+        out_id = f"#output-{idx}-{node_id}"
+        executions.append({
             "@id": act_id,
             "@type": ["CreateAction", "prov:Activity"],
-            "name": f"Execute {rec.get('node_name', 'ServiceNode')} ({rec.get('node_id', idx)})",
-            "instrument": {"@id": wf_id},
+            "name": f"Execute {node_name} ({node_id})",
+            "instrument": {"@id": tool_id},
             "agent": {"@id": agent_id},
-            "startTime": rec.get("timestamp_utc", now_iso),
+            # The orchestrator writes timestamp_utc once the node has finished.
+            "endTime": rec.get("timestamp_utc", now_iso),
             "actionStatus": action_status,
             "prov:used": {
-                "nodeId": rec.get("node_id"),
+                "nodeId": node_id,
                 "platform": rec.get("platform", ""),
                 "image": rec.get("image", ""),
                 "policy": rec.get("policy", policy_name),
             },
-            "result": {
-                "sha256": rec.get("output_sha256", ""),
-                "contentSize": rec.get("output_bytes", 0),
-                "encodingFormat": "application/json",
-            },
+            "result": {"@id": out_id},
         })
+        outputs.append({
+            "@id": out_id,
+            "@type": "CreativeWork",
+            "name": f"Output of {node_name} ({node_id})",
+            "sha256": rec.get("output_sha256", ""),
+            "contentSize": rec.get("output_bytes", 0),
+            "encodingFormat": "application/json",
+        })
+        controls.append({
+            "@id": f"#control-{idx}-{node_id}",
+            "@type": "ControlAction",
+            "name": f"Orchestrate {node_name} ({node_id})",
+            "instrument": {"@id": f"#step-{node_id}"},
+            "object": {"@id": act_id},
+            "actionStatus": action_status,
+        })
+
+    steps = [
+        {"@id": f"#step-{node_id}", "@type": "HowToStep", "position": pos, "workExample": {"@id": tool["@id"]}}
+        for pos, (node_id, tool) in enumerate(tools.items())
+    ]
+    run_entities = []
+    if records:
+        run_status = failed if any(e["actionStatus"] == failed for e in executions) else completed
+        run_end = max(e["endTime"] for e in executions)
+        run_entities = [
+            {
+                "@id": "#run",
+                "@type": "CreateAction",
+                "name": f"Run of {workflow_name}",
+                "instrument": {"@id": wf_id},
+                "endTime": run_end,
+                "actionStatus": run_status,
+            },
+            ARARAT_ENGINE,
+            {
+                "@id": "#organize",
+                "@type": "OrganizeAction",
+                "name": f"Orchestration of {workflow_name} by Ararat",
+                "instrument": {"@id": ARARAT_ENGINE["@id"]},
+                "object": [{"@id": c["@id"]} for c in controls],
+                "result": {"@id": "#run"},
+                "endTime": run_end,
+                "actionStatus": run_status,
+            },
+        ]
 
     profiles = (RUN_CRATE_PROFILES if records else []) + [WORKFLOW_RO_CRATE]
     if records:
@@ -521,7 +585,7 @@ def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="
         "datePublished": now_iso,
         "conformsTo": [{"@id": p["@id"]} for p in profiles],
         "mainEntity": {"@id": wf_id},
-        "mentions": action_ids,
+        "mentions": [{"@id": e["@id"]} for e in run_entities[:1] + executions],
         "hasPart": [{"@id": wf_id}],
     }
     metadata_desc = {
@@ -542,6 +606,10 @@ def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="
         "ararat:nodeCount": len(nodes),
         "ararat:hyperedgeCount": len(edges),
     }
+    if steps:
+        workflow_entity["@type"].append("HowTo")
+        workflow_entity["hasPart"] = [{"@id": t["@id"]} for t in tools.values()]
+        workflow_entity["step"] = [{"@id": s["@id"]} for s in steps]
 
     return {
         "@context": [
@@ -549,7 +617,8 @@ def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="
             {"prov": "http://www.w3.org/ns/prov#", "ararat": "https://github.com/kathiravelulab/ararat#"},
         ],
         "@graph": [metadata_desc, root_dataset, workflow_entity, WORKFLOW_LANGUAGE, CRATE_LICENSE]
-        + profiles + list(agents.values()) + graph_entities,
+        + profiles + list(tools.values()) + steps + list(agents.values())
+        + run_entities + controls + executions + outputs,
     }
 
 

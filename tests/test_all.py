@@ -827,9 +827,9 @@ class TestNorthboundAndBandwidth(unittest.TestCase):
         self.assertEqual(ids["ro-crate-metadata.json"]["@type"], "CreativeWork")
         self.assertEqual(ids["#workflow-ararat"]["programmingLanguage"]["@id"], "https://mojolang.org/docs/")
         self.assertEqual(ids["#workflow-ararat"]["ararat:placementPolicy"], "ENERGY_AWARE")
-        actions = [e for e in crate["@graph"] if "CreateAction" in e.get("@type", [])]
+        actions = [e for e in crate["@graph"] if "prov:Activity" in e.get("@type", [])]
         self.assertEqual(len(actions), 1)
-        self.assertEqual(actions[0]["result"]["sha256"], "abc123")
+        self.assertEqual(ids[actions[0]["result"]["@id"]]["sha256"], "abc123")
 
     @unittest.skipUnless(HAS_YAML, "pyyaml not installed in host Python")
     def test_fair4rs_metadata_files(self):
