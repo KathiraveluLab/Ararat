@@ -12,3 +12,6 @@ scripts/run_usecase_carbon_eo.py linguist-detectable=false
 scripts/multisource_agents/** linguist-detectable=false
 scripts/run_usecase_multisource.py linguist-detectable=false
 scripts/run_singularity_benchmark.py linguist-detectable=false
+
+# Exclude automated test suites and fixtures from GitHub language stats
+tests/** linguist-detectable=false
