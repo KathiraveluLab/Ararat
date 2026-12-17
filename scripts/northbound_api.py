@@ -165,6 +165,11 @@ def validate_hotswap_payload(payload, valid_node_ids=None):
         seen_ids.add(edge["id"])
         if edge.get("is_feedback") is not None and not isinstance(edge["is_feedback"], bool):
             return False, f"Edge at index {idx} must have boolean 'is_feedback' when provided."
+        if "is_blocking" in edge:
+            blk = edge["is_blocking"]
+            # bool() would turn any other value, even "false", into a blocking or non-blocking edge.
+            if not (isinstance(blk, bool) or (type(blk) is int and blk in (0, 1))):
+                return False, f"Edge at index {idx} must have 'is_blocking' set to true/false or 1/0 when provided."
         dests = edge["destinations"]
         if not isinstance(dests, list) or len(dests) == 0 or not all(isinstance(d, int) and not isinstance(d, bool) for d in dests):
             return False, f"Edge at index {idx} must have a non-empty list of integer 'destinations'."

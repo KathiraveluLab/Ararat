@@ -601,6 +601,20 @@ class TestNorthboundEndpoints(_NorthboundServer):
         self.assertEqual((created[1]["is_blocking"], created[1]["is_feedback"]), (True, False))
         self.assertEqual((created[2]["is_blocking"], created[2]["is_feedback"]), (False, True))
 
+    def test_post_hotswap_validates_is_blocking(self):
+        # "false" was stored as a blocking edge, because bool("false") is True.
+        edge = {"id": 1, "label": "E", "source": 0, "destinations": [1]}
+        for flag in ("false", "true", 2, -1, 0.0, None, []):
+            with self.subTest(flag=flag):
+                code, body = self._request("/hotswap", {"edges": [dict(edge, is_blocking=flag)]})
+                self.assertEqual(code, 400)
+                self.assertIn("is_blocking", body["error"])
+        self.assertEqual(self.driver.writes, [])
+        for flag, stored in ((True, True), (False, False), (1, True), (0, False)):
+            with self.subTest(flag=flag):
+                self.assertEqual(self._request("/hotswap", {"edges": [dict(edge, is_blocking=flag)]})[0], 200)
+                self.assertIs(self._created_edges()[1]["is_blocking"], stored)
+
     def test_post_hotswap_rejects_unknown_node(self):
         edges = [{"id": 1, "label": "E", "source": 0, "destinations": [99]}]
         code, body = self._request("/hotswap", {"edges": edges})
