@@ -170,6 +170,33 @@ def validate_hotswap_payload(payload, valid_node_ids=None):
     return True, None
 
 
+def _edge_sources(edge):
+    return edge["sources"] if edge.get("sources") is not None else [edge["source"]]
+
+
+def _check_true_flags(edges):
+    """
+    Raises ValueError if an edge marked is_feedback=True is not part of a loop, i.e. none of its
+    destinations leads back to one of its sources.
+    """
+    neighbours = {}
+    for e in edges:
+        for s in _edge_sources(e):
+            neighbours.setdefault(s, []).extend(e["destinations"])
+    for e in edges:
+        if e.get("is_feedback") is not True:
+            continue
+        reached = set(e["destinations"])
+        to_visit = list(reached)
+        while to_visit:
+            for nxt in neighbours.get(to_visit.pop(), []):
+                if nxt not in reached:
+                    reached.add(nxt)
+                    to_visit.append(nxt)
+        if reached.isdisjoint(_edge_sources(e)):
+            raise ValueError(f"Hyperedge {e['id']} has 'is_feedback' set to true but is not part of a loop.")
+
+
 def _find_back_edges(edges, feedback):
     """
     Runs one DFS over the workflow, ignoring the edges already in 'feedback'.
@@ -181,7 +208,7 @@ def _find_back_edges(edges, feedback):
     neighbours = {}
     in_degree = {}
     for e in edges:
-        sources = e["sources"] if e.get("sources") is not None else [e["source"]]
+        sources = _edge_sources(e)
         for n in sources + e["destinations"]:
             neighbours.setdefault(n, [])
             in_degree.setdefault(n, 0)
@@ -239,8 +266,10 @@ def detect_feedback_edges(edges):
     Returns the ids of the hyperedges that close a loop.
     An explicit 'is_feedback' value is respected; otherwise back-edges are found with DFS,
     starting from nodes with no incoming edges, then from the lowest unvisited node id.
+    Raises ValueError if an edge marked true is not in a loop, or a loop has only false edges.
     Must stay consistent with detect_feedback_edges in src/controller/neo4j_orchestrator.mojo.
     """
+    _check_true_flags(edges)
     feedback = {e["id"] for e in edges if e.get("is_feedback") is True}
     while True:
         back_edges, replacements = _find_back_edges(edges, feedback)

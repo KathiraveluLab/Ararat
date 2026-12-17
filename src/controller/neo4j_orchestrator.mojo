@@ -10,6 +10,46 @@ from src.optimization.bandwidth_allocation import BandwidthAllocator
 from src.core.service import Service
 
 
+def _check_true_flags(edges: List[Hyperedge]) raises:
+    """
+    Raises an error if an edge marked is_feedback=True is not part of a loop, i.e. none of its
+    destinations leads back to one of its sources.
+    """
+    var neighbours = Dict[Int, List[Int]]()
+    for i in range(len(edges)):
+        for s in range(len(edges[i].source_ids)):
+            var src = edges[i].source_ids[s]
+            if src not in neighbours:
+                neighbours[src] = List[Int]()
+            for d in range(len(edges[i].destination_ids)):
+                neighbours[src].append(edges[i].destination_ids[d])
+    for i in range(len(edges)):
+        if edges[i].is_feedback is None or not edges[i].is_feedback.value():
+            continue
+        var reached = Dict[Int, Bool]()
+        var to_visit = List[Int]()
+        for d in range(len(edges[i].destination_ids)):
+            reached[edges[i].destination_ids[d]] = True
+            to_visit.append(edges[i].destination_ids[d])
+        while len(to_visit) > 0:
+            var node = to_visit.pop()
+            if node not in neighbours:
+                continue
+            for k in range(len(neighbours[node])):
+                var nxt = neighbours[node][k]
+                if nxt not in reached:
+                    reached[nxt] = True
+                    to_visit.append(nxt)
+        var in_loop = False
+        for s in range(len(edges[i].source_ids)):
+            if edges[i].source_ids[s] in reached:
+                in_loop = True
+        if not in_loop:
+            raise Error(
+                "Hyperedge " + String(edges[i].id) + " has 'is_feedback' set to true but is not part of a loop."
+            )
+
+
 def _find_back_edges(
     edges: List[Hyperedge],
     feedback: List[Bool],
@@ -108,8 +148,10 @@ def detect_feedback_edges(edges: List[Hyperedge]) raises -> List[Int]:
     Returns the ids of the hyperedges that close a loop.
     An explicit is_feedback value is respected; otherwise back-edges are found with DFS,
     starting from nodes with no incoming edges, then from the lowest unvisited node id.
+    Raises an error if an edge marked true is not in a loop, or a loop has only false edges.
     Must stay consistent with detect_feedback_edges in scripts/northbound_api.py.
     """
+    _check_true_flags(edges)
     var feedback = List[Bool]()
     for i in range(len(edges)):
         feedback.append(edges[i].is_feedback is not None and edges[i].is_feedback.value())

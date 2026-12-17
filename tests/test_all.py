@@ -567,17 +567,36 @@ class TestFeedbackEdgeDetection(unittest.TestCase):
         ("explicit_false_three_nodes", [(1, [0], [1], False), (2, [1], [2], None), (3, [2], [0], False)], [2]),
         ("explicit_false_no_loop", [(1, [1], [0], False)], []),
         ("self_loop", [(1, [0], [0], None)], [1]),
+        ("explicit_true_self_loop", [(1, [0], [0], True)], [1]),
+        ("explicit_true_one_destination_in_loop", [(1, [0], [1], None), (2, [1], [2, 0], True)], [2]),
+        ("explicit_true_one_source_in_loop", [(1, [0], [1], None), (2, [2, 1], [0], True)], [2]),
+        ("explicit_true_twice_in_loop", [(1, [0], [1], True), (2, [1], [0], True)], [1, 2]),
     ]
+
+    # (name, edges as in CASES, expected error)
+    ERROR_CASES = [
+        ("true_without_loop", [(1, [0], [1], True)], "Hyperedge 1 has 'is_feedback' set to true"),
+        ("true_reversed_ids", [(1, [1], [0], True)], "Hyperedge 1 has 'is_feedback' set to true"),
+        ("true_leaving_loop", [(1, [0], [1], None), (2, [1], [0], None), (3, [1], [2], True)], "Hyperedge 3 has"),
+        ("true_entering_loop", [(1, [2], [0], True), (2, [0], [1], None), (3, [1], [0], None)], "Hyperedge 1 has"),
+        ("loop_with_only_false", [(1, [0], [1], False), (2, [1], [0], False)], "set to false on every edge"),
+    ]
+
+    @staticmethod
+    def _payload(edges):
+        return [
+            {"id": i, "label": "E", "sources": s, "destinations": d, "is_feedback": f}
+            for i, s, d, f in edges
+        ]
 
     def test_python_detection(self):
         from scripts.northbound_api import detect_feedback_edges
         for name, edges, expected in self.CASES:
-            payload = [
-                {"id": i, "label": name, "sources": s, "destinations": d, "is_feedback": f}
-                for i, s, d, f in edges
-            ]
             with self.subTest(name):
-                self.assertEqual(sorted(detect_feedback_edges(payload)), expected)
+                self.assertEqual(sorted(detect_feedback_edges(self._payload(edges))), expected)
+        for name, edges, message in self.ERROR_CASES:
+            with self.subTest(name), self.assertRaisesRegex(ValueError, message):
+                detect_feedback_edges(self._payload(edges))
 
     def test_mojo_detection_matches(self):
         mojo_bin = shutil.which("mojo")
@@ -590,15 +609,18 @@ class TestFeedbackEdgeDetection(unittest.TestCase):
             "",
             "def main() raises:",
         ]
-        for name, edges, _ in self.CASES:
+        for name, edges, _ in self.CASES + self.ERROR_CASES:
             lines.append(f"    var {name} = List[Hyperedge]()")
             for i, s, d, f in edges:
                 lines.append(
                     f"    {name}.append(Hyperedge({i}, \"{name}\", {s}, {d}, True, {f}))"
                 )
             lines.append(f"    var out_{name} = String(\"{name}:\")")
-            lines.append(f"    for edge_id in detect_feedback_edges({name}):")
-            lines.append(f"        out_{name} += String(edge_id) + \",\"")
+            lines.append("    try:")
+            lines.append(f"        for edge_id in detect_feedback_edges({name}):")
+            lines.append(f"            out_{name} += String(edge_id) + \",\"")
+            lines.append("    except err:")
+            lines.append(f"        out_{name} += String(err)")
             lines.append(f"    print(out_{name})")
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "check_feedback.mojo")
@@ -609,6 +631,9 @@ class TestFeedbackEdgeDetection(unittest.TestCase):
         for name, _, expected in self.CASES:
             with self.subTest(name):
                 self.assertIn(f"{name}:" + "".join(f"{i}," for i in expected) + "\n", res.stdout)
+        for name, _, message in self.ERROR_CASES:
+            with self.subTest(name):
+                self.assertRegex(res.stdout, f"{name}:.*{message}")
 
     def test_long_workflows_do_not_hit_recursion_limit(self):
         from scripts.northbound_api import detect_feedback_edges
@@ -617,15 +642,6 @@ class TestFeedbackEdgeDetection(unittest.TestCase):
         self.assertEqual(detect_feedback_edges(chain), set())
         ring = chain[:-1] + [{"id": size - 1, "sources": [size - 1], "destinations": [0]}]
         self.assertEqual(detect_feedback_edges(ring), {size - 1})
-
-    def test_loop_with_every_edge_false_is_rejected(self):
-        from scripts.northbound_api import detect_feedback_edges
-        edges = [
-            {"id": 1, "sources": [0], "destinations": [1], "is_feedback": False},
-            {"id": 2, "sources": [1], "destinations": [0], "is_feedback": False},
-        ]
-        with self.assertRaises(ValueError):
-            detect_feedback_edges(edges)
 
     def test_hotswap_rejects_non_boolean_flag(self):
         from scripts.northbound_api import validate_hotswap_payload
