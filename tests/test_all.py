@@ -580,6 +580,16 @@ class TestNorthboundEndpoints(_NorthboundServer):
                 self.assertIn("error", body)
         self.assertEqual(self.driver.writes, [])
 
+    def test_post_policy_rejects_non_finite_weights(self):
+        # NaN and Infinity were stored and served back by GET /policy as invalid JSON.
+        # An integer too large for a float crashed the handler without a reply.
+        for value in (b"NaN", b"Infinity", b"1e400", b"1" + b"0" * 400):
+            with self.subTest(value=value[:12]):
+                code, body = self._request("/policy", raw=b'{"policy": "ENERGY_AWARE", "eta_w": ' + value + b"}")
+                self.assertEqual(code, 400)
+                self.assertIn("eta_w", body["error"])
+        self.assertEqual(self.driver.writes, [])
+
     def test_post_hotswap_replaces_edges(self):
         code, body = self._request("/hotswap", {"edges": self.LOOP})
         self.assertEqual(code, 200)

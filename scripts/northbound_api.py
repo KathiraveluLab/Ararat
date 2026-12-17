@@ -13,6 +13,7 @@ import datetime
 import hashlib
 import hmac
 import json
+import math
 import os
 import sys
 import time
@@ -57,6 +58,12 @@ def validate_policy_payload(payload):
             val = payload[w_key]
             if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
                 return False, f"Weight '{w_key}' must be a non-negative number."
+            try:
+                finite = math.isfinite(val)
+            except OverflowError:  # an int too large to convert to float
+                finite = False
+            if not finite:
+                return False, f"Weight '{w_key}' must be a finite number."
     return True, None
 
 
