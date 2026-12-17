@@ -484,7 +484,6 @@ def make_handler(driver, api_token=None):
                     edges = [dict(r) for r in session.run(
                         "MATCH (s:ServiceNode)-[:OUTFLOW]->(e:Hyperedge)-[:INFLOW]->(d:ServiceNode) "
                         "RETURN e.id AS id, e.label AS label, e.status AS status, e.is_blocking AS is_blocking, "
-                        "coalesce(e.is_feedback, false) AS is_feedback, "
                         "collect(DISTINCT s.id) AS sources, min(s.id) AS source, "
                         "collect(DISTINCT d.id) AS destinations ORDER BY e.id"
                     )]
