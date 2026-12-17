@@ -418,13 +418,12 @@ struct Neo4jOrchestrator:
         optionally materializing physical :NetworkNode placement (:MAPPED_TO) bindings.
         """
         var parser = WorkflowParser()
-        var nodes = parser.load_nodes_from_yaml(yaml_path)
-        var edges = parser.load_edges_from_yaml(yaml_path)
-        var policy = parser.load_policy_from_yaml(yaml_path)
-        self.initialize_workflow(nodes, edges)
+        var workflow = parser.load_with_policy_from_yaml(yaml_path)
+        var policy = workflow[2].copy()
+        self.initialize_workflow(workflow[0], workflow[1])
         self.set_active_policy(policy)
         if place_topology:
-            self.place_workflow_on_topology(nodes, policy)
+            self.place_workflow_on_topology(workflow[0], policy)
         _ = self.check_cycles()
 
     def hot_swap_topology(self, new_edges: List[Hyperedge]) raises:

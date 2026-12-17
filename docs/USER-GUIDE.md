@@ -59,9 +59,13 @@ edges:
 - `platform`: Target runtime (`local`, `docker`, or `singularity`).
 - `join_mode` (optional): `ALL` (default strict AND-join across all incoming hyperedges) or `ANY` (disjunctive OR-of-AND cohort trigger firing as soon as any incoming multi-source hyperedge activates).
 - `sources` / `source`: Use `source: <int>` for 1-to-many forward hyperedges or `sources: [<int>, ...]` for general many-to-many hyperedges requiring every tail node in `sources` to complete before activating all `destinations`.
-- `is_blocking`: `1` marks a synchronous edge (`CONFIRMED` ACK semantics); `0` marks an asynchronous thin edge (`ASYNC_EMITTED`).
+- `is_blocking` (optional) accepts `true` or `1` for a synchronous edge (`CONFIRMED` ACK semantics) and `false` or `0` for an asynchronous thin edge (`ASYNC_EMITTED`). Omission defaults to synchronous.
 - `is_feedback` (optional): `true` marks the edge that closes a loop (it is an error if the edge is not in a loop), `false` means another edge in the loop is used instead. When omitted, loop-closing edges are detected from the graph.
 - `placement_policy` (optional): Selects `LATENCY_FIRST` (default), `ENERGY_AWARE`, `CARBON_AWARE`, `COST_AWARE`, or `BALANCED_GREEN`.
+
+Node and hyperedge entries must be mappings. Use text for names, labels, platforms, images, and join modes. IDs and endpoints must fit in the signed 64-bit integer range. Existing quoted integers such as `"7"` are accepted and refer to the same ID as `7`. Each source list and destination list must contain distinct node IDs.
+
+An edge-only hot-swap file can omit `nodes`. In that case, Neo4j checks the endpoints against the running graph before replacing any edges. If the file includes `nodes`, each entry must declare a unique ID, and the parser checks the endpoints against those declarations as well.
 
 To execute any custom `.yaml` file directly from the command line without writing Mojo code:
 

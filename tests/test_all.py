@@ -183,6 +183,50 @@ class TestWorkflowParserValidation(unittest.TestCase):
         )
         self.assertNotEqual(rc_empty_dst, 0)
 
+    @unittest.skipUnless(HAS_YAML, "pyyaml not installed in host Python")
+    def test_yaml_is_blocking_matches_northbound(self):
+        mojo_bin = shutil.which("mojo")
+        if mojo_bin is None:
+            self.skipTest("mojo binary not installed in host environment")
+
+        from scripts.northbound_api import validate_hotswap_payload
+
+        nodes = [{"id": 0, "name": "Producer"}, {"id": 1, "name": "Consumer"}]
+        edge = {"id": 1, "label": "SIGNAL", "source": 0, "destinations": [1]}
+        cases = (
+            ({}, "[Sync Signal]"),
+            ({"is_blocking": True}, "[Sync Signal]"),
+            ({"is_blocking": 1}, "[Sync Signal]"),
+            ({"is_blocking": False}, "[Async Signal]"),
+            ({"is_blocking": 0}, "[Async Signal]"),
+            ({"is_blocking": 2}, None),
+            ({"is_blocking": -1}, None),
+            ({"is_blocking": 0.0}, None),
+            ({"is_blocking": "false"}, None),
+            ({"is_blocking": "0"}, None),
+            ({"is_blocking": None}, None),
+        )
+        for properties, expected_signal in cases:
+            with self.subTest(properties=properties):
+                edges = [dict(edge, **properties)]
+                accepted, error = validate_hotswap_payload({"edges": edges})
+                valid = expected_signal is not None
+                self.assertEqual(accepted, valid, msg=error)
+                path = os.path.join(self.temp_dir.name, "blocking.yaml")
+                with open(path, "w", encoding="utf-8") as file:
+                    yaml.safe_dump({"nodes": nodes, "edges": edges}, file)
+                result = subprocess.run(
+                    [mojo_bin, "main.mojo", path, "--iterations", "1"],
+                    capture_output=True, text=True, timeout=60,
+                )
+                output = result.stdout + result.stderr
+                if valid:
+                    self.assertEqual(result.returncode, 0, msg=output)
+                    self.assertIn(expected_signal, output)
+                else:
+                    self.assertNotEqual(result.returncode, 0, msg=output)
+                    self.assertIn("'is_blocking' must be true/false or 1/0", output)
+
     def test_unknown_backend_is_rejected(self):
         mojo_bin = shutil.which("mojo")
         if mojo_bin is None:

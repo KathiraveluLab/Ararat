@@ -42,10 +42,8 @@ def run_workflow(yaml_path: String, iterations: Int = 5, backend: String = "memo
     var parser = WorkflowParser()
     var orchestrator = AraratOrchestrator()
 
-    var nodes = parser.load_nodes_from_yaml(yaml_path)
-    var edges = parser.load_edges_from_yaml(yaml_path)
-
-    orchestrator.initialize_workflow(nodes^, edges^)
+    var graph = parser.load_from_yaml(yaml_path)
+    orchestrator.initialize_workflow(graph[0], graph[1])
     return orchestrator.run_simulation(iterations)
 
 
