@@ -29,7 +29,7 @@ from neo4j import GraphDatabase
 from neo4j.exceptions import TransientError
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from scripts.northbound_api import make_handler  # noqa: E402
+from scripts.northbound_api import detect_feedback_edges, make_handler  # noqa: E402
 from http.server import HTTPServer  # noqa: E402
 
 NEO4J_URI = os.getenv("NEO4J_URI", "bolt://localhost:7697")
@@ -101,10 +101,11 @@ def init_eo_neo4j(driver, wf_data, initial_policy, placement_map):
                 platform=str(n["platform"]), image=str(n["image"]),
             )
 
+        feedback_ids = detect_feedback_edges(wf_data["edges"])
         for e in wf_data["edges"]:
             src = int(e["source"])
             dests = [int(d) for d in e["destinations"]]
-            is_fb = any(d <= src for d in dests)
+            is_fb = e["id"] in feedback_ids
             init_st = "ACTIVE" if is_fb else "IDLE"
             is_blocking = bool(int(e.get("is_blocking", 1)) == 1)
             eid = int(e["id"])

@@ -13,7 +13,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import contextlib
+import io
+import urllib.error
+import urllib.request
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -178,6 +183,181 @@ class TestWorkflowParserValidation(unittest.TestCase):
         )
         self.assertNotEqual(rc_empty_dst, 0)
 
+    @unittest.skipUnless(HAS_YAML, "pyyaml not installed in host Python")
+    def test_yaml_is_blocking_matches_northbound(self):
+        mojo_bin = shutil.which("mojo")
+        if mojo_bin is None:
+            self.skipTest("mojo binary not installed in host environment")
+
+        from scripts.northbound_api import validate_hotswap_payload
+
+        nodes = [{"id": 0, "name": "Producer"}, {"id": 1, "name": "Consumer"}]
+        edge = {"id": 1, "label": "SIGNAL", "source": 0, "destinations": [1]}
+        cases = (
+            ({}, "[Sync Signal]"),
+            ({"is_blocking": True}, "[Sync Signal]"),
+            ({"is_blocking": 1}, "[Sync Signal]"),
+            ({"is_blocking": False}, "[Async Signal]"),
+            ({"is_blocking": 0}, "[Async Signal]"),
+            ({"is_blocking": 2}, None),
+            ({"is_blocking": -1}, None),
+            ({"is_blocking": 0.0}, None),
+            ({"is_blocking": "false"}, None),
+            ({"is_blocking": "0"}, None),
+            ({"is_blocking": None}, None),
+        )
+        for properties, expected_signal in cases:
+            with self.subTest(properties=properties):
+                edges = [dict(edge, **properties)]
+                accepted, error = validate_hotswap_payload({"edges": edges})
+                valid = expected_signal is not None
+                self.assertEqual(accepted, valid, msg=error)
+                path = os.path.join(self.temp_dir.name, "blocking.yaml")
+                with open(path, "w", encoding="utf-8") as file:
+                    yaml.safe_dump({"nodes": nodes, "edges": edges}, file)
+                result = subprocess.run(
+                    [mojo_bin, "main.mojo", path, "--iterations", "1"],
+                    capture_output=True, text=True, timeout=60,
+                )
+                output = result.stdout + result.stderr
+                if valid:
+                    self.assertEqual(result.returncode, 0, msg=output)
+                    self.assertIn(expected_signal, output)
+                else:
+                    self.assertNotEqual(result.returncode, 0, msg=output)
+                    self.assertIn("'is_blocking' must be true/false or 1/0", output)
+
+    def test_unknown_backend_is_rejected(self):
+        mojo_bin = shutil.which("mojo")
+        if mojo_bin is None:
+            self.skipTest("mojo binary not installed in host environment")
+        for args in (["--backend", "neo4jj"], ["--backend", "Neo4j"], ["--backend"]):
+            with self.subTest(args=args):
+                res = subprocess.run(
+                    [mojo_bin, "main.mojo", "workflows/multisource_fusion.yaml", "--iterations", "1"] + args,
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("Backend must be 'memory' or 'neo4j'", res.stdout + res.stderr)
+
+
+class TestRunFailureStatus(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def _write(self, filename, text):
+        path = os.path.join(self.temp_dir.name, filename)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return path
+
+    def _run_single_node(self, script, iterations):
+        mojo_bin = shutil.which("mojo")
+        if mojo_bin is None:
+            self.skipTest("mojo binary not installed in host environment")
+        wf = {
+            "workflow_name": "Failure Status Test",
+            "nodes": [{"id": 0, "name": "Worker", "platform": "local", "image": script}],
+            "edges": [{"id": 1, "label": "SELF_LOOP", "source": 0, "destinations": [0], "is_blocking": 0}],
+        }
+        path = self._write("wf.yaml", yaml.safe_dump(wf))
+        res = subprocess.run(
+            [mojo_bin, "main.mojo", path, "--iterations", str(iterations), "--backend", "memory"],
+            capture_output=True, text=True,
+        )
+        return res.returncode, (res.stdout or "") + (res.stderr or "")
+
+    @unittest.skipUnless(HAS_YAML, "pyyaml not installed in host Python")
+    def test_failed_node_is_reported_and_exits_nonzero(self):
+        rc, out = self._run_single_node(os.path.join(self.temp_dir.name, "missing.py"), 1)
+        self.assertNotEqual(rc, 0, msg=out)
+        self.assertIn("WORKFLOW COMPLETED WITH FAILURES", out)
+        self.assertIn("Node 0 (Worker) failed in iteration 1", out)
+        self.assertNotIn("WORKFLOW COMPLETED SUCCESSFULLY", out)
+
+    @unittest.skipUnless(HAS_YAML, "pyyaml not installed in host Python")
+    def test_later_success_does_not_mask_earlier_failure(self):
+        # Fails on its first three runs (all launcher retries of iteration 1), then succeeds.
+        script = self._write("flaky.py", (
+            "import pathlib, sys\n"
+            "counter = pathlib.Path(__file__).with_suffix('.count')\n"
+            "runs = int(counter.read_text()) + 1 if counter.exists() else 1\n"
+            "counter.write_text(str(runs))\n"
+            "sys.exit(1 if runs <= 3 else 0)\n"
+        ))
+        rc, out = self._run_single_node(script, 2)
+        self.assertNotEqual(rc, 0, msg=out)
+        self.assertIn("Node 0 (Worker) failed in iteration 1", out)
+        self.assertNotIn("failed in iteration 2", out)
+        self.assertNotIn("WORKFLOW COMPLETED SUCCESSFULLY", out)
+
+
+class TestNeo4jRunFailureStatus(unittest.TestCase):
+    # A stand-in `neo4j` package, so the run needs no database.
+    FAKE_NEO4J = '''
+class _Session:
+    def __init__(self):
+        self.claimed = self.failed = False
+
+    def run(self, query, params=None):
+        if "SET n.status = 'RUNNING'" in query and not self.claimed:
+            self.claimed = True
+            return [{"id": 0, "name": "Worker", "platform": "local", "image": IMAGE}]
+        if "SET n.status = 'FAILED'" in query:
+            _Driver.failed = True
+        if query.startswith("MATCH (n:ServiceNode {status: 'FAILED'})") and _Driver.failed:
+            return [{"id": 0, "name": "Worker"}]
+        return []
+
+    def close(self):
+        pass
+
+
+class _Driver:
+    failed = False
+
+    def session(self):
+        return _Session()
+
+    def close(self):
+        pass
+
+
+class GraphDatabase:
+    @staticmethod
+    def driver(uri, auth=None):
+        return _Driver()
+'''
+
+    @unittest.skipUnless(HAS_YAML, "pyyaml not installed in host Python")
+    def test_failed_node_is_reported_and_exits_nonzero(self):
+        mojo_bin = shutil.which("mojo")
+        if mojo_bin is None:
+            self.skipTest("mojo binary not installed in host environment")
+        with tempfile.TemporaryDirectory() as tmp:
+            image = os.path.join(tmp, "missing.py")
+            with open(os.path.join(tmp, "neo4j.py"), "w", encoding="utf-8") as f:
+                f.write(f"IMAGE = {image!r}\n" + self.FAKE_NEO4J)
+            path = os.path.join(tmp, "wf.yaml")
+            with open(path, "w", encoding="utf-8") as f:
+                yaml.safe_dump({
+                    "workflow_name": "Neo4j Failure Status Test",
+                    "nodes": [{"id": 0, "name": "Worker", "platform": "local", "image": image}],
+                    "edges": [{"id": 1, "label": "SELF_LOOP", "source": 0, "destinations": [0]}],
+                }, f)
+            env = dict(os.environ, PYTHONPATH=tmp, NEO4J_PASSWORD="unused")
+            res = subprocess.run(
+                [mojo_bin, "main.mojo", path, "--backend", "neo4j"],
+                capture_output=True, text=True, env=env,
+            )
+        out = (res.stdout or "") + (res.stderr or "")
+        self.assertNotEqual(res.returncode, 0, msg=out)
+        self.assertIn("WORKFLOW STOPPED WITH FAILURES", out)
+        self.assertIn("Node 0 (Worker) failed", out)
+
 
 class TestLauncherSafety(unittest.TestCase):
     def test_argument_list_construction(self):
@@ -212,6 +392,350 @@ class TestLauncherSafety(unittest.TestCase):
         )
         cmd_list_malicious = build_cmd("local", "scripts/bayesian_optimizer.py", "; echo hacked")
         self.assertEqual(cmd_list_malicious[2], ";")
+
+
+class TestNorthboundDatabaseUnavailable(unittest.TestCase):
+    def setUp(self):
+        try:
+            from neo4j.exceptions import ServiceUnavailable
+        except ImportError:
+            self.skipTest("neo4j driver is not installed")
+        from scripts.northbound_api import NorthboundServer
+
+        class DownDriver:
+            error = ServiceUnavailable("down")
+
+            def session(self):
+                raise self.error
+
+            def verify_connectivity(self):
+                raise self.error
+
+        self.driver = DownDriver()
+        self.server = NorthboundServer(("127.0.0.1", 0), self.driver)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def _request(self, path, payload=None):
+        url = f"http://127.0.0.1:{self.server.server_address[1]}{path}"
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        try:
+            with urllib.request.urlopen(url, data=data, timeout=10) as res:
+                return res.status, json.load(res)
+        except urllib.error.HTTPError as err:
+            with err:
+                return err.code, json.load(err)
+
+    def test_health_reports_database_unavailable(self):
+        code, body = self._request("/health")
+        self.assertEqual(code, 503)
+        self.assertEqual(body["database"], "unavailable")
+
+    def test_routes_return_503_json(self):
+        edges = [{"id": 1, "label": "E", "sources": [0], "destinations": [1]}]
+        for path, payload in (
+            ("/topology", None),
+            ("/policy", None),
+            ("/provenance", None),
+            ("/policy", {"policy": "CARBON_AWARE"}),
+            ("/hotswap", {"edges": edges}),
+        ):
+            with self.subTest(path=path, payload=payload):
+                code, body = self._request(path, payload)
+                self.assertEqual(code, 503)
+                self.assertEqual(body, {"error": "Database unavailable"})
+
+    def test_login_failures_return_503_json(self):
+        from neo4j.exceptions import AuthError, ClientError, Neo4jError
+
+        for code, expected_type in (
+            ("Neo.ClientError.Security.Unauthorized", AuthError),
+            ("Neo.ClientError.Security.AuthenticationRateLimit", ClientError),
+        ):
+            # Build the exception the same way the driver does from a server reply.
+            self.driver.error = Neo4jError._hydrate_neo4j(code=code, message="refused")
+            self.assertIs(type(self.driver.error), expected_type)
+            for path, payload in (
+                ("/topology", None),
+                ("/policy", None),
+                ("/provenance", None),
+                ("/policy", {"policy": "CARBON_AWARE"}),
+            ):
+                with self.subTest(code=code, path=path, payload=payload):
+                    log = io.StringIO()
+                    with contextlib.redirect_stderr(log):
+                        status, body = self._request(path, payload)
+                    self.assertEqual(status, 503)
+                    self.assertEqual(body, {"error": "Cannot access database"})
+                    self.assertIn(code, log.getvalue())
+
+
+class _FakeResult:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def __iter__(self):
+        return iter(self.rows)
+
+    def single(self):
+        return self.rows[0] if self.rows else None
+
+    def consume(self):
+        return None
+
+
+class _FakeNeo4j:
+    """Stands in for the Neo4j driver: answers the API's read queries and records its writes."""
+
+    def __init__(self):
+        self.nodes = [{"id": 0, "name": "A"}, {"id": 1, "name": "B"}]
+        self.edges = []
+        self.records = []
+        self.policy = None
+        self.writes = []
+        self.committed = False
+
+    def verify_connectivity(self):
+        pass
+
+    # The driver, its sessions and transactions are all this object.
+    def session(self):
+        return self
+
+    def begin_transaction(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def commit(self):
+        self.committed = True
+
+    def rollback(self):
+        pass
+
+    def run(self, query, **params):
+        if query.startswith(("MERGE", "MATCH (e:Hyperedge) DETACH DELETE")) or "CREATE (" in query:
+            self.writes.append((query, params))
+            return _FakeResult([])
+        if "ControlPolicy" in query:
+            return _FakeResult([self.policy] if self.policy else [])
+        if "ExecutionRecord" in query:
+            return _FakeResult(self.records)
+        if "(e:Hyperedge)-[:INFLOW]" in query:
+            return _FakeResult(self.edges)
+        return _FakeResult(self.nodes)
+
+
+class _NorthboundServer(unittest.TestCase):
+    api_token = None
+
+    def setUp(self):
+        try:
+            import neo4j  # noqa: F401
+        except ImportError:
+            self.skipTest("neo4j driver is not installed")
+        from scripts.northbound_api import NorthboundServer
+
+        self.driver = _FakeNeo4j()
+        self.server = NorthboundServer(("127.0.0.1", 0), self.driver, api_token=self.api_token)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def _request(self, path, payload=None, raw=None, headers=None):
+        """Sends a GET, or a POST when payload or raw is given. Returns (status, json body)."""
+        url = f"http://127.0.0.1:{self.server.server_address[1]}{path}"
+        data = raw if raw is not None else (json.dumps(payload).encode("utf-8") if payload is not None else None)
+        req = urllib.request.Request(url, data=data, headers=headers or {})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as res:
+                self.content_type = res.headers.get("Content-Type")
+                return res.status, json.load(res)
+        except urllib.error.HTTPError as err:
+            with err:
+                return err.code, json.load(err)
+
+
+class TestNorthboundEndpoints(_NorthboundServer):
+    LOOP = [
+        {"id": 1, "label": "FORWARD", "source": 0, "destinations": [1]},
+        {"id": 2, "label": "BACK", "sources": [1], "destinations": [0], "is_blocking": False},
+    ]
+
+    def _created_edges(self):
+        return {p["id"]: p for q, p in self.driver.writes if q.startswith("CREATE (:Hyperedge")}
+
+    def test_health(self):
+        self.assertEqual(self._request("/health"), (200, {"status": "ok", "database": "ok", "auth_enabled": False}))
+
+    def test_get_topology(self):
+        self.driver.edges = [{"id": 1, "label": "E", "status": "IDLE", "is_blocking": True,
+                              "sources": [0], "source": 0, "destinations": [1]}]
+        code, body = self._request("/topology")
+        self.assertEqual(code, 200)
+        self.assertEqual(body, {"nodes": self.driver.nodes, "edges": self.driver.edges})
+
+    def test_get_policy(self):
+        code, body = self._request("/policy")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["policy"], "LATENCY_FIRST")
+        self.assertEqual(body["lambda_w"], 0.5)
+
+        self.driver.policy = {"policy": "CARBON_AWARE", "lambda_w": 0.5, "mu_w": 0.01,
+                              "eta_w": 0.0, "carbon_w": 10.0, "kappa_w": 0.0}
+        code, body = self._request("/policy")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["policy"], "CARBON_AWARE")
+        self.assertEqual(body["carbon_w"], 10.0)
+
+    def test_get_provenance(self):
+        self.driver.records = [{"node_id": 0, "node_name": "A", "worker_id": "w1", "status": "COMPLETED",
+                                "timestamp_utc": "2026-01-01T00:00:00+00:00", "output_sha256": "ab",
+                                "output_bytes": 2, "platform": "local", "image": "", "policy": "LATENCY_FIRST"}]
+        code, body = self._request("/provenance")
+        self.assertEqual(code, 200)
+        self.assertEqual(self.content_type, "application/ld+json")
+        ids = {e["@id"]: e for e in body["@graph"]}
+        self.assertEqual(ids["#exec-0-0"]["agent"], {"@id": "#agent-w1"})
+        self.assertEqual(ids["#workflow-ararat"]["ararat:nodeCount"], 2)
+
+    def test_post_policy_stores_policy(self):
+        code, body = self._request("/policy", {"policy": "CARBON_AWARE", "carbon_w": 7})
+        self.assertEqual(code, 200)
+        self.assertEqual((body["status"], body["policy"], body["carbon_w"]), ("updated", "CARBON_AWARE", 7.0))
+        self.assertEqual(len(self.driver.writes), 1)
+        self.assertEqual(self.driver.writes[0][1]["carbon_w"], 7.0)
+
+    def test_post_policy_rejects_bad_input(self):
+        for raw in (b"{bad", b"", b"[1]", b'{"policy": "FAST"}', b'{"policy": "ENERGY_AWARE", "eta_w": -1}',
+                    b'{"policy": "ENERGY_AWARE", "eta_w": "3"}', b'{"policy": "ENERGY_AWARE", "eta_w": true}'):
+            with self.subTest(raw=raw):
+                code, body = self._request("/policy", raw=raw)
+                self.assertEqual(code, 400)
+                self.assertIn("error", body)
+        self.assertEqual(self.driver.writes, [])
+
+    def test_post_policy_rejects_non_finite_weights(self):
+        # NaN and Infinity were stored and served back by GET /policy as invalid JSON.
+        # An integer too large for a float crashed the handler without a reply.
+        for value in (b"NaN", b"Infinity", b"1e400", b"1" + b"0" * 400):
+            with self.subTest(value=value[:12]):
+                code, body = self._request("/policy", raw=b'{"policy": "ENERGY_AWARE", "eta_w": ' + value + b"}")
+                self.assertEqual(code, 400)
+                self.assertIn("eta_w", body["error"])
+        self.assertEqual(self.driver.writes, [])
+
+    def test_post_hotswap_replaces_edges(self):
+        code, body = self._request("/hotswap", {"edges": self.LOOP})
+        self.assertEqual(code, 200)
+        self.assertEqual((body["status"], body["hyperedges"]), ("swapped", 2))
+        self.assertTrue(self.driver.committed)
+        self.assertTrue(self.driver.writes[0][0].startswith("MATCH (e:Hyperedge) DETACH DELETE"))
+        created = self._created_edges()
+        self.assertEqual(sorted(created), [1, 2])
+        self.assertEqual((created[1]["is_blocking"], created[1]["is_feedback"]), (True, False))
+        self.assertEqual((created[2]["is_blocking"], created[2]["is_feedback"]), (False, True))
+
+    def test_post_hotswap_validates_is_blocking(self):
+        # "false" was stored as a blocking edge, because bool("false") is True.
+        edge = {"id": 1, "label": "E", "source": 0, "destinations": [1]}
+        for flag in ("false", "true", 2, -1, 0.0, None, []):
+            with self.subTest(flag=flag):
+                code, body = self._request("/hotswap", {"edges": [dict(edge, is_blocking=flag)]})
+                self.assertEqual(code, 400)
+                self.assertIn("is_blocking", body["error"])
+        self.assertEqual(self.driver.writes, [])
+        for flag, stored in ((True, True), (False, False), (1, True), (0, False)):
+            with self.subTest(flag=flag):
+                self.assertEqual(self._request("/hotswap", {"edges": [dict(edge, is_blocking=flag)]})[0], 200)
+                self.assertIs(self._created_edges()[1]["is_blocking"], stored)
+
+    def test_post_hotswap_rejects_boolean_id(self):
+        # true was accepted and stored as hyperedge id 1, because bool is a subclass of int.
+        edge = {"id": True, "label": "E", "source": 0, "destinations": [1]}
+        code, body = self._request("/hotswap", {"edges": [edge]})
+        self.assertEqual(code, 400)
+        self.assertIn("integer 'id'", body["error"])
+        self.assertEqual(self.driver.writes, [])
+
+    def test_post_hotswap_rejects_unknown_node(self):
+        edges = [{"id": 1, "label": "E", "source": 0, "destinations": [99]}]
+        code, body = self._request("/hotswap", {"edges": edges})
+        self.assertEqual(code, 400)
+        self.assertIn("unknown destination node ID: 99", body["error"])
+        self.assertFalse(self.driver.committed)
+        self.assertEqual(self.driver.writes, [])
+
+    def test_post_hotswap_rejects_malformed_edges(self):
+        edge = {"id": 1, "label": "E", "source": 0, "destinations": [1]}
+        for payload in (
+            [edge],
+            {"edges": []},
+            {"edges": "E"},
+            {"edges": [dict(edge, id="1")]},
+            {"edges": [{k: v for k, v in edge.items() if k != "destinations"}]},
+            {"edges": [{k: v for k, v in edge.items() if k != "source"}]},
+            {"edges": [dict(edge, destinations=[])]},
+            {"edges": [dict(edge, source=None, sources=[])]},
+            {"edges": [edge, dict(edge, label="COPY")]},
+            {"edges": [dict(edge, is_feedback="yes")]},
+            {"edges": [dict(edge, is_feedback=True)]},
+        ):
+            with self.subTest(payload=payload):
+                code, body = self._request("/hotswap", payload)
+                self.assertEqual(code, 400)
+                self.assertIn("error", body)
+        self.assertEqual(self.driver.writes, [])
+
+    def test_post_rejects_invalid_content_length(self):
+        # A negative length made the server read until the client hung up, blocking every other request.
+        import socket
+
+        for length in (b"abc", b"-1", b"1.5"):
+            with self.subTest(length=length):
+                with socket.create_connection(self.server.server_address, timeout=5) as sock:
+                    sock.sendall(b"POST /policy HTTP/1.1\r\nHost: x\r\nContent-Length: " + length + b"\r\n\r\n{}")
+                    reply = sock.recv(65536)
+                self.assertTrue(reply.startswith(b"HTTP/1.0 400 "), reply)
+        self.assertEqual(self.driver.writes, [])
+
+    def test_unknown_paths_return_404(self):
+        self.assertEqual(self._request("/nope"), (404, {"error": "Not found"}))
+        self.assertEqual(self._request("/nope", {}), (404, {"error": "Not found"}))
+
+
+class TestNorthboundBearerAuth(_NorthboundServer):
+    api_token = "s3cret"
+
+    def test_health_reports_auth_enabled(self):
+        self.assertEqual(self._request("/health")[1]["auth_enabled"], True)
+
+    def test_post_routes_need_the_token(self):
+        for path, payload in (("/policy", {"policy": "CARBON_AWARE"}),
+                              ("/hotswap", {"edges": [{"id": 1, "label": "E", "source": 0, "destinations": [1]}]})):
+            for auth in (None, "Bearer wrong", "Basic s3cret", "bearer s3cret", "Bearer "):
+                with self.subTest(path=path, auth=auth):
+                    code, body = self._request(path, payload, headers={"Authorization": auth} if auth else None)
+                    self.assertEqual(code, 401)
+                    self.assertIn("Unauthorized", body["error"])
+            self.assertEqual(self.driver.writes, [])
+            code, _ = self._request(path, payload, headers={"Authorization": "Bearer s3cret"})
+            self.assertEqual(code, 200)
+            self.assertNotEqual(self.driver.writes, [])
+            self.driver.writes = []
+
+    def test_get_routes_stay_open(self):
+        # Only the mutating routes are protected (README: "Mutating Northbound routes ... enforce ... Bearer").
+        for path in ("/topology", "/policy", "/provenance"):
+            with self.subTest(path=path):
+                self.assertEqual(self._request(path)[0], 200)
 
 
 class TestDomainScriptsAndJsonPipeline(unittest.TestCase):
@@ -548,6 +1072,108 @@ class TestNorthboundAndBandwidth(unittest.TestCase):
             self.assertGreater(data["mean_ms"], 0.0)
             self.assertGreater(data["p95_ms"], 0.0)
             self.assertIn("gamma_power=", data["sample_stdout"])
+
+
+class TestFeedbackEdgeDetection(unittest.TestCase):
+    """Feedback edges must come from the graph structure, not from node id order."""
+
+    # (name, [(edge id, sources, destinations, is_feedback)], expected feedback edge ids)
+    CASES = [
+        ("reversed_ids_no_loop", [(1, [1], [0], None)], []),
+        ("reversed_multi_source_no_loop", [(1, [4, 5], [2, 3], None), (2, [2, 3], [0], None)], []),
+        ("diamond_no_loop", [(1, [3], [1, 2], None), (2, [1], [0], None), (3, [2], [0], None)], []),
+        ("ordered_loop", [(1, [0], [1], None), (2, [1], [0], None)], [2]),
+        ("non_monotonic_loop", [(1, [0], [2], None), (2, [2], [1], None), (3, [1], [0], None)], [3]),
+        ("loop_after_entry_node", [(1, [5], [3], None), (2, [3], [1], None), (3, [1], [3], None)], [3]),
+        ("explicit_flag_wins", [(1, [1], [0], None), (2, [0], [1], True)], [2]),
+        ("explicit_false_uses_other_edge", [(1, [0], [1], None), (2, [1], [0], False)], [1]),
+        ("explicit_false_swapped_ids", [(1, [1], [0], None), (2, [0], [1], False)], [1]),
+        ("explicit_false_three_nodes", [(1, [0], [1], False), (2, [1], [2], None), (3, [2], [0], False)], [2]),
+        ("explicit_false_no_loop", [(1, [1], [0], False)], []),
+        ("self_loop", [(1, [0], [0], None)], [1]),
+        ("explicit_true_self_loop", [(1, [0], [0], True)], [1]),
+        ("explicit_true_one_destination_in_loop", [(1, [0], [1], None), (2, [1], [2, 0], True)], [2]),
+        ("explicit_true_one_source_in_loop", [(1, [0], [1], None), (2, [2, 1], [0], True)], [2]),
+        ("explicit_true_twice_in_loop", [(1, [0], [1], True), (2, [1], [0], True)], [1, 2]),
+    ]
+
+    # (name, edges as in CASES, expected error)
+    ERROR_CASES = [
+        ("true_without_loop", [(1, [0], [1], True)], "Hyperedge 1 has 'is_feedback' set to true"),
+        ("true_reversed_ids", [(1, [1], [0], True)], "Hyperedge 1 has 'is_feedback' set to true"),
+        ("true_leaving_loop", [(1, [0], [1], None), (2, [1], [0], None), (3, [1], [2], True)], "Hyperedge 3 has"),
+        ("true_entering_loop", [(1, [2], [0], True), (2, [0], [1], None), (3, [1], [0], None)], "Hyperedge 1 has"),
+        ("loop_with_only_false", [(1, [0], [1], False), (2, [1], [0], False)], "set to false on every edge"),
+    ]
+
+    @staticmethod
+    def _payload(edges):
+        return [
+            {"id": i, "label": "E", "sources": s, "destinations": d, "is_feedback": f}
+            for i, s, d, f in edges
+        ]
+
+    def test_python_detection(self):
+        from scripts.northbound_api import detect_feedback_edges
+        for name, edges, expected in self.CASES:
+            with self.subTest(name):
+                self.assertEqual(sorted(detect_feedback_edges(self._payload(edges))), expected)
+        for name, edges, message in self.ERROR_CASES:
+            with self.subTest(name), self.assertRaisesRegex(ValueError, message):
+                detect_feedback_edges(self._payload(edges))
+
+    def test_mojo_detection_matches(self):
+        mojo_bin = shutil.which("mojo")
+        if mojo_bin is None:
+            self.skipTest("mojo binary not installed in host environment")
+        lines = [
+            "from std.collections import List",
+            "from src.core.hyperedge import Hyperedge",
+            "from src.controller.neo4j_orchestrator import detect_feedback_edges",
+            "",
+            "def main() raises:",
+        ]
+        for name, edges, _ in self.CASES + self.ERROR_CASES:
+            lines.append(f"    var {name} = List[Hyperedge]()")
+            for i, s, d, f in edges:
+                lines.append(
+                    f"    {name}.append(Hyperedge({i}, \"{name}\", {s}, {d}, True, {f}))"
+                )
+            lines.append(f"    var out_{name} = String(\"{name}:\")")
+            lines.append("    try:")
+            lines.append(f"        for edge_id in detect_feedback_edges({name}):")
+            lines.append(f"            out_{name} += String(edge_id) + \",\"")
+            lines.append("    except err:")
+            lines.append(f"        out_{name} += String(err)")
+            lines.append(f"    print(out_{name})")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "check_feedback.mojo")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+            res = subprocess.run([mojo_bin, "run", "-I", os.getcwd(), path], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        for name, _, expected in self.CASES:
+            with self.subTest(name):
+                self.assertIn(f"{name}:" + "".join(f"{i}," for i in expected) + "\n", res.stdout)
+        for name, _, message in self.ERROR_CASES:
+            with self.subTest(name):
+                self.assertRegex(res.stdout, f"{name}:.*{message}")
+
+    def test_long_workflows_do_not_hit_recursion_limit(self):
+        from scripts.northbound_api import detect_feedback_edges
+        size = 5000
+        chain = [{"id": i, "sources": [i], "destinations": [i + 1]} for i in range(size)]
+        self.assertEqual(detect_feedback_edges(chain), set())
+        ring = chain[:-1] + [{"id": size - 1, "sources": [size - 1], "destinations": [0]}]
+        self.assertEqual(detect_feedback_edges(ring), {size - 1})
+
+    def test_hotswap_rejects_non_boolean_flag(self):
+        from scripts.northbound_api import validate_hotswap_payload
+        edge = {"id": 1, "label": "E", "sources": [0], "destinations": [1]}
+        for flag, valid in ((True, True), (False, True), (None, True), ("yes", False), (1, False)):
+            with self.subTest(flag=flag):
+                ok, _ = validate_hotswap_payload({"edges": [dict(edge, is_feedback=flag)]})
+                self.assertEqual(ok, valid)
 
 
 class TestPlotAndTopologyScripts(unittest.TestCase):

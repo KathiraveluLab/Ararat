@@ -13,9 +13,83 @@ import datetime
 import hashlib
 import hmac
 import json
+import math
 import os
+import sys
+import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+@dataclass(frozen=True)
+class NorthboundLimits:
+    workers: int = 16
+    request_timeout: float = 15.0
+    max_body_bytes: int = 1024 * 1024
+
+    def __post_init__(self):
+        if type(self.workers) is not int or self.workers < 1:
+            raise ValueError("--workers must be a positive integer.")
+        if type(self.request_timeout) not in (int, float) or not 0 < self.request_timeout < threading.TIMEOUT_MAX:
+            raise ValueError("--request-timeout must be a positive, finite socket timeout in seconds.")
+        if type(self.max_body_bytes) is not int or not 1 <= self.max_body_bytes <= sys.maxsize:
+            raise ValueError("--max-body-bytes must be a positive integer supported by the platform.")
+
+
+DEFAULT_LIMITS = NorthboundLimits()
+
+
+class NorthboundServer(ThreadingHTTPServer):
+    """Run independent requests concurrently, up to the configured connection limit."""
+
+    # ThreadingMixIn.server_close() drains non-daemon workers before the driver closes.
+    daemon_threads = False
+    _busy_body = b'{"error": "Northbound API is busy. Retry later."}'
+    _busy_reply = (
+        b"HTTP/1.0 503 Service Unavailable\r\n"
+        b"Content-Type: application/json\r\n"
+        b"Content-Length: " + str(len(_busy_body)).encode("ascii") + b"\r\n"
+        b"Connection: close\r\n\r\n" + _busy_body
+    )
+
+    def __init__(self, address, driver, api_token=None, *, limits=DEFAULT_LIMITS):
+        self._limits = limits
+        self._workers = threading.BoundedSemaphore(limits.workers)
+        handler = make_handler(driver, api_token, max_body_bytes=limits.max_body_bytes)
+        super().__init__(address, handler)
+
+    def get_request(self):
+        request, address = super().get_request()
+        try:
+            request.settimeout(self._limits.request_timeout)
+        except OSError:
+            request.close()
+            raise
+        return request, address
+
+    def process_request(self, request, client_address):
+        if not self._workers.acquire(blocking=False):
+            # A busy response must never leave the accept loop waiting on a client.
+            try:
+                request.setblocking(False)
+                request.sendall(self._busy_reply)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._workers.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._workers.release()
 
 
 def check_bearer_auth(headers, api_token):
@@ -56,6 +130,12 @@ def validate_policy_payload(payload):
             val = payload[w_key]
             if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
                 return False, f"Weight '{w_key}' must be a non-negative number."
+            try:
+                finite = math.isfinite(val)
+            except OverflowError:  # an int too large to convert to float
+                finite = False
+            if not finite:
+                return False, f"Weight '{w_key}' must be a finite number."
     return True, None
 
 
@@ -142,7 +222,7 @@ def validate_hotswap_payload(payload, valid_node_ids=None):
         has_source = "source" in edge and edge["source"] is not None
         if not has_sources and not has_source:
             return False, f"Edge at index {idx} must provide integer 'source' or non-empty list 'sources'."
-        if not isinstance(edge["id"], int):
+        if not isinstance(edge["id"], int) or isinstance(edge["id"], bool):
             return False, f"Edge at index {idx} must have integer 'id'."
         if has_sources:
             srcs = edge["sources"]
@@ -155,6 +235,13 @@ def validate_hotswap_payload(payload, valid_node_ids=None):
         if edge["id"] in seen_ids:
             return False, f"Duplicate hyperedge id: {edge['id']}."
         seen_ids.add(edge["id"])
+        if edge.get("is_feedback") is not None and not isinstance(edge["is_feedback"], bool):
+            return False, f"Edge at index {idx} must have boolean 'is_feedback' when provided."
+        if "is_blocking" in edge:
+            blk = edge["is_blocking"]
+            # bool() would turn any other value, even "false", into a blocking or non-blocking edge.
+            if not (isinstance(blk, bool) or (type(blk) is int and blk in (0, 1))):
+                return False, f"Edge at index {idx} must have 'is_blocking' set to true/false or 1/0 when provided."
         dests = edge["destinations"]
         if not isinstance(dests, list) or len(dests) == 0 or not all(isinstance(d, int) and not isinstance(d, bool) for d in dests):
             return False, f"Edge at index {idx} must have a non-empty list of integer 'destinations'."
@@ -168,10 +255,119 @@ def validate_hotswap_payload(payload, valid_node_ids=None):
     return True, None
 
 
+def _edge_sources(edge):
+    return edge["sources"] if edge.get("sources") is not None else [edge["source"]]
+
+
+def _check_true_flags(edges):
+    """
+    Raises ValueError if an edge marked is_feedback=True is not part of a loop, i.e. none of its
+    destinations leads back to one of its sources.
+    """
+    neighbours = {}
+    for e in edges:
+        for s in _edge_sources(e):
+            neighbours.setdefault(s, []).extend(e["destinations"])
+    for e in edges:
+        if e.get("is_feedback") is not True:
+            continue
+        reached = set(e["destinations"])
+        to_visit = list(reached)
+        while to_visit:
+            for nxt in neighbours.get(to_visit.pop(), []):
+                if nxt not in reached:
+                    reached.add(nxt)
+                    to_visit.append(nxt)
+        if reached.isdisjoint(_edge_sources(e)):
+            raise ValueError(f"Hyperedge {e['id']} has 'is_feedback' set to true but is not part of a loop.")
+
+
+def _find_back_edges(edges, feedback):
+    """
+    Runs one DFS over the workflow, ignoring the edges already in 'feedback'.
+    Returns (back_edges, replacements): the unflagged edges that close a loop, and the edges to
+    use instead when a loop closes on an edge marked is_feedback=False.
+    Uses a stack instead of recursion so long workflows do not hit the recursion limit.
+    """
+    WHITE, GREY, BLACK = 0, 1, 2  # unvisited, on current path, done
+    neighbours = {}
+    in_degree = {}
+    for e in edges:
+        sources = _edge_sources(e)
+        for n in sources + e["destinations"]:
+            neighbours.setdefault(n, [])
+            in_degree.setdefault(n, 0)
+        if e["id"] in feedback:
+            continue
+        for s in sources:
+            for d in e["destinations"]:
+                neighbours[s].append((d, e))
+                in_degree[d] += 1
+
+    state = {n: WHITE for n in neighbours}
+    back_edges = set()
+    replacements = set()
+
+    def replace_false_edge(loop):
+        """Picks the nearest unflagged edge, walking back along the loop."""
+        if any(e["id"] in replacements for e in loop):
+            return
+        for e in reversed(loop):
+            if e.get("is_feedback") is None:
+                replacements.add(e["id"])
+                return
+        raise ValueError("A loop has 'is_feedback' set to false on every edge, so it can never start.")
+
+    entries = sorted(n for n in in_degree if in_degree[n] == 0)
+    for start in entries + sorted(state):
+        if state[start] != WHITE:
+            continue
+        state[start] = GREY
+        path = [start]  # nodes on the current path
+        path_edges = []  # path_edges[k] leads from path[k] to path[k + 1]
+        arrows = [iter(neighbours[start])]  # arrows still to check for each node on the path
+        while path:
+            nxt, e = next(arrows[-1], (None, None))
+            if e is None:  # every arrow of this node is checked
+                state[path.pop()] = BLACK
+                arrows.pop()
+                if path_edges:
+                    path_edges.pop()
+            elif state[nxt] == GREY:
+                if e.get("is_feedback") is None:
+                    back_edges.add(e["id"])
+                else:
+                    replace_false_edge(path_edges[path.index(nxt):])
+            elif state[nxt] == WHITE:
+                state[nxt] = GREY
+                path.append(nxt)
+                path_edges.append(e)
+                arrows.append(iter(neighbours[nxt]))
+    return back_edges, replacements
+
+
+def detect_feedback_edges(edges):
+    """
+    Returns the ids of the hyperedges that close a loop.
+    An explicit 'is_feedback' value is respected; otherwise back-edges are found with DFS,
+    starting from nodes with no incoming edges, then from the lowest unvisited node id.
+    Raises ValueError if an edge marked true is not in a loop, or a loop has only false edges.
+    Must stay consistent with detect_feedback_edges in src/controller/neo4j_orchestrator.mojo.
+    """
+    _check_true_flags(edges)
+    feedback = {e["id"] for e in edges if e.get("is_feedback") is True}
+    while True:
+        back_edges, replacements = _find_back_edges(edges, feedback)
+        if not replacements:
+            return feedback | back_edges
+        feedback |= replacements
+
+
 def apply_hotswap_neo4j(driver, edges):
     """
     Atomically replaces :Hyperedge vertices and :OUTFLOW/:INFLOW relationships in Neo4j.
     """
+    feedback_ids = detect_feedback_edges(edges)
     t0 = time.perf_counter_ns()
     with driver.session() as session:
         tx = session.begin_transaction()
@@ -197,7 +393,7 @@ def apply_hotswap_neo4j(driver, edges):
             else:
                 sources = [int(edge["source"])]
             dests = [int(d) for d in edge["destinations"]]
-            is_fb = any(d <= s for s in sources for d in dests)
+            is_fb = edge["id"] in feedback_ids
             init_status = "ACTIVE" if is_fb else "IDLE"
             is_blocking = bool(edge.get("is_blocking", True))
             tx.run(
@@ -347,7 +543,12 @@ def get_provenance_neo4j(driver):
     return crate
 
 
-def make_handler(driver, api_token=None):
+def make_handler(driver, api_token=None, *, max_body_bytes=DEFAULT_LIMITS.max_body_bytes):
+    # Requests share a driver, while helpers open sessions per operation. Preserve serial
+    # writes within this server, especially when two requests replace the full topology.
+    mutation_lock = threading.Lock()
+    body_limit = str(max_body_bytes)
+
     class NorthboundHandler(BaseHTTPRequestHandler):
         def _send_json(self, code, obj, content_type="application/json"):
             body = json.dumps(obj).encode("utf-8")
@@ -358,8 +559,45 @@ def make_handler(driver, api_token=None):
             self.wfile.write(body)
 
         def do_GET(self):
+            self._reply_or_503(self._handle_get)
+
+        def do_POST(self):
+            self._reply_or_503(self._handle_post)
+
+        def _reply_or_503(self, handle):
+            from neo4j.exceptions import AuthError, ClientError, ServiceUnavailable, SessionExpired
+
+            try:
+                handle()
+            except (ServiceUnavailable, SessionExpired) as exc:
+                self._send_503("Database unavailable", exc)
+            except AuthError as exc:
+                self._send_503("Cannot access database", exc)
+            except ClientError as exc:
+                # Neo4j sends this after repeated wrong passwords. Other client errors are not outages.
+                if exc.code != "Neo.ClientError.Security.AuthenticationRateLimit":
+                    raise
+                self._send_503("Cannot access database", exc)
+
+        def _send_503(self, message, exc):
+            # The caller gets a short message; the reason goes to the server log only.
+            reason = getattr(exc, "code", None) or exc
+            print(f"[Northbound API] {message}: {type(exc).__name__}: {reason}", file=sys.stderr, flush=True)
+            self._send_json(503, {"error": message})
+
+        def _handle_health(self):
+            body = {"status": "ok", "database": "ok", "auth_enabled": bool(api_token)}
+            try:
+                driver.verify_connectivity()
+            except Exception:
+                body["status"] = body["database"] = "unavailable"
+                self._send_json(503, body)
+                return
+            self._send_json(200, body)
+
+        def _handle_get(self):
             if self.path == "/health":
-                self._send_json(200, {"status": "ok", "auth_enabled": bool(api_token)})
+                self._handle_health()
             elif self.path == "/policy":
                 self._send_json(200, get_policy_neo4j(driver))
             elif self.path == "/provenance":
@@ -380,18 +618,45 @@ def make_handler(driver, api_token=None):
             else:
                 self._send_json(404, {"error": "Not found"})
 
-        def do_POST(self):
+        def _read_post_body(self):
+            if "Transfer-Encoding" in self.headers:
+                self._send_json(400, {"error": "Transfer-Encoding is unsupported. Send a Content-Length."})
+                return None
+            lengths = self.headers.get_all("Content-Length", [])
+            length_header = lengths[0].strip(" \t") if len(lengths) == 1 else ""
+            if not length_header.isascii() or not length_header.isdecimal():
+                self._send_json(400, {"error": "Content-Length must be a single non-negative integer."})
+                return None
+
+            # Compare decimal strings first so even a very large declaration fits in this check.
+            digits = length_header.lstrip("0") or "0"
+            if (len(digits), digits) > (len(body_limit), body_limit):
+                self._send_json(413, {"error": f"Request body exceeds {max_body_bytes} bytes."})
+                return None
+            length = int(digits)
+            try:
+                raw = self.rfile.read(length)
+            except TimeoutError:
+                self._send_json(408, {"error": "Timed out reading request body."})
+                return None
+            if len(raw) != length:
+                self._send_json(400, {"error": "Request body ended before Content-Length bytes were received."})
+                return None
+            return raw
+
+        def _handle_post(self):
             if self.path not in ("/hotswap", "/policy"):
                 self._send_json(404, {"error": "Not found"})
                 return
             if not check_bearer_auth(self.headers, api_token):
                 self._send_json(401, {"error": "Unauthorized: valid Bearer token required."})
                 return
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length)
+            raw = self._read_post_body()
+            if raw is None:
+                return
             try:
                 payload = json.loads(raw.decode("utf-8"))
-            except Exception as exc:
+            except (ValueError, RecursionError) as exc:
                 self._send_json(400, {"error": f"Invalid JSON: {exc}"})
                 return
             if self.path == "/policy":
@@ -399,7 +664,8 @@ def make_handler(driver, api_token=None):
                 if not ok:
                     self._send_json(400, {"error": err})
                     return
-                res = set_policy_neo4j(driver, payload["policy"], payload)
+                with mutation_lock:
+                    res = set_policy_neo4j(driver, payload["policy"], payload)
                 self._send_json(200, res)
                 return
             ok, err = validate_hotswap_payload(payload)
@@ -407,7 +673,8 @@ def make_handler(driver, api_token=None):
                 self._send_json(400, {"error": err})
                 return
             try:
-                latency_ms = apply_hotswap_neo4j(driver, payload["edges"])
+                with mutation_lock:
+                    latency_ms = apply_hotswap_neo4j(driver, payload["edges"])
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
@@ -419,12 +686,28 @@ def make_handler(driver, api_token=None):
     return NorthboundHandler
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description="Ararat Northbound HTTP Control Interface")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--api-token", default=os.getenv("ARARAT_API_TOKEN", ""))
-    args = parser.parse_args()
+    parser.add_argument(
+        "--workers", type=int, default=DEFAULT_LIMITS.workers,
+        help="maximum simultaneous connections (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--request-timeout", type=float, default=DEFAULT_LIMITS.request_timeout,
+        help="socket I/O timeout in seconds (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--max-body-bytes", type=int, default=DEFAULT_LIMITS.max_body_bytes,
+        help="maximum POST body size in bytes (default: %(default)s)",
+    )
+    args = parser.parse_args(argv)
+    try:
+        limits = NorthboundLimits(args.workers, args.request_timeout, args.max_body_bytes)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     from neo4j import GraphDatabase
 
@@ -434,17 +717,16 @@ def main():
     if not password:
         raise RuntimeError("NEO4J_PASSWORD environment variable must be set.")
 
-    driver = GraphDatabase.driver(uri, auth=(user, password))
     api_token = args.api_token.strip() or None
-    server = HTTPServer((args.host, args.port), make_handler(driver, api_token=api_token))
-    print(f"[Northbound API] Listening on http://{args.host}:{args.port} (Neo4j={uri}, auth={'enabled' if api_token else 'disabled'})")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
-        driver.close()
+    with GraphDatabase.driver(uri, auth=(user, password)) as driver:
+        with NorthboundServer((args.host, args.port), driver, api_token, limits=limits) as server:
+            host, port = server.server_address
+            auth = "enabled" if api_token else "disabled"
+            print(f"[Northbound API] Listening on http://{host}:{port} (Neo4j={uri}, auth={auth})", flush=True)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
 
 
 if __name__ == "__main__":

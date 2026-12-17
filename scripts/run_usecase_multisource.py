@@ -36,7 +36,7 @@ from neo4j import GraphDatabase
 from neo4j.exceptions import TransientError
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from scripts.northbound_api import get_provenance_neo4j, make_handler  # noqa: E402
+from scripts.northbound_api import detect_feedback_edges, get_provenance_neo4j, make_handler  # noqa: E402
 
 NEO4J_URI = os.getenv("NEO4J_URI", "bolt://localhost:7698")
 NEO4J_USER = os.getenv("NEO4J_USER", "neo4j")
@@ -149,10 +149,11 @@ def ensure_indexes_and_init(driver, nodes, edges):
                 join_mode=str(n.get("join_mode", "ALL")).upper(),
             )
 
+        feedback_ids = detect_feedback_edges(edges)
         for e in edges:
             srcs = [int(x) for x in (e["sources"] if "sources" in e else [e["source"]])]
             dsts = [int(x) for x in e["destinations"]]
-            is_fb = any(d <= src for src in srcs for d in dsts)
+            is_fb = e["id"] in feedback_ids
             init_status = "ACTIVE" if is_fb else "IDLE"
             is_blocking = int(e.get("is_blocking", 1)) == 1
             s.run(

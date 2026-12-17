@@ -59,8 +59,13 @@ edges:
 - `platform`: Target runtime (`local`, `docker`, or `singularity`).
 - `join_mode` (optional): `ALL` (default strict AND-join across all incoming hyperedges) or `ANY` (disjunctive OR-of-AND cohort trigger firing as soon as any incoming multi-source hyperedge activates).
 - `sources` / `source`: Use `source: <int>` for 1-to-many forward hyperedges or `sources: [<int>, ...]` for general many-to-many hyperedges requiring every tail node in `sources` to complete before activating all `destinations`.
-- `is_blocking`: `1` marks a synchronous edge (`CONFIRMED` ACK semantics); `0` marks an asynchronous thin edge (`ASYNC_EMITTED`).
+- `is_blocking` (optional) accepts `true` or `1` for a synchronous edge (`CONFIRMED` ACK semantics) and `false` or `0` for an asynchronous thin edge (`ASYNC_EMITTED`). Omission defaults to synchronous.
+- `is_feedback` (optional): `true` marks the edge that closes a loop (it is an error if the edge is not in a loop), `false` means another edge in the loop is used instead. When omitted, loop-closing edges are detected from the graph.
 - `placement_policy` (optional): Selects `LATENCY_FIRST` (default), `ENERGY_AWARE`, `CARBON_AWARE`, `COST_AWARE`, or `BALANCED_GREEN`.
+
+Node and hyperedge entries must be mappings. Use text for names, labels, platforms, images, and join modes. IDs and endpoints must fit in the signed 64-bit integer range. Existing quoted integers such as `"7"` are accepted and refer to the same ID as `7`. Each source list and destination list must contain distinct node IDs.
+
+An edge-only hot-swap file can omit `nodes`. In that case, Neo4j checks the endpoints against the running graph before replacing any edges. If the file includes `nodes`, each entry must declare a unique ID, and the parser checks the endpoints against those declarations as well.
 
 To execute any custom `.yaml` file directly from the command line without writing Mojo code:
 
@@ -131,3 +136,39 @@ def run_api() raises:
 ## 3. Northbound HTTP Control Interface
 
 When Neo4j is running, `scripts/northbound_api.py` exposes `GET /health`, `GET /topology`, `POST /hotswap`, `GET /policy`, `POST /policy`, and `GET /provenance` (Workflow Run RO-Crate JSON-LD) to inspect workflow state and provenance, switch active energy/carbon/cost placement policies, and commit atomic hyperedge updates over HTTP without restarting workers. Mutating `POST` routes enforce Bearer authentication when `ARARAT_API_TOKEN` (or `--api-token`) is set. Offline or live RO-Crate metadata can also be generated via `scripts/export_rocrate.py`.
+
+### Connection and request limits
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `--workers` | 16 | Maximum number of active HTTP connections per API process. |
+| `--request-timeout` | 15 seconds | Idle timeout for socket reads and writes. Neo4j operations use the driver's own timeouts. |
+| `--max-body-bytes` | 1,048,576 | Maximum request body size in bytes for `POST /policy` and `POST /hotswap`. |
+
+```bash
+pixi run python scripts/northbound_api.py --port 8080 \
+  --workers 8 --request-timeout 10 --max-body-bytes 2097152
+```
+
+Read requests can proceed concurrently. Policy updates and topology hot-swaps run one at a time within each API process, while their Neo4j transactions retain their existing commit behavior.
+
+Send POST bodies as UTF-8 JSON with one `Content-Length` header. The size limit includes UTF-8 bytes and any JSON whitespace. Clients using an HTTP library can pass a JSON body and let the library set the header.
+
+| Status | Meaning |
+| --- | --- |
+| `400 Bad Request` | Invalid body framing, incomplete body, or invalid JSON. |
+| `408 Request Timeout` | Reading a POST body timed out. |
+| `413 Content Too Large` | The declared body exceeds the configured size limit. |
+| `503 Service Unavailable` | All worker slots are in use or the database is unavailable. The JSON response identifies the cause when the connection can still carry a reply. |
+
+### Live concurrency test
+
+The regular Python tests exercise the server against simulated Neo4j operations. To also check concurrent hot-swaps and a policy update against Neo4j, point the integration test at an empty, disposable instance. The test creates service nodes and writes topology and policy data.
+
+```bash
+export ARARAT_NORTHBOUND_TEST_URI=bolt://localhost:7687
+export ARARAT_NORTHBOUND_TEST_PASSWORD="$NEO4J_PASSWORD"
+pixi run --locked python -m unittest discover -s tests -p test_northbound_server.py
+```
+
+Set `ARARAT_NORTHBOUND_TEST_USER` if the disposable instance uses an account other than `neo4j`.
