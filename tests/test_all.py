@@ -429,6 +429,273 @@ class TestNorthboundDatabaseUnavailable(unittest.TestCase):
                     self.assertIn(code, log.getvalue())
 
 
+class _FakeResult:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def __iter__(self):
+        return iter(self.rows)
+
+    def single(self):
+        return self.rows[0] if self.rows else None
+
+    def consume(self):
+        return None
+
+
+class _FakeNeo4j:
+    """Stands in for the Neo4j driver: answers the API's read queries and records its writes."""
+
+    def __init__(self):
+        self.nodes = [{"id": 0, "name": "A"}, {"id": 1, "name": "B"}]
+        self.edges = []
+        self.records = []
+        self.policy = None
+        self.writes = []
+        self.committed = False
+
+    def verify_connectivity(self):
+        pass
+
+    # The driver, its sessions and transactions are all this object.
+    def session(self):
+        return self
+
+    def begin_transaction(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def commit(self):
+        self.committed = True
+
+    def rollback(self):
+        pass
+
+    def run(self, query, **params):
+        if query.startswith(("MERGE", "MATCH (e:Hyperedge) DETACH DELETE")) or "CREATE (" in query:
+            self.writes.append((query, params))
+            return _FakeResult([])
+        if "ControlPolicy" in query:
+            return _FakeResult([self.policy] if self.policy else [])
+        if "ExecutionRecord" in query:
+            return _FakeResult(self.records)
+        if "(e:Hyperedge)-[:INFLOW]" in query:
+            return _FakeResult(self.edges)
+        return _FakeResult(self.nodes)
+
+
+class _NorthboundServer(unittest.TestCase):
+    api_token = None
+
+    def setUp(self):
+        try:
+            import neo4j  # noqa: F401
+        except ImportError:
+            self.skipTest("neo4j driver is not installed")
+        from http.server import HTTPServer
+        from scripts.northbound_api import make_handler
+
+        self.driver = _FakeNeo4j()
+        self.server = HTTPServer(("127.0.0.1", 0), make_handler(self.driver, api_token=self.api_token))
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def _request(self, path, payload=None, raw=None, headers=None):
+        """Sends a GET, or a POST when payload or raw is given. Returns (status, json body)."""
+        url = f"http://127.0.0.1:{self.server.server_address[1]}{path}"
+        data = raw if raw is not None else (json.dumps(payload).encode("utf-8") if payload is not None else None)
+        req = urllib.request.Request(url, data=data, headers=headers or {})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as res:
+                self.content_type = res.headers.get("Content-Type")
+                return res.status, json.load(res)
+        except urllib.error.HTTPError as err:
+            with err:
+                return err.code, json.load(err)
+
+
+class TestNorthboundEndpoints(_NorthboundServer):
+    LOOP = [
+        {"id": 1, "label": "FORWARD", "source": 0, "destinations": [1]},
+        {"id": 2, "label": "BACK", "sources": [1], "destinations": [0], "is_blocking": False},
+    ]
+
+    def _created_edges(self):
+        return {p["id"]: p for q, p in self.driver.writes if q.startswith("CREATE (:Hyperedge")}
+
+    def test_health(self):
+        self.assertEqual(self._request("/health"), (200, {"status": "ok", "database": "ok", "auth_enabled": False}))
+
+    def test_get_topology(self):
+        self.driver.edges = [{"id": 1, "label": "E", "status": "IDLE", "is_blocking": True,
+                              "sources": [0], "source": 0, "destinations": [1]}]
+        code, body = self._request("/topology")
+        self.assertEqual(code, 200)
+        self.assertEqual(body, {"nodes": self.driver.nodes, "edges": self.driver.edges})
+
+    def test_get_policy(self):
+        code, body = self._request("/policy")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["policy"], "LATENCY_FIRST")
+        self.assertEqual(body["lambda_w"], 0.5)
+
+        self.driver.policy = {"policy": "CARBON_AWARE", "lambda_w": 0.5, "mu_w": 0.01,
+                              "eta_w": 0.0, "carbon_w": 10.0, "kappa_w": 0.0}
+        code, body = self._request("/policy")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["policy"], "CARBON_AWARE")
+        self.assertEqual(body["carbon_w"], 10.0)
+
+    def test_get_provenance(self):
+        self.driver.records = [{"node_id": 0, "node_name": "A", "worker_id": "w1", "status": "COMPLETED",
+                                "timestamp_utc": "2026-01-01T00:00:00+00:00", "output_sha256": "ab",
+                                "output_bytes": 2, "platform": "local", "image": "", "policy": "LATENCY_FIRST"}]
+        code, body = self._request("/provenance")
+        self.assertEqual(code, 200)
+        self.assertEqual(self.content_type, "application/ld+json")
+        ids = {e["@id"]: e for e in body["@graph"]}
+        self.assertEqual(ids["#exec-0-0"]["agent"], {"@id": "#agent-w1"})
+        self.assertEqual(ids["#workflow-ararat"]["ararat:nodeCount"], 2)
+
+    def test_post_policy_stores_policy(self):
+        code, body = self._request("/policy", {"policy": "CARBON_AWARE", "carbon_w": 7})
+        self.assertEqual(code, 200)
+        self.assertEqual((body["status"], body["policy"], body["carbon_w"]), ("updated", "CARBON_AWARE", 7.0))
+        self.assertEqual(len(self.driver.writes), 1)
+        self.assertEqual(self.driver.writes[0][1]["carbon_w"], 7.0)
+
+    def test_post_policy_rejects_bad_input(self):
+        for raw in (b"{bad", b"", b"[1]", b'{"policy": "FAST"}', b'{"policy": "ENERGY_AWARE", "eta_w": -1}',
+                    b'{"policy": "ENERGY_AWARE", "eta_w": "3"}', b'{"policy": "ENERGY_AWARE", "eta_w": true}'):
+            with self.subTest(raw=raw):
+                code, body = self._request("/policy", raw=raw)
+                self.assertEqual(code, 400)
+                self.assertIn("error", body)
+        self.assertEqual(self.driver.writes, [])
+
+    def test_post_policy_rejects_non_finite_weights(self):
+        # NaN and Infinity were stored and served back by GET /policy as invalid JSON.
+        # An integer too large for a float crashed the handler without a reply.
+        for value in (b"NaN", b"Infinity", b"1e400", b"1" + b"0" * 400):
+            with self.subTest(value=value[:12]):
+                code, body = self._request("/policy", raw=b'{"policy": "ENERGY_AWARE", "eta_w": ' + value + b"}")
+                self.assertEqual(code, 400)
+                self.assertIn("eta_w", body["error"])
+        self.assertEqual(self.driver.writes, [])
+
+    def test_post_hotswap_replaces_edges(self):
+        code, body = self._request("/hotswap", {"edges": self.LOOP})
+        self.assertEqual(code, 200)
+        self.assertEqual((body["status"], body["hyperedges"]), ("swapped", 2))
+        self.assertTrue(self.driver.committed)
+        self.assertTrue(self.driver.writes[0][0].startswith("MATCH (e:Hyperedge) DETACH DELETE"))
+        created = self._created_edges()
+        self.assertEqual(sorted(created), [1, 2])
+        self.assertEqual((created[1]["is_blocking"], created[1]["is_feedback"]), (True, False))
+        self.assertEqual((created[2]["is_blocking"], created[2]["is_feedback"]), (False, True))
+
+    def test_post_hotswap_validates_is_blocking(self):
+        # "false" was stored as a blocking edge, because bool("false") is True.
+        edge = {"id": 1, "label": "E", "source": 0, "destinations": [1]}
+        for flag in ("false", "true", 2, -1, 0.0, None, []):
+            with self.subTest(flag=flag):
+                code, body = self._request("/hotswap", {"edges": [dict(edge, is_blocking=flag)]})
+                self.assertEqual(code, 400)
+                self.assertIn("is_blocking", body["error"])
+        self.assertEqual(self.driver.writes, [])
+        for flag, stored in ((True, True), (False, False), (1, True), (0, False)):
+            with self.subTest(flag=flag):
+                self.assertEqual(self._request("/hotswap", {"edges": [dict(edge, is_blocking=flag)]})[0], 200)
+                self.assertIs(self._created_edges()[1]["is_blocking"], stored)
+
+    def test_post_hotswap_rejects_boolean_id(self):
+        # true was accepted and stored as hyperedge id 1, because bool is a subclass of int.
+        edge = {"id": True, "label": "E", "source": 0, "destinations": [1]}
+        code, body = self._request("/hotswap", {"edges": [edge]})
+        self.assertEqual(code, 400)
+        self.assertIn("integer 'id'", body["error"])
+        self.assertEqual(self.driver.writes, [])
+
+    def test_post_hotswap_rejects_unknown_node(self):
+        edges = [{"id": 1, "label": "E", "source": 0, "destinations": [99]}]
+        code, body = self._request("/hotswap", {"edges": edges})
+        self.assertEqual(code, 400)
+        self.assertIn("unknown destination node ID: 99", body["error"])
+        self.assertFalse(self.driver.committed)
+        self.assertEqual(self.driver.writes, [])
+
+    def test_post_hotswap_rejects_malformed_edges(self):
+        edge = {"id": 1, "label": "E", "source": 0, "destinations": [1]}
+        for payload in (
+            [edge],
+            {"edges": []},
+            {"edges": "E"},
+            {"edges": [dict(edge, id="1")]},
+            {"edges": [{k: v for k, v in edge.items() if k != "destinations"}]},
+            {"edges": [{k: v for k, v in edge.items() if k != "source"}]},
+            {"edges": [dict(edge, destinations=[])]},
+            {"edges": [dict(edge, source=None, sources=[])]},
+            {"edges": [edge, dict(edge, label="COPY")]},
+            {"edges": [dict(edge, is_feedback="yes")]},
+            {"edges": [dict(edge, is_feedback=True)]},
+        ):
+            with self.subTest(payload=payload):
+                code, body = self._request("/hotswap", payload)
+                self.assertEqual(code, 400)
+                self.assertIn("error", body)
+        self.assertEqual(self.driver.writes, [])
+
+    def test_post_rejects_invalid_content_length(self):
+        # A negative length made the server read until the client hung up, blocking every other request.
+        import socket
+
+        for length in (b"abc", b"-1", b"1.5"):
+            with self.subTest(length=length):
+                with socket.create_connection(self.server.server_address, timeout=5) as sock:
+                    sock.sendall(b"POST /policy HTTP/1.1\r\nHost: x\r\nContent-Length: " + length + b"\r\n\r\n{}")
+                    reply = sock.recv(65536)
+                self.assertTrue(reply.startswith(b"HTTP/1.0 400 "), reply)
+        self.assertEqual(self.driver.writes, [])
+
+    def test_unknown_paths_return_404(self):
+        self.assertEqual(self._request("/nope"), (404, {"error": "Not found"}))
+        self.assertEqual(self._request("/nope", {}), (404, {"error": "Not found"}))
+
+
+class TestNorthboundBearerAuth(_NorthboundServer):
+    api_token = "s3cret"
+
+    def test_health_reports_auth_enabled(self):
+        self.assertEqual(self._request("/health")[1]["auth_enabled"], True)
+
+    def test_post_routes_need_the_token(self):
+        for path, payload in (("/policy", {"policy": "CARBON_AWARE"}),
+                              ("/hotswap", {"edges": [{"id": 1, "label": "E", "source": 0, "destinations": [1]}]})):
+            for auth in (None, "Bearer wrong", "Basic s3cret", "bearer s3cret", "Bearer "):
+                with self.subTest(path=path, auth=auth):
+                    code, body = self._request(path, payload, headers={"Authorization": auth} if auth else None)
+                    self.assertEqual(code, 401)
+                    self.assertIn("Unauthorized", body["error"])
+            self.assertEqual(self.driver.writes, [])
+            code, _ = self._request(path, payload, headers={"Authorization": "Bearer s3cret"})
+            self.assertEqual(code, 200)
+            self.assertNotEqual(self.driver.writes, [])
+            self.driver.writes = []
+
+    def test_get_routes_stay_open(self):
+        # Only the mutating routes are protected (README: "Mutating Northbound routes ... enforce ... Bearer").
+        for path in ("/topology", "/policy", "/provenance"):
+            with self.subTest(path=path):
+                self.assertEqual(self._request(path)[0], 200)
+
+
 class TestDomainScriptsAndJsonPipeline(unittest.TestCase):
     def test_bayesian_optimizer_math(self):
         from scripts.bayesian_optimizer import optimize_params

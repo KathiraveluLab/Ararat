@@ -13,6 +13,7 @@ import datetime
 import hashlib
 import hmac
 import json
+import math
 import os
 import sys
 import time
@@ -57,6 +58,12 @@ def validate_policy_payload(payload):
             val = payload[w_key]
             if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
                 return False, f"Weight '{w_key}' must be a non-negative number."
+            try:
+                finite = math.isfinite(val)
+            except OverflowError:  # an int too large to convert to float
+                finite = False
+            if not finite:
+                return False, f"Weight '{w_key}' must be a finite number."
     return True, None
 
 
@@ -143,7 +150,7 @@ def validate_hotswap_payload(payload, valid_node_ids=None):
         has_source = "source" in edge and edge["source"] is not None
         if not has_sources and not has_source:
             return False, f"Edge at index {idx} must provide integer 'source' or non-empty list 'sources'."
-        if not isinstance(edge["id"], int):
+        if not isinstance(edge["id"], int) or isinstance(edge["id"], bool):
             return False, f"Edge at index {idx} must have integer 'id'."
         if has_sources:
             srcs = edge["sources"]
@@ -158,6 +165,11 @@ def validate_hotswap_payload(payload, valid_node_ids=None):
         seen_ids.add(edge["id"])
         if edge.get("is_feedback") is not None and not isinstance(edge["is_feedback"], bool):
             return False, f"Edge at index {idx} must have boolean 'is_feedback' when provided."
+        if "is_blocking" in edge:
+            blk = edge["is_blocking"]
+            # bool() would turn any other value, even "false", into a blocking or non-blocking edge.
+            if not (isinstance(blk, bool) or (type(blk) is int and blk in (0, 1))):
+                return False, f"Edge at index {idx} must have 'is_blocking' set to true/false or 1/0 when provided."
         dests = edge["destinations"]
         if not isinstance(dests, list) or len(dests) == 0 or not all(isinstance(d, int) and not isinstance(d, bool) for d in dests):
             return False, f"Edge at index {idx} must have a non-empty list of integer 'destinations'."
@@ -536,7 +548,14 @@ def make_handler(driver, api_token=None):
             if not check_bearer_auth(self.headers, api_token):
                 self._send_json(401, {"error": "Unauthorized: valid Bearer token required."})
                 return
-            length = int(self.headers.get("Content-Length", "0"))
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = -1
+            if length < 0:
+                # read(-1) would wait for the client to close the connection, blocking the server.
+                self._send_json(400, {"error": "Content-Length must be a non-negative integer."})
+                return
             raw = self.rfile.read(length)
             try:
                 payload = json.loads(raw.decode("utf-8"))
