@@ -429,6 +429,26 @@ CRATE_LICENSE = {
 }
 
 
+WORKFLOW_RO_CRATE = {
+    "@id": "https://w3id.org/workflowhub/workflow-ro-crate/1.0",
+    "@type": "CreativeWork",
+    "name": "Workflow RO-Crate",
+    "version": "1.0",
+}
+# Claimed only when the crate holds execution records: without a run there is nothing to describe.
+RUN_CRATE_PROFILES = [
+    {"@id": f"https://w3id.org/ro/wfrun/{kind}/0.5", "@type": "CreativeWork",
+     "name": f"{kind.capitalize()} Run Crate", "version": "0.5"}
+    for kind in ("process", "workflow", "provenance")
+]
+WORKFLOW_LANGUAGE = {
+    "@id": "https://mojolang.org/docs/",
+    "@type": "ComputerLanguage",
+    "name": "Mojo",
+    "url": "https://mojolang.org/docs/",
+}
+
+
 def _count(n, noun):
     return f"{n} {noun}" + ("" if n == 1 else "s")
 
@@ -484,6 +504,7 @@ def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="
             },
         })
 
+    profiles = (RUN_CRATE_PROFILES if records else []) + [WORKFLOW_RO_CRATE]
     if records:
         description = f"Provenance of {_count(len(records), 'node execution')} of the Ararat workflow '{workflow_name}'."
     else:
@@ -498,7 +519,7 @@ def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="
         "description": description,
         "license": {"@id": CRATE_LICENSE["@id"]},
         "datePublished": now_iso,
-        "conformsTo": {"@id": "https://w3id.org/ro/wfrun/provenance/0.1"},
+        "conformsTo": [{"@id": p["@id"]} for p in profiles],
         "mainEntity": {"@id": wf_id},
         "mentions": action_ids,
         "hasPart": [{"@id": wf_id}],
@@ -507,13 +528,13 @@ def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="
         "@id": "ro-crate-metadata.json",
         "@type": "CreativeWork",
         "about": {"@id": "./"},
-        "conformsTo": {"@id": "https://w3id.org/ro/crate/1.1"},
+        "conformsTo": [{"@id": "https://w3id.org/ro/crate/1.1"}, {"@id": WORKFLOW_RO_CRATE["@id"]}],
     }
     workflow_entity = {
         "@id": wf_id,
         "@type": ["File", "SoftwareSourceCode", "ComputationalWorkflow", "prov:Plan"],
         "name": workflow_name,
-        "programmingLanguage": {"@id": "https://mojolang.org/docs/"},
+        "programmingLanguage": {"@id": WORKFLOW_LANGUAGE["@id"]},
         "sha256": workflow_sha256 or hashlib.sha256(
             json.dumps({"nodes": nodes, "edges": edges}, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest(),
@@ -527,7 +548,8 @@ def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="
             "https://w3id.org/ro/crate/1.1/context",
             {"prov": "http://www.w3.org/ns/prov#", "ararat": "https://github.com/kathiravelulab/ararat#"},
         ],
-        "@graph": [metadata_desc, root_dataset, workflow_entity, CRATE_LICENSE] + list(agents.values()) + graph_entities,
+        "@graph": [metadata_desc, root_dataset, workflow_entity, WORKFLOW_LANGUAGE, CRATE_LICENSE]
+        + profiles + list(agents.values()) + graph_entities,
     }
 
 
