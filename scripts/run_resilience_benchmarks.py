@@ -5,12 +5,15 @@ Placement Weight Sensitivity (lambda, mu) Benchmark Suite for Ararat.
 Exports scripts/resilience_results.json.
 """
 
+from contextlib import ExitStack
 import json
 import math
 import os
+from pathlib import Path
 import statistics
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import threading
 import time
 import urllib.error
@@ -145,91 +148,110 @@ def bench_loop_preserving_pruning(driver, trials=20):
     return stats
 
 
+def _wait_for_worker_marker(worker, log, marker, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        for line in log.read_text(encoding="utf-8").splitlines():
+            if line == marker or line.startswith(marker + " "):
+                return line
+        if worker.poll() is not None:
+            raise RuntimeError(log.read_text(encoding="utf-8"))
+        time.sleep(0.025)
+    raise TimeoutError(f"Worker did not report {marker}: {log.read_text(encoding='utf-8')}")
+
+
+def _stop_benchmark_worker(worker):
+    if worker.poll() is None:
+        worker.kill()
+    worker.wait(timeout=10)
+    worker.stdin.close()
+
+
 def bench_worker_crash_takeover(driver, num_tasks=120, num_workers=8, kill_after=5):
-    """Abruptly terminates 2 of 8 stateless workers mid-batch; surviving 6 peers drain all remaining tasks."""
-    with driver.session() as s:
-        s.run("MATCH (n) DETACH DELETE n")
-        s.run(
-            "UNWIND range(0, $n - 1) AS i "
-            "CREATE (:ServiceNode {id: i, status: 'PENDING'})",
+    """Kill two real workers after they have each durably claimed a task."""
+    crashed_count = 2
+    if num_workers <= crashed_count or kill_after < 0 or num_tasks < crashed_count * (kill_after + 1):
+        raise ValueError("Crash benchmark needs two in-flight claims and at least one surviving worker.")
+    with driver.session() as session:
+        session.run("MATCH (n) DETACH DELETE n").consume()
+        session.run(
+            "UNWIND range(0, $n - 1) AS id "
+            "CREATE (:ServiceNode {id: id, name: 'Benchmark task', platform: '', image: '', "
+            "status: 'PENDING', retry_on_worker_loss: true})",
             n=num_tasks,
-        )
+        ).consume()
 
-    claim_q = (
-        "MATCH (n:ServiceNode {status: 'PENDING'}) "
-        "WITH collect(n)[0..16] AS cands "
-        "WITH cands, size(cands) AS sz WHERE sz > 0 "
-        "WITH cands[$worker_slot % sz] AS n "
-        "SET n._claim_lock = $worker_id "
-        "WITH n WHERE n.status = 'PENDING' "
-        "SET n.status = 'RUNNING', n.claimed_by = $worker_id "
-        "REMOVE n._claim_lock RETURN n.id AS id"
+    root = Path(__file__).resolve().parents[1]
+    source = root / "scripts" / "worker_recovery_bench.mojo"
+    lease_ms = 3_000
+    env = dict(os.environ, NEO4J_URI=NEO4J_URI, NEO4J_USER=NEO4J_USER, NEO4J_PASSWORD=NEO4J_PASS)
+    crash_ids = []
+    samples_ms = []
+    with TemporaryDirectory() as scratch, ExitStack() as stack:
+        workers = []
+        for slot in range(num_workers):
+            mode = "hold" if slot < crashed_count else "drain"
+            log = Path(scratch) / f"worker-{slot}.log"
+            with log.open("w", encoding="utf-8") as output:
+                worker = subprocess.Popen(
+                    ["mojo", "-I", str(root), str(source), mode, f"w-{slot}", str(slot),
+                     str(lease_ms), str(kill_after)],
+                    cwd=root, env=env, stdin=subprocess.PIPE, stdout=output,
+                    stderr=subprocess.STDOUT, text=True,
+                )
+            stack.callback(_stop_benchmark_worker, worker)
+            workers.append((worker, log))
+        for worker, log in workers:
+            _wait_for_worker_marker(worker, log, "READY", timeout=120)
+
+        # Let both doomed workers claim work, then kill them before starting the survivors.
+        for worker, _ in workers[:crashed_count]:
+            worker.stdin.write("start\n")
+            worker.stdin.flush()
+        for worker, log in workers[:crashed_count]:
+            marker = _wait_for_worker_marker(worker, log, "CLAIMED", timeout=20)
+            crash_ids.append(int(marker.split()[1]))
+            _stop_benchmark_worker(worker)
+
+        started = time.perf_counter_ns()
+        for worker, _ in workers[crashed_count:]:
+            worker.stdin.write("start\n")
+            worker.stdin.flush()
+        for worker, log in workers[crashed_count:]:
+            if worker.wait(timeout=120) != 0:
+                raise RuntimeError(log.read_text(encoding="utf-8"))
+            samples_ms.extend(
+                int(line.split()[1]) / 1e6
+                for line in log.read_text(encoding="utf-8").splitlines()
+                if line.startswith("SAMPLE ")
+            )
+        wall_ms = (time.perf_counter_ns() - started) / 1e6
+
+    with driver.session() as session:
+        rows = session.run(
+            "MATCH (n:ServiceNode) OPTIONAL MATCH (n)-[:EXECUTED]->(r:ExecutionRecord) "
+            "RETURN n.id AS id, n.status AS status, "
+            "count(CASE WHEN r.status = 'COMPLETED' THEN r END) AS completed, "
+            "count(CASE WHEN r.failure_reason = 'worker_lost' THEN r END) AS lost"
+        ).data()
+    finished = {row["id"] for row in rows if row["status"] == "COMPLETED" and row["completed"] == 1}
+    lost = {row["id"]: row["lost"] for row in rows if row["lost"]}
+    if finished != set(range(num_tasks)) or len(set(crash_ids)) != crashed_count or lost != dict.fromkeys(crash_ids, 1):
+        raise AssertionError(f"Recovery mismatch. Finished {len(finished)}. Crashed {crash_ids}. Recovered {lost}.")
+
+    result = summarize(samples_ms)
+    result.update(
+        workers_initial=num_workers,
+        workers_terminated=crashed_count,
+        recovered_claims=len(lost),
+        wall_ms=round(wall_ms, 2),
+        throughput_tasks_s=round(len(samples_ms) / (wall_ms / 1000.0), 2),
+        zero_duplicates=True,
+        zero_dropped=True,
     )
-    complete_q = "MATCH (n:ServiceNode {id: $id}) SET n.status = 'COMPLETED'"
-
-    completed_ids = []
-    latencies = []
-    lock = threading.Lock()
-    barrier = threading.Barrier(num_workers)
-
-    def worker(wid):
-        local_ids = []
-        local_lats = []
-        should_die = wid < 2
-        with driver.session() as session:
-            barrier.wait()
-            while True:
-                if should_die and len(local_ids) >= kill_after:
-                    break  # Simulate abrupt daemon termination between tasks
-                t0 = time.perf_counter_ns()
-                claimed = False
-                exhausted = False
-                while not claimed:
-                    try:
-                        rec = session.run(claim_q, worker_id=f"w-{wid}", worker_slot=wid).single()
-                        if rec is not None:
-                            nid = int(rec["id"])
-                            session.run(complete_q, id=nid).consume()
-                            t1 = time.perf_counter_ns()
-                            local_ids.append(nid)
-                            local_lats.append((t1 - t0) / 1e6)
-                            claimed = True
-                        else:
-                            rem = session.run("MATCH (n:ServiceNode {status: 'PENDING'}) RETURN count(n) AS c").single()["c"]
-                            if rem == 0:
-                                exhausted = True
-                                break
-                    except TransientError:
-                        pass
-                if exhausted:
-                    break
-        with lock:
-            completed_ids.extend(local_ids)
-            latencies.extend(local_lats)
-
-    t_wall0 = time.perf_counter()
-    threads = [threading.Thread(target=worker, args=(i,)) for i in range(num_workers)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    wall_ms = (time.perf_counter() - t_wall0) * 1000.0
-
-    with driver.session() as s:
-        completed_db = s.run("MATCH (n:ServiceNode {status: 'COMPLETED'}) RETURN count(n) AS c").single()["c"]
-    assert len(completed_ids) == num_tasks and len(set(completed_ids)) == num_tasks and completed_db == num_tasks
-
-    res = summarize(latencies)
-    res["tasks"] = num_tasks
-    res["workers_initial"] = num_workers
-    res["workers_terminated"] = 2
-    res["wall_ms"] = round(wall_ms, 2)
-    res["throughput_tasks_s"] = round(num_tasks / (wall_ms / 1000.0), 2)
-    res["zero_duplicates"] = True
-    res["zero_dropped"] = True
-    print(f"[Fault-Injection 3: Worker Crash Takeover] {completed_db}/{num_tasks} in {wall_ms:.1f} ms "
-          f"({res['throughput_tasks_s']:.1f} tasks/s)")
-    return res
+    print(f"[Fault-Injection 3: Worker Crash Takeover] {len(finished)}/{num_tasks} in {wall_ms:.1f} ms "
+          f"({result['throughput_tasks_s']:.1f} tasks/s after takeover)")
+    return result
 
 
 def setup_topology_for_http(driver):

@@ -46,7 +46,7 @@ graph TD
 Ararat decouples the **Control Plane** (graph-native orchestration state and routing) from the **Data Plane** (containerized and local service execution):
 
 - **Neo4j-Native Control Plane**: Directed Hypergraph topologies (`:ServiceNode`, `:Hyperedge`, `:OUTFLOW`, `:INFLOW`) and physical host/link graphs (`:NetworkNode`, `:LINK`, `:MAPPED_TO`) reside directly in Neo4j.
-- **Stateless Concurrent Workers**: Stateless orchestrator daemons claim `PENDING` nodes atomically using lock-then-recheck Cypher transactions (`SET n._claim_lock = $worker_id WITH n WHERE n.status = 'PENDING' SET n.status = 'RUNNING'`).
+- **Stateless Concurrent Workers**: Workers claim `PENDING` nodes atomically with renewable leases. Expired claims fail or replay once if the node opts in. See [worker recovery](docs/USER-GUIDE.md#recovering-after-a-neo4j-worker-exits).
 - **In-DB Graph Algorithms**: Bounded Cypher path traversals (`*1..20`) execute cycle detection and transitive downstream fault pruning directly inside the database engine.
 - **Directed Hypergraphs (DHG)**: Natively supports 1-to-many fan-out hyperedges and directed cycles (dicycles), distinguishing synchronous blocking edges from asynchronous thin edges.
 - **Zero-Downtime Hot-Swapping**: Atomic Cypher transactions update `:Hyperedge` routes at runtime without restarting active workers or service processes.

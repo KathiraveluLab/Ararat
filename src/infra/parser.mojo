@@ -161,6 +161,9 @@ struct WorkflowParser:
             var platform = _read_text(entry.get("platform", ""), context + " field 'platform'", builtins)
             var image = _read_text(entry.get("image", ""), context + " field 'image'", builtins)
             var join_mode = _read_text(entry.get("join_mode", "ALL"), context + " field 'join_mode'", builtins).upper()
+            var replay = entry.get("retry_on_worker_loss", False)
+            if not builtins.isinstance(replay, builtins.bool):
+                raise Error("[Parser Error] " + context + " field 'retry_on_worker_loss' must be true or false")
 
             if join_mode != "ALL" and join_mode != "ANY":
                 raise Error("[Parser Error] Unsupported join_mode '" + join_mode + "' for node ID " + String(id))
@@ -169,7 +172,7 @@ struct WorkflowParser:
 
             self._validate_image_name(image)
             print("   -> Node " + String(id) + ": " + name + " [" + platform + "] " + image)
-            nodes.append(WorkflowNode(id, name, platform, image, join_mode))
+            nodes.append(WorkflowNode(id, name, platform, image, join_mode, Bool(replay)))
         return nodes^
 
     def _parse_edges(self, document: PythonObject, path: String, builtins: PythonObject) raises -> List[Hyperedge]:
