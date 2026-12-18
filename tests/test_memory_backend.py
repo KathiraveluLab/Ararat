@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from urllib.parse import urlparse
 
 try:
     import yaml
@@ -20,6 +21,7 @@ except ImportError:
     HAS_YAML = False
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+NEO4J_URI = os.getenv("ARARAT_ORCHESTRATOR_TEST_URI")
 
 # Appends its own name to $RUNLOG, so the test sees which agents ran and in what order.
 # An agent whose name starts with "bad" exits with an error.
@@ -48,16 +50,16 @@ class TestMemoryBackendFollowsTheGraph(unittest.TestCase):
             f.write(AGENT)
         return {"id": node_id, "name": agent, "platform": "local", "image": path, "join_mode": join_mode}
 
-    def run_workflow(self, nodes, edges, iterations=1):
-        """Runs the workflow on the memory backend. Returns (exit code, output, agents in run order)."""
+    def run_workflow(self, nodes, edges, iterations=1, backend="memory", env=None):
+        """Runs the workflow on a backend. Returns (exit code, output, agents in run order)."""
         path = os.path.join(self.tmp.name, "wf.yaml")
         with open(path, "w", encoding="utf-8") as f:
             yaml.safe_dump({"workflow_name": "Memory Backend Order", "nodes": nodes, "edges": edges}, f)
         if os.path.exists(self.runlog):
             os.remove(self.runlog)
         res = subprocess.run(
-            [self.mojo, "main.mojo", path, "--iterations", str(iterations), "--backend", "memory"],
-            capture_output=True, text=True, cwd=REPO, env=dict(os.environ, RUNLOG=self.runlog),
+            [self.mojo, "main.mojo", path, "--iterations", str(iterations), "--backend", backend],
+            capture_output=True, text=True, cwd=REPO, env=dict(os.environ, RUNLOG=self.runlog, **(env or {})),
         )
         ran = []
         if os.path.exists(self.runlog):
@@ -174,6 +176,62 @@ class TestMemoryBackendFollowsTheGraph(unittest.TestCase):
         self.assertEqual(rc, 0, msg=out)
         self.assertEqual(ran, ["second", "first"])
 
+
+@unittest.skipUnless(HAS_YAML and NEO4J_URI, "no disposable Neo4j configured for orchestration tests")
+class TestNeo4jBackendAgrees(TestMemoryBackendFollowsTheGraph):
+    """
+    Runs every workflow above on both backends. Set ARARAT_ORCHESTRATOR_TEST_URI and
+    ARARAT_ORCHESTRATOR_TEST_PASSWORD (and optionally ARARAT_ORCHESTRATOR_TEST_USER) for an
+    empty, disposable loopback Neo4j instance: the neo4j backend replaces the graph it holds.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        from neo4j import GraphDatabase
+
+        endpoint = urlparse(NEO4J_URI)
+        if endpoint.scheme != "bolt" or endpoint.hostname not in ("127.0.0.1", "::1", "localhost"):
+            raise ValueError("the backend parity tests require a disposable loopback Bolt endpoint")
+        user = os.getenv("ARARAT_ORCHESTRATOR_TEST_USER", "neo4j")
+        password = os.environ["ARARAT_ORCHESTRATOR_TEST_PASSWORD"]
+        cls.neo4j_env = {"NEO4J_URI": NEO4J_URI, "NEO4J_USER": user, "NEO4J_PASSWORD": password}
+        driver = GraphDatabase.driver(NEO4J_URI, auth=(user, password))
+        cls.addClassCleanup(driver.close)
+        with driver.session() as session:
+            if session.run("MATCH (n) RETURN count(n) AS count").single()["count"] != 0:
+                raise RuntimeError("the backend parity tests require an empty, disposable database")
+        cls.addClassCleanup(lambda: driver.session().run("MATCH (n) DETACH DELETE n").consume())
+
+    def run_workflow(self, nodes, edges, iterations=1):
+        memory = super().run_workflow(nodes, edges, iterations)
+        # --iterations counts passes on the memory backend and claimed nodes on neo4j.
+        neo4j = super().run_workflow(nodes, edges, iterations * len(nodes), backend="neo4j", env=self.neo4j_env)
+        self.assertEqual(memory[0] == 0, neo4j[0] == 0, msg=neo4j[1])
+        # Neo4j claims ready nodes in no set order, so compare which agents ran, not when.
+        self.assertEqual(sorted(memory[2]), sorted(neo4j[2]), msg=neo4j[1])
+        return memory
+
+    # main.mojo stops claiming on the neo4j backend once a node fails, because
+    # run_orchestration_loop returns False both for a failed node and for nothing left
+    # to claim. Whether a node that does not depend on the failed one runs there depends
+    # on which ready node Neo4j claims first, so these workflows cannot be compared yet.
+    STOPS_AT_FAILURE = "the neo4j CLI stops claiming after the first failed node"
+
+    @unittest.skip(STOPS_AT_FAILURE)
+    def test_block_reaches_every_node_downstream(self):
+        pass
+
+    @unittest.skip(STOPS_AT_FAILURE)
+    def test_all_join_does_not_run_when_a_source_fails(self):
+        pass
+
+    @unittest.skip(STOPS_AT_FAILURE)
+    def test_any_join_fails_over_to_the_backup_cohort(self):
+        pass
+
+    @unittest.skip(STOPS_AT_FAILURE)
+    def test_any_join_does_not_run_when_every_cohort_fails(self):
+        pass
 
 if __name__ == "__main__":
     unittest.main()
