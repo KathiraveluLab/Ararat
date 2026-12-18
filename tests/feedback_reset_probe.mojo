@@ -29,7 +29,20 @@ def main() raises:
             if record is not None:
                 raise Error("Expected no ready service node, but claimed node " + String(record["id"]))
         elif operation == "finish":
-            engine._mark_node_completed(session, atol(value), "synthetic output")
+            var id = atol(value)
+            var params = Python.dict()
+            params["id"] = id
+            # Some feedback fixtures seed a RUNNING node directly instead of claiming it.
+            var record = session.run(
+                "MATCH (n:ServiceNode {id: $id}) "
+                "SET n.status = 'RUNNING', n.claimed_by = coalesce(n.claimed_by, 'synthetic-worker'), "
+                "n.claim_token = coalesce(n.claim_token, randomUUID()), "
+                "n.claim_expires_ms = datetime.realtime().epochMillis + 30000 "
+                "RETURN n.claim_token AS token",
+                params,
+            ).single()
+            if not engine._mark_node_completed(session, id, String(record["token"]), "synthetic output"):
+                raise Error("Expected to finish the synthetic claim")
         elif operation == "swap":
             engine.hot_swap_from_yaml(value)
         else:

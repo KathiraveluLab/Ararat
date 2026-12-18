@@ -25,7 +25,8 @@ def main() raises:
             var session = orchestrator.driver.session()
             try:
                 if args[2] == "complete":
-                    orchestrator._mark_node_completed(session, 1)
+                    if not orchestrator._mark_node_completed(session, 1, "live-test-claim"):
+                        raise Error("Expected the seeded claim to complete")
                 else:
                     var record = orchestrator.claim_next_ready_node(session, "hotswap-test")
                     if record is None:
@@ -193,8 +194,13 @@ class TestLiveHotSwap(unittest.TestCase):
 
     def test_worker_completes_against_the_new_edge_after_swap_commits(self):
         self.seed(["COMPLETED", "RUNNING", "PENDING", None], [self.edge(10, [0], 2)])
+        with self.driver.session() as session:
+            session.run(
+                "MATCH (n:ServiceNode {id: 1}) SET n.claimed_by = 'test-worker', "
+                "n.claim_token = 'live-test-claim', n.claim_expires_ms = timestamp() + 60000"
+            ).consume()
         edges = [self.edge(11, [1, 0], 2), self.edge(12, [1, 3], 0)]
-        self.swap_with_blocked_worker(edges, "complete", "n.last_output = $output")
+        self.swap_with_blocked_worker(edges, "complete", "_lease_lock")
         self.assertEqual(self.edge_states(), {11: ("ACTIVE", "CONFIRMED"), 12: ("IDLE", "NONE")})
         self.assertIn("CLAIM 2", self.mojo("claim"))
 

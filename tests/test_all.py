@@ -298,19 +298,38 @@ class TestRunFailureStatus(unittest.TestCase):
 class TestNeo4jRunFailureStatus(unittest.TestCase):
     # A stand-in `neo4j` package, so the run needs no database.
     FAKE_NEO4J = '''
+class _Result(list):
+    def single(self):
+        return self[0] if self else None
+
+    def consume(self):
+        pass
+
+
 class _Session:
     def __init__(self):
-        self.claimed = self.failed = False
+        self.claimed = False
 
     def run(self, query, params=None):
         if "SET n.status = 'RUNNING'" in query and not self.claimed:
             self.claimed = True
-            return [{"id": 0, "name": "Worker", "platform": "local", "image": IMAGE}]
+            return _Result([{"id": 0, "name": "Worker", "platform": "local", "image": IMAGE,
+                             "claim_token": "test-claim"}])
+        if "SET n.claim_expires_ms = now + $lease_ms" in query:
+            return _Result([{"id": 0}])
+        if "RETURN n.claimed_by AS worker" in query:
+            return _Result([{"worker": "cli-worker", "can_replay": False}])
         if "SET n.status = 'FAILED'" in query:
             _Driver.failed = True
-        if query.startswith("MATCH (n:ServiceNode {status: 'FAILED'})") and _Driver.failed:
-            return [{"id": 0, "name": "Worker"}]
-        return []
+        if "n.failure_reason AS reason" in query and _Driver.failed:
+            return _Result([{"id": 0, "name": "Worker", "status": "FAILED", "reason": "service_failed"}])
+        return _Result()
+
+    def begin_transaction(self):
+        return self
+
+    def commit(self):
+        pass
 
     def close(self):
         pass
