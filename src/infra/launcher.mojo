@@ -1,4 +1,9 @@
-from std.python import Python
+from std.python import Python, PythonObject
+
+
+trait LaunchMonitor:
+    def renew(self) raises -> Bool:
+        ...
 
 struct ServiceLauncher:
     """
@@ -10,12 +15,7 @@ struct ServiceLauncher:
     def __init__(out self):
         pass
 
-    def launch_container(mut self, platform: String, image: String, params: String) raises -> String:
-        """
-        Launches a service safely using argument lists without shell=True to prevent command injection.
-        Captures and returns a trimmed stdout summary for control-plane provenance.
-        """
-        var subprocess = Python.import_module("subprocess")
+    def _command(self, platform: String, image: String, params: String) raises -> PythonObject:
         var shlex = Python.import_module("shlex")
         var shutil = Python.import_module("shutil")
         var builtins = Python.import_module("builtins")
@@ -48,7 +48,20 @@ struct ServiceLauncher:
             var param_args = shlex.split(params)
             for i in range(len(param_args)):
                 cmd_list.append(param_args[i])
+        return cmd_list^
 
+    def _report_output(self, stdout: PythonObject) raises -> String:
+        var trimmed = stdout.strip()
+        var text = String(trimmed)
+        if text != "":
+            print(text)
+        print("   [Launcher] Service execution completed successfully.")
+        return String(trimmed[:256])
+
+    def launch_container(mut self, platform: String, image: String, params: String) raises -> String:
+        """Launch a service using an argument list and return its stdout summary."""
+        var subprocess = Python.import_module("subprocess")
+        var cmd_list = self._command(platform, image, params)
         var max_retries = 3
         var attempt = 0
         var success = False
@@ -60,12 +73,7 @@ struct ServiceLauncher:
                 if attempt > 1:
                     print("   [Launcher] Retry attempt " + String(attempt) + "/" + String(max_retries) + " for " + image)
                 var proc = subprocess.run(cmd_list, shell=False, check=True, capture_output=True, text=True)
-                var py_str = proc.stdout.strip()
-                var py_out = String(py_str)
-                if py_out != "":
-                    print(py_out)
-                captured_out = String(py_str[:256])
-                print("   [Launcher] Service execution completed successfully.")
+                captured_out = self._report_output(proc.stdout)
                 success = True
             except err:
                 if attempt == max_retries:
@@ -73,6 +81,58 @@ struct ServiceLauncher:
                     raise Error(String(err))
         return captured_out
 
+    def launch_monitored[M: LaunchMonitor](
+        self, platform: String, image: String, heartbeat_ms: Int, monitor: M
+    ) raises -> Tuple[Bool, String]:
+        """Run the service with the usual retry limit while renewing its claim."""
+        var command = self._command(platform, image, "")
+        for attempt in range(1, 4):
+            if attempt > 1:
+                print("   [Launcher] Retry attempt " + String(attempt) + "/3 for " + image)
+            var result = self._monitored_attempt(command, heartbeat_ms, monitor)
+            if result[0]:
+                return (True, self._report_output(result[1]))
+        print("   [Launcher] ERROR: All 3 attempts failed for " + image)
+        return (False, String(""))
+
+    def _monitored_attempt[M: LaunchMonitor](
+        self, command: PythonObject, heartbeat_ms: Int, monitor: M
+    ) raises -> Tuple[Bool, PythonObject]:
+        var subprocess = Python.import_module("subprocess")
+        var clock = Python.import_module("time")
+        var tempfile = Python.import_module("tempfile")
+        if not monitor.renew():
+            raise Error("Worker claim expired before service launch")
+
+        # Files avoid blocking the subprocess if it writes more than a pipe can buffer.
+        var output = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
+        var process = Python.none()
+        try:
+            # Use the same argument list as the unmonitored launcher.
+            try:
+                process = subprocess.Popen(command, shell=False, stdout=output, stderr=subprocess.DEVNULL)
+            except error:
+                print("   [Launcher] Could not start service: " + String(error))
+                return (False, Python.none())
+            var interval_ns = heartbeat_ms * 1_000_000
+            var next_heartbeat = Int(py=clock.monotonic_ns()) + interval_ns
+            while process.poll() is None:
+                var now = Int(py=clock.monotonic_ns())
+                if now >= next_heartbeat:
+                    if not monitor.renew():
+                        raise Error("Worker claim expired during service execution")
+                    next_heartbeat = now + interval_ns
+                clock.sleep(0.025)
+
+            if Int(py=process.returncode) != 0:
+                return (False, Python.none())
+            output.seek(0)
+            return (True, output.read())
+        finally:
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.wait()
+            output.close()
 
 
     def exec_shell_script(mut self, script_path: String) raises:
