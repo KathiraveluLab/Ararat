@@ -57,6 +57,16 @@ class TestMemoryOrchestratorAPI(unittest.TestCase):
         self.assertEqual(passes, [[0, 1, 2], [2, 1, 0], [0, 1, 2]], msg=out)
         self.assertNotIn("Blocked downstream", out)
 
+    def test_long_chain_listed_backwards_runs_in_one_sweep(self):
+        # Each node is listed before its producer. A pass that rescans every node and every
+        # hyperedge for each step takes minutes here; following the hyperedges takes milliseconds.
+        n = 3000
+        rc, out = self.probe_run("reversed-chain", str(n))
+        self.assertEqual(rc, 0, msg=out[-2000:])
+        ran = [int(line.split()[3]) for line in out.splitlines() if line.endswith(":: TRIGGER_EXECUTION")]
+        self.assertEqual(ran, list(range(n)))
+        self.assertNotIn("Blocked downstream", out)
+
 
 if __name__ == "__main__":
     unittest.main()
