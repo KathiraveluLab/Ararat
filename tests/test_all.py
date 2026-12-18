@@ -690,6 +690,26 @@ class TestNorthboundEndpoints(_NorthboundServer):
         self.assertIn("integer 'id'", body["error"])
         self.assertEqual(self.driver.writes, [])
 
+    def test_post_hotswap_rejects_non_string_labels_before_writing(self):
+        edge = {"id": 1, "label": "E", "source": 0, "destinations": [1]}
+        for label in (None, True, False, 0, 2.5, [], {"text": "E"}):
+            with self.subTest(label=label):
+                payload = {"edges": [edge, dict(edge, id=2, label=label)]}
+                code, body = self._request("/hotswap", payload)
+                self.assertEqual(code, 400)
+                self.assertIn("index 1", body["error"])
+                self.assertIn("'label' must be a string", body["error"])
+                self.assertEqual(self.driver.writes, [])
+                self.assertFalse(self.driver.committed)
+
+    def test_post_hotswap_preserves_string_labels(self):
+        edge = {"id": 1, "source": 0, "destinations": [1]}
+        for label in ("", "   ", "None", "123", " Δ sensor "):
+            with self.subTest(label=label):
+                code, _ = self._request("/hotswap", {"edges": [dict(edge, label=label)]})
+                self.assertEqual(code, 200)
+                self.assertEqual(self._created_edges()[1]["label"], label)
+
     def test_post_hotswap_rejects_unknown_node(self):
         edges = [{"id": 1, "label": "E", "source": 0, "destinations": [99]}]
         code, body = self._request("/hotswap", {"edges": edges})
@@ -706,6 +726,7 @@ class TestNorthboundEndpoints(_NorthboundServer):
             {"edges": "E"},
             {"edges": [dict(edge, id="1")]},
             {"edges": [{k: v for k, v in edge.items() if k != "destinations"}]},
+            {"edges": [{k: v for k, v in edge.items() if k != "label"}]},
             {"edges": [{k: v for k, v in edge.items() if k != "source"}]},
             {"edges": [dict(edge, destinations=[])]},
             {"edges": [dict(edge, source=None, sources=[])]},
