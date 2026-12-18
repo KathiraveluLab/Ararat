@@ -58,6 +58,7 @@ edges:
 
 - `platform`: Target runtime (`local`, `docker`, or `singularity`).
 - `join_mode` (optional): `ALL` (default strict AND-join across all incoming hyperedges) or `ANY` (disjunctive OR-of-AND cohort trigger firing as soon as any incoming multi-source hyperedge activates).
+- `retry_on_worker_loss` (optional): Set to `true` only when the node can safely run twice. The Neo4j backend may replay it once after a lost worker. The default is `false`.
 - `sources` / `source`: Use `source: <int>` for 1-to-many forward hyperedges or `sources: [<int>, ...]` for general many-to-many hyperedges requiring every tail node in `sources` to complete before activating all `destinations`.
 - `is_blocking` (optional) accepts `true` or `1` for a synchronous edge (`CONFIRMED` ACK semantics) and `false` or `0` for an asynchronous thin edge (`ASYNC_EMITTED`). Omission defaults to synchronous.
 - `is_feedback` (optional): `true` marks the edge that closes a loop (it is an error if the edge is not in a loop), `false` means another edge in the loop is used instead. When omitted, loop-closing edges are detected from the graph.
@@ -102,6 +103,32 @@ def run_neo4j() raises:
         _ = neo.run_orchestration_loop("worker-0", i)
     neo.hot_swap_from_yaml("workflows/dynamic_update.yaml")
     neo.close()
+```
+
+### Recovering after a Neo4j worker exits
+
+Each claim has a unique token and a deadline stored in Neo4j. Workers renew the deadline while their service process runs. An expired token cannot renew a claim, save output, activate edges, or write a successful execution record after the attempt is recovered.
+
+The next worker pass checks for expired claims. If the node opted in with `retry_on_worker_loss: true`, it becomes ready for one replay when its dependencies permit. Otherwise, or if the replay also loses its worker, Ararat marks the node failed and applies downstream fault isolation. Each expired attempt has a failed execution record with reason `worker_lost`.
+
+Replay can repeat external side effects if the original process continued running or finished before its worker exited. Reserve it for idempotent services. The token protects writes to Ararat's graph.
+
+To continue a graph already stored in Neo4j, use the same connection settings and run:
+
+```bash
+pixi run --locked mojo main.mojo --resume --iterations 20
+```
+
+The resume command waits while a worker claim can still complete or expire. `--iterations` limits the number of successful steps this process performs. The default lease is 30,000 milliseconds and can be set with `--lease-ms`. Set a duration that allows for scheduler and database pauses. A worker renews roughly every third of the duration. Embedded daemons can pass `lease_ms` when creating a `Neo4jOrchestrator` and keep polling while `has_pending_worker_activity()` returns true.
+
+Stop workers using the old code before running the new workers against the same graph. An older `RUNNING` record without a token is reported as an untracked claim. Because its old worker might still own external work, resolve its status after checking whether that work completed.
+
+The live recovery tests require a disposable empty Neo4j database:
+
+```bash
+ARARAT_RECOVERY_TEST_URI=bolt://localhost:7687 \
+ARARAT_RECOVERY_TEST_PASSWORD=your-test-password \
+pixi run --locked python -m unittest discover -s tests -p test_neo4j_worker_recovery.py
 ```
 
 ## 2. Programmatic Initialization (Mojo API)
