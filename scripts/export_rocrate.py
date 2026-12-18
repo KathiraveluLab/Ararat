@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-Exports a FAIR Workflow Run RO-Crate JSON-LD provenance descriptor
-either offline from a YAML workflow definition or live from Neo4j.
+Exports an RO-Crate JSON-LD descriptor, either live from Neo4j (a Provenance Run Crate
+of the recorded runs) or offline from a YAML workflow definition (a Workflow RO-Crate,
+since no run has happened).
 """
 
 import argparse
