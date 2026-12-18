@@ -218,6 +218,8 @@ def validate_hotswap_payload(payload, valid_node_ids=None):
         for req in ("id", "label", "destinations"):
             if req not in edge:
                 return False, f"Edge at index {idx} is missing required field '{req}'."
+        if not isinstance(edge["label"], str):
+            return False, f"Edge at index {idx} field 'label' must be a string."
         has_sources = "sources" in edge and edge["sources"] is not None
         has_source = "source" in edge and edge["source"] is not None
         if not has_sources and not has_source:
