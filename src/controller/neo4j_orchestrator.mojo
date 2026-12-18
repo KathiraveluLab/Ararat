@@ -750,8 +750,8 @@ struct Neo4jOrchestrator:
         """
         Marks a node as COMPLETED, persists output context, appends immutable execution
         provenance, and activates outbound hyperedges distinguishing synchronous and asynchronous edges.
-        When activating a cycle-closing feedback edge, resets completed cycle vertices back to
-        PENDING and non-feedback cycle hyperedges back to IDLE for the next loop iteration.
+        Resets completed nodes reachable from activated feedback destinations to PENDING
+        and their outgoing non-feedback hyperedges to IDLE for the next loop iteration.
         """
         var complete_query = (
             "MATCH (n:ServiceNode {id: $node_id}) "
@@ -781,24 +781,37 @@ struct Neo4jOrchestrator:
         var records = builtins.list(result)
         self._record_execution_provenance(session, node_id, worker_id, "COMPLETED", output_summary)
         print("   [Control Plane] Node " + String(node_id) + " marked COMPLETED.")
-        var triggered_feedback = False
+        var feedback_ids = builtins.list()
         for i in range(len(records)):
             var record = records[i]
             var mode = String("Sync ACK") if Bool(record["is_blocking"]) else String("Async Thin Edge")
             print("   [" + mode + "] Activated Outbound Hyperedge: " + String(record["label"]) + " (" + String(record["ack_status"]) + ")")
             if record["is_feedback"] is not None and Bool(record["is_feedback"]):
-                triggered_feedback = True
+                feedback_ids.append(record["eid"])
 
-        if triggered_feedback:
+        if len(feedback_ids) > 0:
+            # Distinct endpoints let Neo4j prune revisits during traversal. Include the
+            # heads themselves and collect completed nodes before writing any new status.
             var reset_loop_q = (
-                "MATCH (n:ServiceNode) WHERE n.status = 'COMPLETED' "
+                "MATCH (feedback:Hyperedge)-[:INFLOW]->(head:ServiceNode) "
+                "WHERE feedback.id IN $feedback_ids AND feedback.is_feedback = true "
+                "WITH DISTINCT head "
+                "MATCH (head)-[:OUTFLOW|INFLOW*0..]->(n:ServiceNode) "
+                "WITH DISTINCT head, n "
+                "WHERE n.status = 'COMPLETED' "
+                "WITH collect(DISTINCT n) AS reset_nodes "
+                "UNWIND reset_nodes AS n "
                 "SET n.status = 'PENDING' "
-                "WITH count(n) AS reset_cnt "
-                "MATCH (e:Hyperedge) WHERE coalesce(e.is_feedback, false) = false "
+                "WITH n "
+                "MATCH (n)-[:OUTFLOW]->(e:Hyperedge) "
+                "WHERE coalesce(e.is_feedback, false) = false "
+                "WITH DISTINCT e "
                 "SET e.status = 'IDLE', e.ack_status = 'NONE'"
             )
-            session.run(reset_loop_q)
-            print("   [Feedback Loop] Reset cycle vertices to PENDING for next closed-loop iteration.")
+            var reset_params = Python.dict()
+            reset_params["feedback_ids"] = feedback_ids
+            session.run(reset_loop_q, reset_params)
+            print("   [Feedback Loop] Reset completed nodes reachable from feedback destinations.")
 
     def _mark_node_failed(self, session: PythonObject, node_id: Int, worker_id: String = "worker-0") raises:
         """
