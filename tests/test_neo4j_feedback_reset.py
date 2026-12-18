@@ -159,6 +159,32 @@ class TestNeo4jFeedbackReset(unittest.TestCase):
             10: ACTIVE, 11: IDLE, 12: ACTIVE, 13: IDLE, 14: ACTIVE, 15: ASYNC, 16: IDLE, 17: ACTIVE,
         })
 
+    def test_simultaneous_feedback_resets_both_disjoint_regions(self):
+        self.seed({0: "RUNNING", **dict.fromkeys(range(1, 5), "COMPLETED")}, [
+            edge(10, [0, 1], [1, 2], feedback=True),
+            edge(11, [0, 3], [3, 4], feedback=True, blocking=False),
+        ])
+        # Node 0 completes both edges but has no incoming edges. Neither feedback region
+        # can reach the other through it.
+        self.drive(("finish", 0))
+        self.assertEqual(self.edges(), {10: ACTIVE, 11: ASYNC})
+        self.assertEqual(self.states(), {0: "COMPLETED", 1: "PENDING", 2: "PENDING", 3: "PENDING", 4: "PENDING"})
+
+    def test_all_cannot_be_claimed_until_both_cohorts_complete(self):
+        self.seed({0: "COMPLETED", 1: "RUNNING", 2: "PENDING", 3: "RUNNING"}, [
+            edge(12, [0, 1], [2]),
+            edge(13, [3], [2]),
+        ], joins={2: "ALL"})
+        self.drive(("finish", 1))
+        self.assertEqual(self.edges(), {12: ACTIVE, 13: IDLE})
+        self.drive(("expect-unready", 0))
+        self.assertEqual(self.states()[2], "PENDING")
+
+        self.drive(("finish", 3))
+        self.assertEqual(self.edges(), {12: ACTIVE, 13: ACTIVE})
+        self.assertEqual(self.drive(("claim", 0)), [2])
+        self.assertEqual(self.states()[2], "RUNNING")
+
     def test_self_loop_reuses_feedback_activation_and_preserves_join_modes(self):
         # Both destinations have an idle edge. Only ANY can use the completed cohort by itself.
         self.seed({0: "COMPLETED", 1: "PENDING", 2: "COMPLETED", 3: "COMPLETED", 4: "FAILED"}, [

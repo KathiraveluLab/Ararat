@@ -24,6 +24,10 @@ def main() raises:
             if record is None:
                 raise Error("Expected a ready service node")
             print("CLAIMED=" + String(record["id"]))
+        elif operation == "expect-unready":
+            var record = engine.claim_next_ready_node(session)
+            if record is not None:
+                raise Error("Expected no ready service node, but claimed node " + String(record["id"]))
         elif operation == "finish":
             engine._mark_node_completed(session, atol(value), "synthetic output")
         elif operation == "swap":
