@@ -43,6 +43,20 @@ class TestMemoryOrchestratorAPI(unittest.TestCase):
                 self.assertIn("Unsupported join_mode '" + mode + "' for node ID 2", out)
                 self.assertNotIn("TRIGGER_EXECUTION", out)
 
+    def test_hot_swap_reorders_the_next_pass(self):
+        rc, out = self.probe_run("hot-swap")
+        self.assertEqual(rc, 0, msg=out)
+        passes = []
+        for line in out.splitlines():
+            if line == "PASS":
+                passes.append([])
+            elif line.endswith(":: TRIGGER_EXECUTION"):
+                passes[-1].append(int(line.split()[3]))
+        # The original chain, the same chain reversed, then a loop whose closing edge
+        # (2 -> 0) must be found again so that node 0 is not left waiting on node 2.
+        self.assertEqual(passes, [[0, 1, 2], [2, 1, 0], [0, 1, 2]], msg=out)
+        self.assertNotIn("Blocked downstream", out)
+
 
 if __name__ == "__main__":
     unittest.main()
