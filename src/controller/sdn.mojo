@@ -2,6 +2,15 @@ from std.collections import List, Dict
 from src.core.workflow_node import WorkflowNode
 from src.core.hyperedge import Hyperedge
 from src.infra.launcher import ServiceLauncher
+from src.controller.neo4j_orchestrator import detect_feedback_edges
+
+
+def _contains(ids: List[Int], target: Int) -> Bool:
+    for i in range(len(ids)):
+        if ids[i] == target:
+            return True
+    return False
+
 
 struct AraratOrchestrator:
     """
@@ -15,6 +24,19 @@ struct AraratOrchestrator:
     var ack_signals: Dict[Int, Bool]
     var failures: List[String]
     var pass_count: Int
+    var feedback_ids: List[Int]
+    # Built once per topology, so a pass never rescans every hyperedge:
+    var node_index: Dict[Int, Int]        # node id -> position in self.nodes
+    var incoming: List[List[Int]]         # per node: hyperedges into it, feedback left out
+    var outgoing: List[List[Int]]         # per node: hyperedges it is a source of
+    var outgoing_hits: List[List[Int]]    # how many times the node is listed in each of those
+    var edge_dests: List[List[Int]]       # per hyperedge: destination node positions, once each
+    var edge_is_feedback: List[Bool]
+    # Per pass state:
+    var edge_remaining: List[Int]         # sources of each hyperedge still to complete
+    var active_in: List[Int]              # active incoming hyperedges per node
+    var queued: List[Bool]
+    var ready_heap: List[Int]             # ready nodes, smallest list position first
     
     def __init__(out self):
         self.nodes = List[WorkflowNode]()
@@ -24,6 +46,17 @@ struct AraratOrchestrator:
         self.ack_signals = Dict[Int, Bool]()
         self.failures = List[String]()
         self.pass_count = 0
+        self.feedback_ids = List[Int]()
+        self.node_index = Dict[Int, Int]()
+        self.incoming = List[List[Int]]()
+        self.outgoing = List[List[Int]]()
+        self.outgoing_hits = List[List[Int]]()
+        self.edge_dests = List[List[Int]]()
+        self.edge_is_feedback = List[Bool]()
+        self.edge_remaining = List[Int]()
+        self.active_in = List[Int]()
+        self.queued = List[Bool]()
+        self.ready_heap = List[Int]()
         
     def _validate_edges_against_nodes(self, edges: List[Hyperedge]) raises:
         """
@@ -60,12 +93,19 @@ struct AraratOrchestrator:
         # Algorithm 1: serviceInit for all nodes
         for i in range(len(self.nodes)):
             var node_id = self.nodes[i].id
+            if node_id in self.node_status:
+                raise Error("[Orchestrator Error] Duplicate node ID: " + String(node_id))
+            var join_mode = self.nodes[i].join_mode
+            if join_mode != "ALL" and join_mode != "ANY":
+                raise Error("[Orchestrator Error] Unsupported join_mode '" + join_mode + "' for node ID " + String(node_id))
             self.node_status[node_id] = "PENDING"
             self.ack_signals[node_id] = False
             print("   -> Initializing Service Agent at Node " + String(node_id) + ": " + self.nodes[i].name)
 
         self._validate_edges_against_nodes(edges)
+        self.feedback_ids = detect_feedback_edges(edges)
         self.hyperedges = edges.copy()
+        self._build_index()
 
     def emit_control_event(mut self, node_id: Int, event: String):
         """
@@ -82,8 +122,10 @@ struct AraratOrchestrator:
         Allows the Orchestrator to re-route data flows without process restart.
         """
         self._validate_edges_against_nodes(new_edges)
+        self.feedback_ids = detect_feedback_edges(new_edges)
         print("\n[Control Plane] !!! HOT-SWAPPING WORKFLOW TOPOLOGY !!!")
         self.hyperedges = new_edges.copy()
+        self._build_index()
         for i in range(len(self.hyperedges)):
             print("   -> New Path Active: " + self.hyperedges[i].label)
 
@@ -123,14 +165,29 @@ struct AraratOrchestrator:
         """
         Orchestrates Algorithm 2: Service Executions across the DHG.
         Supports both Synchronous (Blocking) and Asynchronous (Thin) hyperedges.
+        Each node runs at most once per pass, under the rules Neo4jOrchestrator uses: a
+        hyperedge activates once all its sources have completed, an ALL node waits for all
+        its incoming hyperedges and an ANY node for one of them. Feedback hyperedges carry
+        a pass into the next one, so they do not hold nodes back within a pass. Ready nodes
+        run in the order they are listed; nodes left waiting on a failure are blocked.
         """
         self.pass_count += 1
 
-        # Reset ACK signals for fresh pass
+        # Reset ACK signals and node states for fresh pass
         for k in range(len(self.nodes)):
             self.ack_signals[self.nodes[k].id] = False
+            self.node_status[self.nodes[k].id] = "PENDING"
+            self.active_in[k] = 0
+            self.queued[k] = False
+        for e in range(len(self.hyperedges)):
+            self.edge_remaining[e] = len(self.hyperedges[e].source_ids)
+        self.ready_heap.clear()
+        for k in range(len(self.nodes)):
+            if self._is_ready(k):
+                self._push_ready(k)
 
-        for i in range(len(self.nodes)):
+        while len(self.ready_heap) > 0:
+            var i = self._pop_ready()
             var node = self.nodes[i].copy()
             
             # 1. Trigger service via control plane
@@ -160,33 +217,145 @@ struct AraratOrchestrator:
             else:
                 print("   [Orchestrator] Step failed on Node " + String(node.id) + " — halting propagation down failed path.")
 
+        for k in range(len(self.nodes)):
+            var waiting = self.nodes[k].copy()
+            if self.node_status.get(waiting.id, "") == "PENDING":
+                self.node_status[waiting.id] = "BLOCKED"
+                print("   [Fault Isolation] -> Blocked downstream Node " + waiting.name + " (ID: " + String(waiting.id) + ")")
+
+    def _build_index(mut self):
+        """
+        Indexes the hyperedges by node, so a pass only touches the hyperedges of the nodes it
+        runs. Called whenever the topology is set or hot swapped.
+        """
+        self.node_index = Dict[Int, Int]()
+        self.incoming = List[List[Int]]()
+        self.outgoing = List[List[Int]]()
+        self.outgoing_hits = List[List[Int]]()
+        for k in range(len(self.nodes)):
+            self.node_index[self.nodes[k].id] = k
+            self.incoming.append(List[Int]())
+            self.outgoing.append(List[Int]())
+            self.outgoing_hits.append(List[Int]())
+        self.edge_dests = List[List[Int]]()
+        self.edge_is_feedback = List[Bool]()
+        for e in range(len(self.hyperedges)):
+            var is_feedback = _contains(self.feedback_ids, self.hyperedges[e].id)
+            self.edge_is_feedback.append(is_feedback)
+            var dests = List[Int]()
+            for j in range(len(self.hyperedges[e].destination_ids)):
+                var d = self.node_index.get(self.hyperedges[e].destination_ids[j], -1)
+                if d >= 0 and not _contains(dests, d):
+                    dests.append(d)
+                    if not is_feedback:
+                        self.incoming[d].append(e)
+            self.edge_dests.append(dests^)
+            for j in range(len(self.hyperedges[e].source_ids)):
+                var s = self.node_index.get(self.hyperedges[e].source_ids[j], -1)
+                if s < 0:
+                    continue
+                # Hyperedges are visited in order, so a repeated source finds e at the end
+                var last = len(self.outgoing[s]) - 1
+                if last >= 0 and self.outgoing[s][last] == e:
+                    self.outgoing_hits[s][last] += 1
+                else:
+                    self.outgoing[s].append(e)
+                    self.outgoing_hits[s].append(1)
+        self.edge_remaining = List[Int](length=len(self.hyperedges), fill=0)
+        self.active_in = List[Int](length=len(self.nodes), fill=0)
+        self.queued = List[Bool](length=len(self.nodes), fill=False)
+
+    def _is_ready(self, k: Int) -> Bool:
+        """
+        An ALL node is ready when all its incoming hyperedges are active, an ANY node when
+        one is, or when it has none. Feedback hyperedges are left out.
+        """
+        var total = len(self.incoming[k])
+        if self.nodes[k].join_mode == "ANY":
+            return total == 0 or self.active_in[k] > 0
+        return self.active_in[k] == total
+
+    def _push_ready(mut self, k: Int):
+        """
+        Queues a ready node. The heap keeps the smallest list position on top, so nodes run
+        in the order they are listed whenever more than one is ready.
+        """
+        self.queued[k] = True
+        self.ready_heap.append(k)
+        var c = len(self.ready_heap) - 1
+        while c > 0:
+            var p = (c - 1) // 2
+            if self.ready_heap[p] <= self.ready_heap[c]:
+                break
+            var t = self.ready_heap[p]
+            self.ready_heap[p] = self.ready_heap[c]
+            self.ready_heap[c] = t
+            c = p
+
+    def _pop_ready(mut self) -> Int:
+        """
+        Removes and returns the first listed ready node.
+        """
+        var top = self.ready_heap[0]
+        var last = self.ready_heap.pop()
+        var n = len(self.ready_heap)
+        if n > 0:
+            self.ready_heap[0] = last
+            var p = 0
+            while True:
+                var l = 2 * p + 1
+                if l >= n:
+                    break
+                var m = l
+                if l + 1 < n and self.ready_heap[l + 1] < self.ready_heap[l]:
+                    m = l + 1
+                if self.ready_heap[p] <= self.ready_heap[m]:
+                    break
+                var t = self.ready_heap[p]
+                self.ready_heap[p] = self.ready_heap[m]
+                self.ready_heap[m] = t
+                p = m
+        return top
+
     def _propagate_data(mut self, source_id: Int, data: Dict[String, Float64]):
         """
-        Finds all hyperedges where source_id is the origin and signals destinations.
+        Finds all hyperedges where source_id is the origin and signals destinations,
+        once every source of the hyperedge has completed.
         Implements Section III.A Synchronous/Asynchronous variants with ACK confirmation.
         """
-        for i in range(len(self.hyperedges)):
-            var edge = self.hyperedges[i].copy()
-            if edge.has_source(source_id):
-                if edge.is_blocking:
-                    print("   [Sync Signal] Awaiting ACK confirmation from destinations of " + edge.label + "...")
-                    edge.display()
-                    var all_acked = True
-                    for j in range(len(edge.destination_ids)):
-                        var dest_id = edge.destination_ids[j]
-                        self.emit_control_event(dest_id, "DATA_AVAILABLE")
-                        # Destination signals receipt confirmation
-                        self.emit_control_event(dest_id, "ACK_RECEIVED")
-                        if not self.ack_signals.get(dest_id, False):
-                            all_acked = False
-                    if all_acked:
-                        print("   [Sync Signal] Synchronous ACK confirmed for " + edge.label)
-                    else:
-                        print("   [Sync Signal] WARNING: Pending ACK for " + edge.label)
+        var src = self.node_index.get(source_id, -1)
+        if src < 0:
+            return
+        for k in range(len(self.outgoing[src])):
+            var e = self.outgoing[src][k]
+            self.edge_remaining[e] -= self.outgoing_hits[src][k]
+            if self.edge_remaining[e] != 0:
+                continue
+            # Every source has completed: the hyperedge is active from here on in this pass
+            if not self.edge_is_feedback[e]:
+                for j in range(len(self.edge_dests[e])):
+                    var d = self.edge_dests[e][j]
+                    self.active_in[d] += 1
+                    if not self.queued[d] and self.node_status.get(self.nodes[d].id, "") == "PENDING" and self._is_ready(d):
+                        self._push_ready(d)
+            var edge = self.hyperedges[e].copy()
+            if edge.is_blocking:
+                print("   [Sync Signal] Awaiting ACK confirmation from destinations of " + edge.label + "...")
+                edge.display()
+                var all_acked = True
+                for j in range(len(edge.destination_ids)):
+                    var dest_id = edge.destination_ids[j]
+                    self.emit_control_event(dest_id, "DATA_AVAILABLE")
+                    # Destination signals receipt confirmation
+                    self.emit_control_event(dest_id, "ACK_RECEIVED")
+                    if not self.ack_signals.get(dest_id, False):
+                        all_acked = False
+                if all_acked:
+                    print("   [Sync Signal] Synchronous ACK confirmed for " + edge.label)
                 else:
-                    print("   [Async Signal] Fire-and-forget update via Thin Edge " + edge.label)
-                    edge.display()
-                    for j in range(len(edge.destination_ids)):
-                        self.emit_control_event(edge.destination_ids[j], "DATA_AVAILABLE")
-
-
+                    print("   [Sync Signal] WARNING: Pending ACK for " + edge.label)
+            else:
+                print("   [Async Signal] Fire-and-forget update via Thin Edge " + edge.label)
+                edge.display()
+                for j in range(len(edge.destination_ids)):
+                    self.emit_control_event(edge.destination_ids[j], "DATA_AVAILABLE")
