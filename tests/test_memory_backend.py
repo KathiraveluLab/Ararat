@@ -170,6 +170,20 @@ class TestMemoryBackendFollowsTheGraph(unittest.TestCase):
         self.assertEqual(rc, 0, msg=out)
         self.assertEqual(ran, ["plant", "controller", "stimulator"] * 2)
 
+    def test_nodes_ready_together_run_in_listed_order(self):
+        # Both branches become ready when the source completes; the one listed first runs first.
+        nodes = [
+            self.node(3, "sink"), self.node(2, "branch_b"), self.node(1, "branch_a"), self.node(0, "source"),
+        ]
+        edges = [
+            {"id": 1, "label": "SPLIT", "source": 0, "destinations": [1, 2]},
+            {"id": 2, "label": "A", "source": 1, "destinations": [3]},
+            {"id": 3, "label": "B", "source": 2, "destinations": [3]},
+        ]
+        rc, out, ran = self.run_workflow(nodes, edges)
+        self.assertEqual(rc, 0, msg=out)
+        self.assertEqual(ran, ["source", "branch_b", "branch_a", "sink"])
+
     def test_nodes_without_edges_still_run_in_listed_order(self):
         nodes = [self.node(1, "second"), self.node(0, "first")]
         rc, out, ran = self.run_workflow(nodes, [])
