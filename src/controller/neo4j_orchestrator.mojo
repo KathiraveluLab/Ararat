@@ -429,89 +429,98 @@ struct Neo4jOrchestrator:
     def hot_swap_topology(self, new_edges: List[Hyperedge]) raises:
         """
         Atomically replaces active Hyperedge vertices and OUTFLOW/INFLOW links in Neo4j
-        without restarting orchestrator daemons or clearing active ServiceNode states.
+        and restores readiness from completed sources without resetting ServiceNode states.
         """
         var feedback_ids = detect_feedback_edges(new_edges)
         var builtins = Python.import_module("builtins")
         var session = self.driver.session()
-        var tx = session.begin_transaction()
-        var existing_rows = builtins.list(tx.run("MATCH (n:ServiceNode) RETURN n.id AS id"))
-        var existing_ids = List[Int]()
-        for ri in range(len(existing_rows)):
-            existing_ids.append(atol(String(existing_rows[ri]["id"])))
+        try:
+            var tx = session.begin_transaction()
+            var existing_rows = builtins.list(tx.run("MATCH (n:ServiceNode) RETURN n.id AS id"))
+            var existing_ids = List[Int]()
+            for ri in range(len(existing_rows)):
+                existing_ids.append(atol(String(existing_rows[ri]["id"])))
 
-        for i in range(len(new_edges)):
-            var edge = new_edges[i].copy()
-            if len(edge.source_ids) == 0 or len(edge.destination_ids) == 0:
-                tx.rollback()
-                tx.close()
-                session.close()
-                raise Error("[Neo4j Orchestrator Error] Hyperedge '" + edge.label + "' (ID " + String(edge.id) + ") must define non-empty sources and destinations")
-            for si in range(len(edge.source_ids)):
-                var src_id = edge.source_ids[si]
-                var found_src = False
-                for k in range(len(existing_ids)):
-                    if existing_ids[k] == src_id:
-                        found_src = True
-                        break
-                if not found_src:
-                    tx.rollback()
-                    tx.close()
-                    session.close()
-                    raise Error("[Neo4j Orchestrator Error] Hyperedge '" + edge.label + "' (ID " + String(edge.id) + ") references unknown source node ID: " + String(src_id))
-            for dj in range(len(edge.destination_ids)):
-                var dst_id = edge.destination_ids[dj]
-                var found_dst = False
-                for k in range(len(existing_ids)):
-                    if existing_ids[k] == dst_id:
-                        found_dst = True
-                        break
-                if not found_dst:
-                    tx.rollback()
-                    tx.close()
-                    session.close()
-                    raise Error("[Neo4j Orchestrator Error] Hyperedge '" + edge.label + "' (ID " + String(edge.id) + ") references unknown destination node ID: " + String(dst_id))
+            for i in range(len(new_edges)):
+                var edge = new_edges[i].copy()
+                if len(edge.source_ids) == 0 or len(edge.destination_ids) == 0:
+                    raise Error("[Neo4j Orchestrator Error] Hyperedge '" + edge.label + "' (ID " + String(edge.id) + ") must define non-empty sources and destinations")
+                for si in range(len(edge.source_ids)):
+                    var src_id = edge.source_ids[si]
+                    var found_src = False
+                    for k in range(len(existing_ids)):
+                        if existing_ids[k] == src_id:
+                            found_src = True
+                            break
+                    if not found_src:
+                        raise Error("[Neo4j Orchestrator Error] Hyperedge '" + edge.label + "' (ID " + String(edge.id) + ") references unknown source node ID: " + String(src_id))
+                for dj in range(len(edge.destination_ids)):
+                    var dst_id = edge.destination_ids[dj]
+                    var found_dst = False
+                    for k in range(len(existing_ids)):
+                        if existing_ids[k] == dst_id:
+                            found_dst = True
+                            break
+                    if not found_dst:
+                        raise Error("[Neo4j Orchestrator Error] Hyperedge '" + edge.label + "' (ID " + String(edge.id) + ") references unknown destination node ID: " + String(dst_id))
 
-        tx.run("MATCH (e:Hyperedge) DETACH DELETE e")
-        var create_edge_q = (
-            "CREATE (:Hyperedge {id: $id, label: $label, status: $status, "
-            "is_blocking: $is_blocking, is_feedback: $is_feedback, ack_status: 'NONE'})"
-        )
-        var link_out_q = (
-            "MATCH (src:ServiceNode {id: $src}), (e:Hyperedge {id: $eid}) "
-            "CREATE (src)-[:OUTFLOW]->(e)"
-        )
-        var link_in_q = (
-            "MATCH (e:Hyperedge {id: $eid}), (dst:ServiceNode {id: $dst}) "
-            "CREATE (e)-[:INFLOW]->(dst)"
-        )
-        for i in range(len(new_edges)):
-            var edge = new_edges[i].copy()
-            var is_fb = edge.id in feedback_ids
-            var init_status = String("ACTIVE") if is_fb else String("IDLE")
-            var eparams = Python.dict()
-            eparams["id"] = edge.id
-            eparams["label"] = edge.label
-            eparams["status"] = init_status
-            eparams["is_blocking"] = edge.is_blocking
-            eparams["is_feedback"] = is_fb
-            tx.run(create_edge_q, eparams)
+            # Lock both endpoints before replacing relationships, in the same order
+            # as the Northbound API. This serializes the swap with worker completion.
+            tx.run(
+                "MATCH (n:ServiceNode) WITH n ORDER BY n.id "
+                "SET n._hotswap_lock = true REMOVE n._hotswap_lock"
+            ).consume()
+            tx.run("MATCH (e:Hyperedge) DETACH DELETE e")
+            var create_edge_q = (
+                "CREATE (:Hyperedge {id: $id, label: $label, status: $status, "
+                "is_blocking: $is_blocking, is_feedback: $is_feedback, ack_status: 'NONE'})"
+            )
+            var link_out_q = (
+                "MATCH (src:ServiceNode {id: $src}), (e:Hyperedge {id: $eid}) "
+                "CREATE (src)-[:OUTFLOW]->(e)"
+            )
+            var link_in_q = (
+                "MATCH (e:Hyperedge {id: $eid}), (dst:ServiceNode {id: $dst}) "
+                "CREATE (e)-[:INFLOW]->(dst)"
+            )
+            for i in range(len(new_edges)):
+                var edge = new_edges[i].copy()
+                var is_fb = edge.id in feedback_ids
+                var init_status = String("ACTIVE") if is_fb else String("IDLE")
+                var eparams = Python.dict()
+                eparams["id"] = edge.id
+                eparams["label"] = edge.label
+                eparams["status"] = init_status
+                eparams["is_blocking"] = edge.is_blocking
+                eparams["is_feedback"] = is_fb
+                tx.run(create_edge_q, eparams)
 
-            for si in range(len(edge.source_ids)):
-                var oparams = Python.dict()
-                oparams["src"] = edge.source_ids[si]
-                oparams["eid"] = edge.id
-                tx.run(link_out_q, oparams)
+                for si in range(len(edge.source_ids)):
+                    var oparams = Python.dict()
+                    oparams["src"] = edge.source_ids[si]
+                    oparams["eid"] = edge.id
+                    tx.run(link_out_q, oparams)
 
-            for j in range(len(edge.destination_ids)):
-                var iparams = Python.dict()
-                iparams["eid"] = edge.id
-                iparams["dst"] = edge.destination_ids[j]
-                tx.run(link_in_q, iparams)
+                for j in range(len(edge.destination_ids)):
+                    var iparams = Python.dict()
+                    iparams["eid"] = edge.id
+                    iparams["dst"] = edge.destination_ids[j]
+                    tx.run(link_in_q, iparams)
 
-        tx.commit()
-        tx.close()
-        session.close()
+            # Feedback edges already start ACTIVE. Keep their bootstrap state.
+            tx.run(
+                "MATCH (e:Hyperedge {status: 'IDLE'}) "
+                "WHERE EXISTS { MATCH (:ServiceNode)-[:OUTFLOW]->(e) } "
+                "AND NOT EXISTS { "
+                "  MATCH (src:ServiceNode)-[:OUTFLOW]->(e) "
+                "  WHERE coalesce(src.status, '') <> 'COMPLETED' "
+                "} "
+                "SET e.status = 'ACTIVE', "
+                "    e.ack_status = CASE WHEN e.is_blocking THEN 'CONFIRMED' ELSE 'ASYNC_EMITTED' END"
+            ).consume()
+            tx.commit()
+        finally:
+            session.close()
         print("[Neo4j Orchestrator] Hot-swapped topology atomically (" + String(len(new_edges)) + " hyperedges).")
 
     def hot_swap_from_yaml(self, yaml_path: String) raises:
@@ -533,12 +542,11 @@ struct Neo4jOrchestrator:
         Atomically claims a PENDING ServiceNode using a Contention-Spread Lock-Recheck
         Cypher query. Collecting up to `window` ready candidates and indexing by
         `worker_slot % sz` prevents head-of-line collisions across concurrent workers,
-        while the post-lock status recheck preserves zero duplicate claims under READ COMMITTED.
+        while the post-lock recheck accounts for other claims and concurrent hot-swaps.
         """
         var builtins = Python.import_module("builtins")
-        var claim_query = (
-            "MATCH (n:ServiceNode {status: 'PENDING'}) "
-            "WHERE ("
+        var ready = (
+            "("
             "  (coalesce(n.join_mode, 'ALL') = 'ALL' "
             "   AND NOT (n)<-[:INFLOW]-(:Hyperedge {status: 'IDLE'})) "
             "  OR "
@@ -546,15 +554,17 @@ struct Neo4jOrchestrator:
             "   AND (NOT (n)<-[:INFLOW]-(:Hyperedge) "
             "        OR EXISTS { MATCH (n)<-[:INFLOW]-(:Hyperedge {status: 'ACTIVE'}) }))"
             ") "
+        )
+        var claim_query = (
+            "MATCH (n:ServiceNode {status: 'PENDING'}) WHERE " + ready +
             "WITH collect(n)[0..$window] AS cands "
             "WITH cands, size(cands) AS sz "
             "WHERE sz > 0 "
             "WITH cands[$worker_slot % sz] AS n "
-            "SET n._claim_lock = $worker_id "
+            "SET n._claim_lock = $worker_id REMOVE n._claim_lock "
             "WITH n "
-            "WHERE n.status = 'PENDING' "
+            "WHERE n.status = 'PENDING' AND " + ready +
             "SET n.status = 'RUNNING', n.claimed_by = $worker_id "
-            "REMOVE n._claim_lock "
             "RETURN n.id AS id, n.name AS name, n.platform AS platform, n.image AS image"
         )
         var params = Python.dict()
@@ -568,16 +578,7 @@ struct Neo4jOrchestrator:
             if len(records) > 0:
                 return records[0]
             var check_res = session.run(
-                "MATCH (n:ServiceNode {status: 'PENDING'}) "
-                "WHERE ("
-                "  (coalesce(n.join_mode, 'ALL') = 'ALL' "
-                "   AND NOT (n)<-[:INFLOW]-(:Hyperedge {status: 'IDLE'})) "
-                "  OR "
-                "  (n.join_mode = 'ANY' "
-                "   AND (NOT (n)<-[:INFLOW]-(:Hyperedge) "
-                "        OR EXISTS { MATCH (n)<-[:INFLOW]-(:Hyperedge {status: 'ACTIVE'}) }))"
-                ") "
-                "RETURN count(n) AS cnt"
+                "MATCH (n:ServiceNode {status: 'PENDING'}) WHERE " + ready + "RETURN count(n) AS cnt"
             )
             var cnt_list = builtins.list(check_res)
             if len(cnt_list) == 0 or atol(String(cnt_list[0]["cnt"])) == 0:
@@ -765,7 +766,7 @@ struct Neo4jOrchestrator:
             "WHERE edge IS NOT NULL "
             "  AND NOT EXISTS {"
             "    MATCH (src:ServiceNode)-[:OUTFLOW]->(edge) "
-            "    WHERE src.status <> 'COMPLETED'"
+            "    WHERE coalesce(src.status, '') <> 'COMPLETED'"
             "  } "
             "SET edge.status = 'ACTIVE', "
             "    edge.ack_status = CASE WHEN edge.is_blocking THEN 'CONFIRMED' ELSE 'ASYNC_EMITTED' END "
