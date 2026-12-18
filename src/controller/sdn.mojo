@@ -2,6 +2,15 @@ from std.collections import List, Dict
 from src.core.workflow_node import WorkflowNode
 from src.core.hyperedge import Hyperedge
 from src.infra.launcher import ServiceLauncher
+from src.controller.neo4j_orchestrator import detect_feedback_edges
+
+
+def _contains(ids: List[Int], target: Int) -> Bool:
+    for i in range(len(ids)):
+        if ids[i] == target:
+            return True
+    return False
+
 
 struct AraratOrchestrator:
     """
@@ -15,6 +24,7 @@ struct AraratOrchestrator:
     var ack_signals: Dict[Int, Bool]
     var failures: List[String]
     var pass_count: Int
+    var feedback_ids: List[Int]
     
     def __init__(out self):
         self.nodes = List[WorkflowNode]()
@@ -24,6 +34,7 @@ struct AraratOrchestrator:
         self.ack_signals = Dict[Int, Bool]()
         self.failures = List[String]()
         self.pass_count = 0
+        self.feedback_ids = List[Int]()
         
     def _validate_edges_against_nodes(self, edges: List[Hyperedge]) raises:
         """
@@ -65,6 +76,7 @@ struct AraratOrchestrator:
             print("   -> Initializing Service Agent at Node " + String(node_id) + ": " + self.nodes[i].name)
 
         self._validate_edges_against_nodes(edges)
+        self.feedback_ids = detect_feedback_edges(edges)
         self.hyperedges = edges.copy()
 
     def emit_control_event(mut self, node_id: Int, event: String):
@@ -82,6 +94,7 @@ struct AraratOrchestrator:
         Allows the Orchestrator to re-route data flows without process restart.
         """
         self._validate_edges_against_nodes(new_edges)
+        self.feedback_ids = detect_feedback_edges(new_edges)
         print("\n[Control Plane] !!! HOT-SWAPPING WORKFLOW TOPOLOGY !!!")
         self.hyperedges = new_edges.copy()
         for i in range(len(self.hyperedges)):
@@ -123,14 +136,23 @@ struct AraratOrchestrator:
         """
         Orchestrates Algorithm 2: Service Executions across the DHG.
         Supports both Synchronous (Blocking) and Asynchronous (Thin) hyperedges.
+        Each node runs at most once per pass, under the rules Neo4jOrchestrator uses: a
+        hyperedge activates once all its sources have completed, an ALL node waits for all
+        its incoming hyperedges and an ANY node for one of them. Feedback hyperedges carry
+        a pass into the next one, so they do not hold nodes back within a pass. Ready nodes
+        run in the order they are listed; nodes left waiting on a failure are blocked.
         """
         self.pass_count += 1
 
-        # Reset ACK signals for fresh pass
+        # Reset ACK signals and node states for fresh pass
         for k in range(len(self.nodes)):
             self.ack_signals[self.nodes[k].id] = False
+            self.node_status[self.nodes[k].id] = "PENDING"
 
-        for i in range(len(self.nodes)):
+        while True:
+            var i = self._next_ready_node()
+            if i < 0:
+                break
             var node = self.nodes[i].copy()
             
             # 1. Trigger service via control plane
@@ -160,14 +182,57 @@ struct AraratOrchestrator:
             else:
                 print("   [Orchestrator] Step failed on Node " + String(node.id) + " — halting propagation down failed path.")
 
+        for k in range(len(self.nodes)):
+            var waiting = self.nodes[k].copy()
+            if self.node_status.get(waiting.id, "") == "PENDING":
+                self.node_status[waiting.id] = "BLOCKED"
+                print("   [Fault Isolation] -> Blocked downstream Node " + waiting.name + " (ID: " + String(waiting.id) + ")")
+
+    def _edge_active(self, edge: Hyperedge) -> Bool:
+        """
+        A hyperedge is active once every one of its sources has completed in this pass.
+        """
+        for j in range(len(edge.source_ids)):
+            if self.node_status.get(edge.source_ids[j], "") != "COMPLETED":
+                return False
+        return True
+
+    def _is_ready(self, node: WorkflowNode) -> Bool:
+        """
+        An ALL node is ready when all its incoming hyperedges are active, an ANY node when
+        one is, or when it has none. Feedback hyperedges are left out.
+        """
+        var incoming = 0
+        var active = 0
+        for i in range(len(self.hyperedges)):
+            var edge = self.hyperedges[i].copy()
+            if _contains(self.feedback_ids, edge.id) or not _contains(edge.destination_ids, node.id):
+                continue
+            incoming += 1
+            if self._edge_active(edge):
+                active += 1
+        if node.join_mode == "ANY":
+            return incoming == 0 or active > 0
+        return active == incoming
+
+    def _next_ready_node(self) -> Int:
+        """
+        Returns the index of the first listed node that is pending and ready, or -1.
+        """
+        for i in range(len(self.nodes)):
+            if self.node_status.get(self.nodes[i].id, "") == "PENDING" and self._is_ready(self.nodes[i]):
+                return i
+        return -1
+
     def _propagate_data(mut self, source_id: Int, data: Dict[String, Float64]):
         """
-        Finds all hyperedges where source_id is the origin and signals destinations.
+        Finds all hyperedges where source_id is the origin and signals destinations,
+        once every source of the hyperedge has completed.
         Implements Section III.A Synchronous/Asynchronous variants with ACK confirmation.
         """
         for i in range(len(self.hyperedges)):
             var edge = self.hyperedges[i].copy()
-            if edge.has_source(source_id):
+            if edge.has_source(source_id) and self._edge_active(edge):
                 if edge.is_blocking:
                     print("   [Sync Signal] Awaiting ACK confirmation from destinations of " + edge.label + "...")
                     edge.display()

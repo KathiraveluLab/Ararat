@@ -135,6 +135,8 @@ pixi run mojo main.mojo workflows/neuromodulation.yaml --iterations 4 --backend 
 
 When using `--backend neo4j`, `Neo4jOrchestrator` detects cycle-closing feedback edges (using the optional `is_feedback` flag, or a DFS over the workflow graph when it is omitted) and bootstraps them as `ACTIVE` (`is_feedback=true`), preventing startup deadlock so all 4 closed-loop nodes claim, execute, and loop cleanly.
 
+With `--backend memory`, each iteration runs every node at most once, following the same rules: a node waits for its incoming hyperedges (all of them for `ALL`, one for `ANY`), a hyperedge activates once all its sources complete, and nodes downstream of a failed node are reported as blocked instead of running. Feedback edges carry one iteration into the next.
+
 ---
 
 ## Running the Full Use-Case Suite (`run_use_cases.mojo`)
