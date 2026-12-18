@@ -35,6 +35,14 @@ def main() raises:
         edges.append(edge(1, 0, 2))
         edges.append(edge(2, 1, 2))
         run(nodes, edges)
+    elif scenario == "reversed-chain":
+        # A long chain listed last node first, so every node is listed before its producer.
+        var n = atol(String(argv()[2]))
+        for i in range(n - 1, -1, -1):
+            nodes.append(WorkflowNode(i, "n" + String(i), "", ""))
+        for i in range(n - 1):
+            edges.append(edge(i + 1, i, i + 1))
+        run(nodes, edges)
     elif scenario == "hot-swap":
         nodes.append(WorkflowNode(0, "a", "", ""))
         nodes.append(WorkflowNode(1, "b", "", ""))
