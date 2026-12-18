@@ -29,6 +29,20 @@ class TestMemoryOrchestratorAPI(unittest.TestCase):
         self.assertIn("Duplicate node ID: 0", out)
         self.assertNotIn("TRIGGER_EXECUTION", out)
 
+    def test_any_join_mode_runs_on_one_healthy_source(self):
+        rc, out = self.probe_run("join-mode", "ANY")
+        self.assertEqual(rc, 0, msg=out)
+        self.assertIn("Node 2 :: TRIGGER_EXECUTION", out)
+
+    def test_unknown_join_mode_is_rejected(self):
+        # Anything but ALL or ANY used to be scheduled as ALL without a word.
+        for mode in ("any", "SOME"):
+            with self.subTest(mode=mode):
+                rc, out = self.probe_run("join-mode", mode)
+                self.assertNotEqual(rc, 0, msg=out)
+                self.assertIn("Unsupported join_mode '" + mode + "' for node ID 2", out)
+                self.assertNotIn("TRIGGER_EXECUTION", out)
+
 
 if __name__ == "__main__":
     unittest.main()

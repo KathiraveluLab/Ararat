@@ -73,6 +73,9 @@ struct AraratOrchestrator:
             var node_id = self.nodes[i].id
             if node_id in self.node_status:
                 raise Error("[Orchestrator Error] Duplicate node ID: " + String(node_id))
+            var join_mode = self.nodes[i].join_mode
+            if join_mode != "ALL" and join_mode != "ANY":
+                raise Error("[Orchestrator Error] Unsupported join_mode '" + join_mode + "' for node ID " + String(node_id))
             self.node_status[node_id] = "PENDING"
             self.ack_signals[node_id] = False
             print("   -> Initializing Service Agent at Node " + String(node_id) + ": " + self.nodes[i].name)
