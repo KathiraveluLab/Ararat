@@ -71,6 +71,8 @@ struct AraratOrchestrator:
         # Algorithm 1: serviceInit for all nodes
         for i in range(len(self.nodes)):
             var node_id = self.nodes[i].id
+            if node_id in self.node_status:
+                raise Error("[Orchestrator Error] Duplicate node ID: " + String(node_id))
             self.node_status[node_id] = "PENDING"
             self.ack_signals[node_id] = False
             print("   -> Initializing Service Agent at Node " + String(node_id) + ": " + self.nodes[i].name)
