@@ -293,7 +293,7 @@ def detect_feedback_edges(edges):
 
 def apply_hotswap_neo4j(driver, edges):
     """
-    Atomically replaces :Hyperedge vertices and :OUTFLOW/:INFLOW relationships in Neo4j.
+    Atomically replaces the hyperedges and restores readiness from completed sources.
     """
     feedback_ids = detect_feedback_edges(edges)
     t0 = time.perf_counter_ns()
@@ -314,6 +314,12 @@ def apply_hotswap_neo4j(driver, edges):
                 if d not in existing_ids:
                     tx.rollback()
                     raise ValueError(f"Edge at index {idx} references unknown destination node ID: {d}.")
+        # The old and new links can touch any service node. Take node locks in ID
+        # order before replacing links, as workers lock the source before its edges.
+        tx.run(
+            "MATCH (n:ServiceNode) WITH n ORDER BY n.id "
+            "SET n._hotswap_lock = true REMOVE n._hotswap_lock"
+        ).consume()
         tx.run("MATCH (e:Hyperedge) DETACH DELETE e")
         for edge in edges:
             if "sources" in edge and edge["sources"] is not None:
@@ -345,6 +351,17 @@ def apply_hotswap_neo4j(driver, edges):
                     eid=int(edge["id"]),
                     dst=d,
                 )
+        # Feedback edges already start ACTIVE. Keep their bootstrap state.
+        tx.run(
+            "MATCH (e:Hyperedge {status: 'IDLE'}) "
+            "WHERE EXISTS { MATCH (:ServiceNode)-[:OUTFLOW]->(e) } "
+            "AND NOT EXISTS { "
+            "  MATCH (src:ServiceNode)-[:OUTFLOW]->(e) "
+            "  WHERE coalesce(src.status, '') <> 'COMPLETED' "
+            "} "
+            "SET e.status = 'ACTIVE', "
+            "    e.ack_status = CASE WHEN e.is_blocking THEN 'CONFIRMED' ELSE 'ASYNC_EMITTED' END"
+        ).consume()
         tx.commit()
     return round((time.perf_counter_ns() - t0) / 1e6, 3)
 

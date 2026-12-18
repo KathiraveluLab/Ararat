@@ -477,7 +477,9 @@ class _FakeNeo4j:
         pass
 
     def run(self, query, **params):
-        if query.startswith(("MERGE", "MATCH (e:Hyperedge) DETACH DELETE")) or "CREATE (" in query:
+        if query.startswith(("MERGE", "MATCH (e:Hyperedge) DETACH DELETE")) or any(
+            marker in query for marker in ("CREATE (", "SET n._hotswap_lock", "SET e.status = 'ACTIVE'")
+        ):
             self.writes.append((query, params))
             return _FakeResult([])
         if "ControlPolicy" in query:
@@ -595,7 +597,11 @@ class TestNorthboundEndpoints(_NorthboundServer):
         self.assertEqual(code, 200)
         self.assertEqual((body["status"], body["hyperedges"]), ("swapped", 2))
         self.assertTrue(self.driver.committed)
-        self.assertTrue(self.driver.writes[0][0].startswith("MATCH (e:Hyperedge) DETACH DELETE"))
+        queries = [query for query, _ in self.driver.writes]
+        self.assertIn("ORDER BY n.id SET n._hotswap_lock", queries[0])
+        self.assertTrue(queries[1].startswith("MATCH (e:Hyperedge) DETACH DELETE"))
+        self.assertIn("WHERE EXISTS { MATCH (:ServiceNode)-[:OUTFLOW]->(e) }", queries[-1])
+        self.assertIn("SET e.status = 'ACTIVE'", queries[-1])
         created = self._created_edges()
         self.assertEqual(sorted(created), [1, 2])
         self.assertEqual((created[1]["is_blocking"], created[1]["is_feedback"]), (True, False))
