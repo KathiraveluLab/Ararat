@@ -127,7 +127,13 @@ struct ServiceLauncher:
             if Int(py=process.returncode) != 0:
                 return (False, Python.none())
             output.seek(0)
-            return (True, output.read())
+            var text: PythonObject
+            try:
+                text = output.read()
+            except error:
+                print("   [Launcher] Could not read service output: " + String(error))
+                return (False, Python.none())
+            return (True, text)
         finally:
             if process is not None and process.poll() is None:
                 process.kill()

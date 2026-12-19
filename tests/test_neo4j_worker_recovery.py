@@ -260,6 +260,81 @@ class TestWorkerRecovery(unittest.TestCase):
         }])
         self.assertIn("RECOVERED 0", self.invoke("recover").stdout)
 
+    def write_service(self, name, output):
+        script = self.scratch / name
+        attempts = self.scratch / f"{name}.attempts"
+        script.write_text(
+            "from pathlib import Path\nimport sys\n"
+            f"Path({str(attempts)!r}).open('a', encoding='utf-8').write('attempt\\n')\n"
+            f"sys.stdout.buffer.write({output!r})\n",
+            encoding="utf-8",
+        )
+        return script, attempts
+
+    def test_output_that_is_not_utf8_fails_the_node_without_stopping_the_worker(self):
+        script, attempts = self.write_service("binary_service.py", b"\xff\xfe raw bytes\n")
+        self.seed(image=str(script))
+        result = self.invoke("run", "healthy-worker")
+        self.assertIn("RAN False", result.stdout)
+        self.assertIn("Could not read service output", result.stdout)
+        self.assertEqual(attempts.read_text().splitlines(), ["attempt"] * 3)
+        self.assertEqual(self.node()["status"], "FAILED")
+        self.assertEqual(self.node()["failure_reason"], "service_failed")
+        self.assertNotIn("claim_token", self.node())
+        self.assertEqual(self.node(1)["status"], "BLOCKED")
+        self.assertEqual(self.executions(), [{
+            "worker": "healthy-worker", "status": "FAILED", "reason": "service_failed",
+            "policy": "CARBON_AWARE",
+        }])
+
+    def test_utf8_output_outside_ascii_still_completes(self):
+        script, _ = self.write_service("unicode_service.py", "café ✓\n".encode("utf-8"))
+        self.seed(image=str(script))
+        self.assertIn("RAN True", self.invoke("run", "healthy-worker").stdout)
+        self.assertEqual(self.node()["status"], "COMPLETED")
+        self.assertEqual(self.node()["last_output"], "café ✓")
+
+    def test_replay_with_output_that_is_not_utf8_does_not_stop_the_replacement_worker(self):
+        script, attempts = self.write_service("binary_service.py", b"\xff\xfe raw bytes\n")
+        self.seed(replay=True, image=str(script))
+        self.claim("crashed")
+        self.expire()
+        self.assertIn("RECOVERED 1", self.invoke("recover").stdout)
+        self.assertIn("RAN False", self.invoke("run", "replacement").stdout)
+        self.assertEqual(attempts.read_text().splitlines(), ["attempt"] * 3)
+        self.assertEqual(self.node()["status"], "FAILED")
+        self.assertEqual(self.node(1)["status"], "BLOCKED")
+        self.assertEqual(
+            [(row["worker"], row["reason"]) for row in self.executions()],
+            [("crashed", "worker_lost"), ("replacement", "service_failed")],
+        )
+
+    def test_cli_reports_output_that_is_not_utf8_as_a_service_failure(self):
+        script, _ = self.write_service("binary_service.py", b"\xff\xfe raw bytes\n")
+        after = self.scratch / "after.py"
+        after.write_text("print('after ran')\n", encoding="utf-8")
+        workflow = self.scratch / "binary.yaml"
+        workflow.write_text(
+            "nodes:\n"
+            f"  - {{id: 0, name: Binary, platform: local, image: {script}}}\n"
+            f"  - {{id: 1, name: After, platform: local, image: {after}}}\n"
+            "edges:\n"
+            "  - {id: 7, label: DATA, source: 0, destinations: [1]}\n",
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [MOJO, "main.mojo", str(workflow), "--backend", "neo4j", "--iterations", "3"],
+            cwd=ROOT, capture_output=True, text=True, timeout=90,
+            env=dict(os.environ, NEO4J_URI=URI, NEO4J_USER=self.user, NEO4J_PASSWORD=self.password),
+        )
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("Unhandled exception caught during execution: 'utf-8'", output)
+        self.assertIn("Node 0 (Binary) failed", output)
+        self.assertNotIn("losing its worker", output)
+        self.assertEqual(self.node()["status"], "FAILED")
+        self.assertEqual(self.node(1)["status"], "BLOCKED")
+
     def test_legacy_running_node_is_reported_without_automatic_replay(self):
         self.seed(replay=True)
         self.query(
