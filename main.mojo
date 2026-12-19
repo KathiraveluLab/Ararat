@@ -110,6 +110,8 @@ def main() raises:
             except:
                 raise Error("[Configuration Error] --lease-ms requires an integer number of milliseconds.")
             idx += 2
+        elif args[idx] == "--resume" or (resume and (args[idx].endswith(".yaml") or args[idx].endswith(".yml"))):
+            raise Error("[Configuration Error] --resume continues the saved Neo4j workflow and cannot be combined with a workflow file.")
         else:
             idx += 1
 
