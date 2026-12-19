@@ -82,25 +82,28 @@ struct ServiceLauncher:
         return captured_out
 
     def launch_monitored[M: LaunchMonitor](
-        self, platform: String, image: String, heartbeat_ms: Int, monitor: M
+        self, platform: String, image: String, lease_ms: Int, monitor: M
     ) raises -> Tuple[Bool, String]:
         """Run the service with the usual retry limit while renewing its claim."""
         var command = self._command(platform, image, "")
         for attempt in range(1, 4):
             if attempt > 1:
                 print("   [Launcher] Retry attempt " + String(attempt) + "/3 for " + image)
-            var result = self._monitored_attempt(command, heartbeat_ms, monitor)
+            var result = self._monitored_attempt(command, lease_ms, monitor)
             if result[0]:
                 return (True, self._report_output(result[1]))
         print("   [Launcher] ERROR: All 3 attempts failed for " + image)
         return (False, String(""))
 
     def _monitored_attempt[M: LaunchMonitor](
-        self, command: PythonObject, heartbeat_ms: Int, monitor: M
+        self, command: PythonObject, lease_ms: Int, monitor: M
     ) raises -> Tuple[Bool, PythonObject]:
         var subprocess = Python.import_module("subprocess")
         var clock = Python.import_module("time")
         var tempfile = Python.import_module("tempfile")
+        # Time is read before each renewal, so the claim outlives confirmed_ns + lease_ns.
+        var lease_ns = lease_ms * 1_000_000
+        var confirmed_ns = Int(py=clock.monotonic_ns())
         if not monitor.renew():
             raise Error("Worker claim expired before service launch")
 
@@ -114,13 +117,26 @@ struct ServiceLauncher:
             except error:
                 print("   [Launcher] Could not start service: " + String(error))
                 return (False, Python.none())
-            var interval_ns = heartbeat_ms * 1_000_000
+            var interval_ns = lease_ns // 3
+            var retry_ns = interval_ns // 3
             var next_heartbeat = Int(py=clock.monotonic_ns()) + interval_ns
             while process.poll() is None:
                 var now = Int(py=clock.monotonic_ns())
                 if now >= next_heartbeat:
-                    if not monitor.renew():
+                    var renewed: Bool
+                    try:
+                        renewed = monitor.renew()
+                    except error:
+                        # The database may be briefly unreachable. Keep the service while the claim is
+                        # still known to be valid, and stop it before the claim can expire.
+                        if now + retry_ns >= confirmed_ns + lease_ns:
+                            raise Error("Worker claim could not be renewed before it expired: " + String(error))
+                        print("   [Launcher] Could not renew worker claim, retrying: " + String(error))
+                        next_heartbeat = now + retry_ns
+                        continue
+                    if not renewed:
                         raise Error("Worker claim expired during service execution")
+                    confirmed_ns = now
                     next_heartbeat = now + interval_ns
                 clock.sleep(0.025)
 

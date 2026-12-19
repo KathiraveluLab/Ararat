@@ -13,6 +13,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 MOJO = shutil.which("mojo")
 URI = os.getenv("ARARAT_RECOVERY_TEST_URI")
+TEST_AGENT = "ararat-recovery-test"
 
 
 @unittest.skipUnless(MOJO, "requires Mojo")
@@ -43,7 +44,9 @@ class TestWorkerRecovery(unittest.TestCase):
         cls.probe = ROOT / "tests" / "worker_lease_probe.mojo"
         cls.user = os.getenv("ARARAT_RECOVERY_TEST_USER", "neo4j")
         cls.password = os.environ["ARARAT_RECOVERY_TEST_PASSWORD"]
-        cls.driver = GraphDatabase.driver(URI, auth=(cls.user, cls.password), warn_notification_severity=None)
+        cls.driver = GraphDatabase.driver(
+            URI, auth=(cls.user, cls.password), warn_notification_severity=None, user_agent=TEST_AGENT,
+        )
         cls.addClassCleanup(cls.driver.close)
         with cls.driver.session() as session:
             if session.run("MATCH (n) RETURN n LIMIT 1").single() is not None:
@@ -235,6 +238,47 @@ class TestWorkerRecovery(unittest.TestCase):
         release.touch()
         self.assertEqual(worker.wait(timeout=20), 0, log.read_text())
         self.assertIn("RAN True", log.read_text())
+        self.assertEqual(self.node()["last_output"], "service output")
+        self.assertEqual(len(self.executions()), 1)
+
+    def test_dropped_database_connection_does_not_stop_a_renewing_service(self):
+        script = self.scratch / "service.py"
+        release = self.scratch / "release"
+        script.write_text(
+            "from pathlib import Path\nimport time\n"
+            f"release = Path({str(release)!r})\n"
+            "deadline = time.monotonic() + 30\n"
+            "while not release.exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.02)\n"
+            "print('service output')\n",
+            encoding="utf-8",
+        )
+        self.seed(image=str(script))
+        worker, log = self.launch("run", "healthy", lease_ms=3_000)
+        claimed = self.wait_for(lambda: self.node().get("claim_expires_ms"), "worker never claimed the service")
+        self.wait_for(
+            lambda: (self.node().get("claim_expires_ms") or 0) > claimed,
+            "worker did not renew its claim before starting the service",
+        )
+        killed = self.query(
+            "CALL dbms.listConnections() YIELD connectionId, userAgent "
+            "WHERE NOT userAgent STARTS WITH $agent "
+            "CALL dbms.killConnection(connectionId) YIELD message "
+            "RETURN count(*) AS killed",
+            agent=TEST_AGENT,
+        )[0]["killed"]
+        self.assertGreaterEqual(killed, 1)
+        self.wait_for(lambda: "Could not renew worker claim, retrying" in log.read_text(), "renewal error was not retried")
+        failed_at = self.node()["claim_expires_ms"]
+        self.wait_for(
+            lambda: (self.node().get("claim_expires_ms") or 0) > failed_at,
+            "worker did not renew its claim after the connection dropped",
+        )
+        self.assertIsNone(worker.poll(), log.read_text())
+        release.touch()
+        self.assertEqual(worker.wait(timeout=20), 0, log.read_text())
+        self.assertIn("RAN True", log.read_text())
+        self.assertEqual(self.node()["status"], "COMPLETED")
         self.assertEqual(self.node()["last_output"], "service output")
         self.assertEqual(len(self.executions()), 1)
 

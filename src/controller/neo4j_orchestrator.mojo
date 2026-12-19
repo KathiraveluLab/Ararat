@@ -678,7 +678,7 @@ struct Neo4jOrchestrator:
             var output = String("COMPLETED_LOCAL")
             if platform != "" and image != "":
                 var lease = WorkerLease(session, node_id, token, self.lease_ms)
-                var result = self.launcher.launch_monitored(platform, image, self.lease_ms // 3, lease)
+                var result = self.launcher.launch_monitored(platform, image, self.lease_ms, lease)
                 if not result[0]:
                     _ = self._mark_node_failed(session, node_id, token)
                     return False
