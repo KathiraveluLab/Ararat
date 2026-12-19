@@ -34,6 +34,70 @@ class TestReplayConfiguration(unittest.TestCase):
         self.assertIn("field 'retry_on_worker_loss' must be true or false", process.stdout + process.stderr)
 
 
+RESUME_WITH_FILE = "--resume continues the saved Neo4j workflow and cannot be combined with a workflow file"
+ITERATIONS_WITHOUT_COUNT = "--iterations requires a number of iterations"
+
+
+def write_workflow(directory):
+    path = Path(directory) / "workflow.yaml"
+    path.write_text(
+        "nodes:\n"
+        "  - {id: 0, name: Producer}\n"
+        "  - {id: 1, name: Consumer}\n"
+        "edges:\n"
+        "  - {id: 7, label: DATA, source: 0, destinations: [1]}\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+@unittest.skipUnless(MOJO, "requires Mojo")
+class TestResumeArguments(unittest.TestCase):
+    def run_main(self, *arguments):
+        return subprocess.run(
+            [MOJO, "main.mojo", *map(str, arguments)], cwd=ROOT,
+            capture_output=True, text=True, timeout=45,
+        )
+
+    def test_resume_after_a_workflow_file_is_rejected(self):
+        with TemporaryDirectory() as scratch:
+            process = self.run_main(write_workflow(scratch), "--backend", "neo4j", "--resume")
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn(RESUME_WITH_FILE, process.stdout + process.stderr)
+
+    def test_workflow_file_after_resume_is_rejected(self):
+        with TemporaryDirectory() as scratch:
+            process = self.run_main("--resume", write_workflow(scratch))
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn(RESUME_WITH_FILE, process.stdout + process.stderr)
+
+    def test_any_argument_after_resume_is_rejected(self):
+        with TemporaryDirectory() as scratch:
+            workflow = write_workflow(scratch)
+            for name in ("workflow.txt", "workflow.json", "WORKFLOW.YAML", "workflow.Yml"):
+                path = Path(scratch) / name
+                path.write_text(workflow.read_text(encoding="utf-8"), encoding="utf-8")
+                for arguments in (("--resume", path), ("--resume", "--iterations", "3", path)):
+                    with self.subTest(arguments=arguments[1:]):
+                        process = self.run_main(*arguments)
+                        self.assertNotEqual(process.returncode, 0)
+                        self.assertIn(RESUME_WITH_FILE, process.stdout + process.stderr)
+
+    def test_iterations_without_a_count_is_rejected(self):
+        with TemporaryDirectory() as scratch:
+            workflow = write_workflow(scratch)
+            for arguments in (
+                (workflow, "--backend", "neo4j", "--iterations", "--resume"),
+                (workflow, "--iterations"),
+                ("--resume", "--iterations", workflow),
+                ("--resume", "--iterations", "five"),
+            ):
+                with self.subTest(arguments=arguments[1:]):
+                    process = self.run_main(*arguments)
+                    self.assertNotEqual(process.returncode, 0)
+                    self.assertIn(ITERATIONS_WITHOUT_COUNT, process.stdout + process.stderr)
+
+
 @unittest.skipUnless(MOJO and URI, "requires Mojo and an empty, disposable Neo4j")
 class TestWorkerRecovery(unittest.TestCase):
     @classmethod
@@ -305,6 +369,41 @@ class TestWorkerRecovery(unittest.TestCase):
         self.assertEqual(self.node(1)["status"], "COMPLETED")
         self.assertEqual([row["worker"] for row in self.executions()], ["old", "cli-worker"])
         self.assertEqual(self.executions(1)[0]["policy"], "CARBON_AWARE")
+
+    def run_cli(self, *arguments):
+        return subprocess.run(
+            [MOJO, "main.mojo", *map(str, arguments)], cwd=ROOT,
+            capture_output=True, text=True, timeout=45,
+            env=dict(os.environ, NEO4J_URI=URI, NEO4J_USER=self.user, NEO4J_PASSWORD=self.password),
+        )
+
+    def test_resume_after_a_workflow_file_keeps_the_saved_graph(self):
+        self.seed()
+        self.assertIn("RAN True", self.invoke("run", "first").stdout)
+        result = self.run_cli(write_workflow(self.scratch), "--backend", "neo4j", "--resume")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(RESUME_WITH_FILE, result.stdout + result.stderr)
+        self.assertEqual(self.node()["status"], "COMPLETED")
+        self.assertEqual(self.node(1)["status"], "PENDING")
+        self.assertEqual([row["worker"] for row in self.executions()], ["first"])
+
+    def test_iterations_without_a_count_keeps_the_saved_graph(self):
+        self.seed()
+        self.assertIn("RAN True", self.invoke("run", "first").stdout)
+        result = self.run_cli(write_workflow(self.scratch), "--backend", "neo4j", "--iterations", "--resume")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(ITERATIONS_WITHOUT_COUNT, result.stdout + result.stderr)
+        self.assertEqual(self.node()["status"], "COMPLETED")
+        self.assertEqual(self.node(1)["status"], "PENDING")
+        self.assertEqual([row["worker"] for row in self.executions()], ["first"])
+
+    def test_workflow_file_after_resume_does_not_run_the_saved_graph(self):
+        self.seed()
+        result = self.run_cli("--resume", write_workflow(self.scratch))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(RESUME_WITH_FILE, result.stdout + result.stderr)
+        self.assertEqual(self.node()["status"], "PENDING")
+        self.assertEqual(self.executions(), [])
 
 
 if __name__ == "__main__":
