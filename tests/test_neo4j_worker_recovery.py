@@ -129,6 +129,68 @@ class TestWorkerRecovery(unittest.TestCase):
     def edge(self):
         return self.query("MATCH (e:Hyperedge {id: 7}) RETURN e.status AS status, e.ack_status AS ack")[0]
 
+    def load(self, *labels):
+        """Start loading a chain of nodes joined by hyperedges with these labels."""
+        path = self.scratch / "workflow.yaml"
+        path.write_text(
+            "nodes:\n"
+            + "".join(f"  - {{id: {i}, name: N{i}}}\n" for i in range(len(labels) + 1))
+            + "edges:\n"
+            + "".join(
+                f"  - {{id: {i}, label: {label}, source: {i}, destinations: [{i + 1}], is_blocking: 1}}\n"
+                for i, label in enumerate(labels)
+            ),
+            encoding="utf-8",
+        )
+        process = subprocess.Popen(
+            [MOJO, "main.mojo", str(path), "--backend", "neo4j", "--iterations", "0"],
+            cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            env=dict(os.environ, NEO4J_URI=URI, NEO4J_USER=self.user, NEO4J_PASSWORD=self.password),
+        )
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(self.stop, process)
+        return process
+
+    def require_unique_labels(self):
+        self.query("CREATE CONSTRAINT workflow_load_test FOR (e:Hyperedge) REQUIRE e.label IS UNIQUE")
+        self.addCleanup(lambda: self.query("DROP CONSTRAINT workflow_load_test IF EXISTS"))
+
+    def test_nodes_stay_hidden_until_the_whole_workflow_is_loaded(self):
+        loader = self.load("FIRST")
+        self.assertEqual(loader.wait(timeout=45), 0)
+        self.query("MATCH (n) DETACH DELETE n")
+        self.require_unique_labels()
+
+        # An uncommitted hyperedge with the same label pauses the loader at its second edge.
+        with self.driver.session() as session, session.begin_transaction() as blocker:
+            blocker.run("CREATE (:Hyperedge {label: 'SECOND'})").consume()
+            loader = self.load("FIRST", "SECOND")
+            self.wait_for(
+                lambda: self.query("SHOW TRANSACTIONS YIELD status WHERE status STARTS WITH 'Blocked' RETURN status"),
+                "loader did not reach the second hyperedge",
+            )
+            visible = self.query("MATCH (n:ServiceNode) RETURN n.id AS id ORDER BY id")
+            blocker.rollback()
+
+        self.assertEqual(loader.wait(timeout=45), 0)
+        self.assertEqual(visible, [])
+        self.assertIn("CLAIM 0 ", self.invoke("claim", "worker").stdout)
+
+    def test_failed_load_keeps_the_saved_workflow(self):
+        self.seed()
+        self.invoke("run", "worker")
+        self.require_unique_labels()
+        loader = self.load("SAME", "SAME")
+        output, _ = loader.communicate(timeout=45)
+        self.assertNotEqual(loader.returncode, 0)
+        self.assertIn("ConstraintValidationFailed", output)
+        self.assertEqual(
+            self.query("MATCH (n:ServiceNode) RETURN n.name AS name, n.status AS status ORDER BY n.id"),
+            [{"name": "Producer", "status": "COMPLETED"}, {"name": "Consumer", "status": "PENDING"}],
+        )
+        self.assertEqual(self.edge(), {"status": "ACTIVE", "ack": "CONFIRMED"})
+        self.assertEqual(len(self.executions()), 1)
+
     def test_killed_worker_blocks_dependents_and_records_failure_without_replay(self):
         self.seed()
         worker, log = self.launch("hold", "crashed", lease_ms=1_500)

@@ -222,7 +222,8 @@ struct Neo4jOrchestrator:
 
     def initialize_workflow(self, nodes: List[WorkflowNode], edges: List[Hyperedge]) raises:
         """
-        Persists a DHG workflow (ServiceNodes and intermediate Hyperedge vertices) into Neo4j.
+        Replaces the saved DHG workflow (ServiceNodes and intermediate Hyperedge vertices) in Neo4j
+        in one transaction, so workers see either the old workflow or the complete new one.
         Initializes all ServiceNodes to PENDING, forward hyperedges to IDLE, and cycle-closing
         feedback hyperedges (see detect_feedback_edges) to ACTIVE (is_feedback=true) so closed-loop workflows
         bootstrap without deadlocking the entry node.
@@ -258,62 +259,71 @@ struct Neo4jOrchestrator:
         var feedback_ids = detect_feedback_edges(edges)
         self.ensure_indexes()
         var session = self.driver.session()
-        session.run("MATCH (n:ServiceNode) DETACH DELETE n")
-        session.run("MATCH (e:Hyperedge) DETACH DELETE e")
-        session.run("MATCH (r:ExecutionRecord) DETACH DELETE r")
+        try:
+            var tx = session.begin_transaction()
+            # Workers must never see a node without its hyperedges. Lock the old nodes
+            # in the same order as a hot-swap, so a busy worker finishes its write first.
+            tx.run(
+                "MATCH (n:ServiceNode) WITH n ORDER BY n.id "
+                "SET n._load_lock = true REMOVE n._load_lock"
+            ).consume()
+            tx.run("MATCH (n:ServiceNode) DETACH DELETE n")
+            tx.run("MATCH (e:Hyperedge) DETACH DELETE e")
+            tx.run("MATCH (r:ExecutionRecord) DETACH DELETE r")
 
-        var create_node_q = (
-            "CREATE (:ServiceNode {id: $id, name: $name, platform: $platform, "
-            "image: $image, join_mode: $join_mode, retry_on_worker_loss: $retry_on_worker_loss, status: 'PENDING', last_output: ''})"
-        )
-        for i in range(len(nodes)):
-            var node = nodes[i].copy()
-            var params = Python.dict()
-            params["id"] = node.id
-            params["name"] = node.name
-            params["platform"] = node.platform
-            params["image"] = node.image
-            params["join_mode"] = node.join_mode
-            params["retry_on_worker_loss"] = node.retry_on_worker_loss
-            session.run(create_node_q, params)
+            var create_node_q = (
+                "CREATE (:ServiceNode {id: $id, name: $name, platform: $platform, "
+                "image: $image, join_mode: $join_mode, retry_on_worker_loss: $retry_on_worker_loss, status: 'PENDING', last_output: ''})"
+            )
+            for i in range(len(nodes)):
+                var node = nodes[i].copy()
+                var params = Python.dict()
+                params["id"] = node.id
+                params["name"] = node.name
+                params["platform"] = node.platform
+                params["image"] = node.image
+                params["join_mode"] = node.join_mode
+                params["retry_on_worker_loss"] = node.retry_on_worker_loss
+                tx.run(create_node_q, params)
 
-        var create_edge_q = (
-            "CREATE (:Hyperedge {id: $id, label: $label, status: $status, "
-            "is_blocking: $is_blocking, is_feedback: $is_feedback, ack_status: 'NONE'})"
-        )
-        var link_out_q = (
-            "MATCH (src:ServiceNode {id: $src}), (e:Hyperedge {id: $eid}) "
-            "CREATE (src)-[:OUTFLOW]->(e)"
-        )
-        var link_in_q = (
-            "MATCH (e:Hyperedge {id: $eid}), (dst:ServiceNode {id: $dst}) "
-            "CREATE (e)-[:INFLOW]->(dst)"
-        )
-        for i in range(len(edges)):
-            var edge = edges[i].copy()
-            var is_fb = edge.id in feedback_ids
-            var init_status = String("ACTIVE") if is_fb else String("IDLE")
-            var eparams = Python.dict()
-            eparams["id"] = edge.id
-            eparams["label"] = edge.label
-            eparams["status"] = init_status
-            eparams["is_blocking"] = edge.is_blocking
-            eparams["is_feedback"] = is_fb
-            session.run(create_edge_q, eparams)
+            var create_edge_q = (
+                "CREATE (:Hyperedge {id: $id, label: $label, status: $status, "
+                "is_blocking: $is_blocking, is_feedback: $is_feedback, ack_status: 'NONE'})"
+            )
+            var link_out_q = (
+                "MATCH (src:ServiceNode {id: $src}), (e:Hyperedge {id: $eid}) "
+                "CREATE (src)-[:OUTFLOW]->(e)"
+            )
+            var link_in_q = (
+                "MATCH (e:Hyperedge {id: $eid}), (dst:ServiceNode {id: $dst}) "
+                "CREATE (e)-[:INFLOW]->(dst)"
+            )
+            for i in range(len(edges)):
+                var edge = edges[i].copy()
+                var is_fb = edge.id in feedback_ids
+                var init_status = String("ACTIVE") if is_fb else String("IDLE")
+                var eparams = Python.dict()
+                eparams["id"] = edge.id
+                eparams["label"] = edge.label
+                eparams["status"] = init_status
+                eparams["is_blocking"] = edge.is_blocking
+                eparams["is_feedback"] = is_fb
+                tx.run(create_edge_q, eparams)
 
-            for si in range(len(edge.source_ids)):
-                var oparams = Python.dict()
-                oparams["src"] = edge.source_ids[si]
-                oparams["eid"] = edge.id
-                session.run(link_out_q, oparams)
+                for si in range(len(edge.source_ids)):
+                    var oparams = Python.dict()
+                    oparams["src"] = edge.source_ids[si]
+                    oparams["eid"] = edge.id
+                    tx.run(link_out_q, oparams)
 
-            for j in range(len(edge.destination_ids)):
-                var iparams = Python.dict()
-                iparams["eid"] = edge.id
-                iparams["dst"] = edge.destination_ids[j]
-                session.run(link_in_q, iparams)
-
-        session.close()
+                for j in range(len(edge.destination_ids)):
+                    var iparams = Python.dict()
+                    iparams["eid"] = edge.id
+                    iparams["dst"] = edge.destination_ids[j]
+                    tx.run(link_in_q, iparams)
+            tx.commit()
+        finally:
+            session.close()
         print("[Neo4j Orchestrator] Initialized workflow in Neo4j (" + String(len(nodes)) + " nodes, " + String(len(edges)) + " hyperedges).")
 
     def set_active_policy(self, policy: String) raises:
