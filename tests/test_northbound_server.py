@@ -394,12 +394,93 @@ class TestNorthboundLiveNeo4j(NorthboundHTTPTestCase):
         with self.driver.session() as session:
             count = session.run("MATCH (n) RETURN count(n) AS n").single()["n"]
             self.assertEqual(count, 0, "the integration test requires an empty, disposable database")
+            self.addCleanup(self.driver.execute_query, "MATCH (n) DETACH DELETE n")
             session.run(
                 "UNWIND range(0, 3) AS id "
                 "CREATE (:ServiceNode {id: id, name: 'Node ' + toString(id), "
                 "status: 'PENDING', join_mode: 'ALL', last_output: ''})"
             ).consume()
         self.start_server(api_token=self.token, workers=4)
+
+    def test_topology_retries_when_workflow_is_replaced_between_reads(self):
+        from neo4j import Session, Transaction
+
+        def replace_graph(tx, start, name):
+            tx.run("MATCH (n) DETACH DELETE n").consume()
+            tx.run(
+                "CREATE (a:ServiceNode {id: $start, name: $name}), "
+                "(b:ServiceNode {id: $start + 1, name: $name}), "
+                "(a)-[:OUTFLOW]->(:Hyperedge {id: 7, label: $name, status: 'IDLE', "
+                "is_blocking: true})-[:INFLOW]->(b)",
+                start=start, name=name,
+            ).consume()
+
+        for start in (10, 0):
+            with self.subTest(replacement_start=start):
+                with self.driver.session() as session:
+                    session.execute_write(replace_graph, 0, "old")
+                reload_pending = True
+
+                def reload_before_edges(run):
+                    def run_query(session, query, *args, **kwargs):
+                        nonlocal reload_pending
+                        if reload_pending and query.startswith("MATCH (s:ServiceNode)-[:OUTFLOW]"):
+                            reload_pending = False
+                            with self.driver.session() as writer:
+                                writer.execute_write(replace_graph, start, "new")
+                        return run(session, query, *args, **kwargs)
+                    return run_query
+
+                with (
+                    patch.object(Session, "run", reload_before_edges(Session.run)),
+                    patch.object(Transaction, "run", reload_before_edges(Transaction.run)),
+                ):
+                    status, _, topology = self.request("/topology")
+
+                self.assertFalse(reload_pending)
+                self.assertEqual(status, 200)
+                self.assertEqual([(n["id"], n["name"]) for n in topology["nodes"]],
+                                 [(start, "new"), (start + 1, "new")])
+                self.assertEqual(topology["edges"][0]["sources"], [start])
+                self.assertEqual(topology["edges"][0]["destinations"], [start + 1])
+
+    def test_topology_keeps_isolated_nodes_and_handles_an_empty_graph(self):
+        status, _, topology = self.request("/topology")
+        self.assertEqual(status, 200)
+        self.assertEqual([node["id"] for node in topology["nodes"]], [0, 1, 2, 3])
+        self.assertEqual(topology["edges"], [])
+
+        self.driver.execute_query("MATCH (n) DETACH DELETE n")
+        status, _, topology = self.request("/topology")
+        self.assertEqual(status, 200)
+        self.assertEqual(topology, {"nodes": [], "edges": []})
+
+    def test_topology_retries_a_hot_swap_that_keeps_node_and_edge_ids(self):
+        from neo4j import Transaction
+
+        initial = {"id": 7, "label": "first", "sources": [0, 1], "destinations": [2, 3]}
+        replacement = dict(initial, label="second", sources=[2, 3], destinations=[0, 1])
+        api.apply_hotswap_neo4j(self.driver, [initial])
+        run = Transaction.run
+        needs_swap = True
+
+        def swap_before_validation(tx, query, *args, **kwargs):
+            nonlocal needs_swap
+            if needs_swap and query.startswith("MATCH (n:ServiceNode)") and "RETURN n.id AS id" not in query:
+                needs_swap = False
+                api.apply_hotswap_neo4j(self.driver, [replacement])
+            return run(tx, query, *args, **kwargs)
+
+        with patch.object(Transaction, "run", swap_before_validation):
+            status, _, topology = self.request("/topology")
+        self.assertFalse(needs_swap)
+        self.assertEqual(status, 200)
+        self.assertEqual([node["id"] for node in topology["nodes"]], [0, 1, 2, 3])
+        self.assertEqual(len(topology["edges"]), 1)
+        edge = topology["edges"][0]
+        self.assertEqual((edge["id"], edge["label"], edge["source"]), (7, "second", 2))
+        self.assertEqual(sorted(edge["sources"]), [2, 3])
+        self.assertEqual(sorted(edge["destinations"]), [0, 1])
 
     def test_concurrent_hot_swaps_and_policy_write_commit_complete_updates(self):
         routes = (

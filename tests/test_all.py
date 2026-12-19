@@ -19,6 +19,7 @@ import contextlib
 import io
 import urllib.error
 import urllib.request
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -548,8 +549,15 @@ class _FakeNeo4j:
             return _FakeResult([self.policy] if self.policy else [])
         if "ExecutionRecord" in query:
             return _FakeResult(self.records)
+        if " AS edge_elements" in query:
+            return _FakeResult([{"node_elements": [str(node["id"]) for node in self.nodes],
+                                 "edge_elements": [str(edge["id"]) for edge in self.edges]}])
         if "(e:Hyperedge)-[:INFLOW]" in query:
+            if "elementId(e) AS element_id" in query:
+                return _FakeResult([dict(edge, element_id=str(edge["id"])) for edge in self.edges])
             return _FakeResult(self.edges)
+        if "elementId(n) AS element_id" in query:
+            return _FakeResult([dict(node, element_id=str(node["id"])) for node in self.nodes])
         return _FakeResult(self.nodes)
 
 
@@ -602,6 +610,29 @@ class TestNorthboundEndpoints(_NorthboundServer):
         code, body = self._request("/topology")
         self.assertEqual(code, 200)
         self.assertEqual(body, {"nodes": self.driver.nodes, "edges": self.driver.edges})
+
+    def test_get_topology_returns_503_if_an_edge_has_missing_endpoints(self):
+        self.driver.edges = [{"id": 1, "sources": [10], "destinations": [11]}]
+        code, body = self._request("/topology")
+        self.assertEqual(code, 503)
+        self.assertIn("Please retry", body["error"])
+        self.assertEqual(self.driver.writes, [])
+
+    def test_get_topology_retries_deleted_entities_and_transient_reads(self):
+        from neo4j.exceptions import Neo4jError, TransientError
+
+        deleted = Neo4jError._hydrate_neo4j(code="Neo.ClientError.Statement.EntityNotFound", message="Deleted")
+        transient = TransientError("Try again")
+        with patch.object(self.driver, "begin_transaction", side_effect=[deleted, transient, self.driver]) as begin:
+            self.assertEqual(self._request("/topology"), (200, {"nodes": self.driver.nodes, "edges": []}))
+            self.assertEqual(begin.call_count, 3)
+
+        with patch.object(self.driver, "begin_transaction", side_effect=transient) as begin:
+            code, body = self._request("/topology")
+            self.assertEqual(code, 503)
+            self.assertIn("Please retry", body["error"])
+            self.assertEqual(begin.call_count, 3)
+        self.assertEqual(self.driver.writes, [])
 
     def test_get_policy(self):
         code, body = self._request("/policy")

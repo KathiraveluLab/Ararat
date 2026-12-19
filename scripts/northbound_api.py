@@ -674,6 +674,53 @@ def get_provenance_neo4j(driver):
     return crate
 
 
+def get_topology_neo4j(driver):
+    """Read the nodes and edges, retrying if a topology replacement overlaps the read."""
+    from neo4j.exceptions import ClientError, TransientError
+
+    with driver.session() as session:
+        for _ in range(3):
+            try:
+                # A reload or hot-swap can commit between reads. Compare both sets
+                # of database elements in one transaction to detect reused workflow IDs.
+                with session.begin_transaction() as tx:
+                    nodes = [dict(row) for row in tx.run(
+                        "MATCH (n:ServiceNode) RETURN n.id AS id, n.name AS name, "
+                        "coalesce(n.join_mode, 'ALL') AS join_mode, n.status AS status, "
+                        "n.last_output AS last_output, elementId(n) AS element_id ORDER BY n.id"
+                    )]
+                    edges = [dict(row) for row in tx.run(
+                        "MATCH (s:ServiceNode)-[:OUTFLOW]->(e:Hyperedge)-[:INFLOW]->(d:ServiceNode) "
+                        "WITH e, collect(DISTINCT s.id) AS sources, min(s.id) AS source, "
+                        "collect(DISTINCT d.id) AS destinations "
+                        "RETURN e.id AS id, e.label AS label, e.status AS status, e.is_blocking AS is_blocking, "
+                        "sources, source, destinations, elementId(e) AS element_id ORDER BY e.id"
+                    )]
+                    current = tx.run(
+                        "MATCH (n:ServiceNode) WITH collect(elementId(n)) AS node_elements "
+                        "OPTIONAL MATCH (e:Hyperedge) "
+                        "WHERE EXISTS { MATCH (:ServiceNode)-[:OUTFLOW]->(e) } "
+                        "AND EXISTS { MATCH (e)-[:INFLOW]->(:ServiceNode) } "
+                        "RETURN node_elements, collect(elementId(e)) AS edge_elements"
+                    ).single()
+            except TransientError:
+                continue
+            except ClientError as exc:
+                if exc.code != "Neo.ClientError.Statement.EntityNotFound":
+                    raise
+                continue
+
+            if (
+                {node.pop("element_id") for node in nodes} != set(current["node_elements"])
+                or {edge.pop("element_id") for edge in edges} != set(current["edge_elements"])
+            ):
+                continue
+            node_ids = {node["id"] for node in nodes}
+            if all(node_ids.issuperset(edge["sources"]) and node_ids.issuperset(edge["destinations"]) for edge in edges):
+                return {"nodes": nodes, "edges": edges}
+    return None
+
+
 def make_handler(driver, api_token=None, *, max_body_bytes=DEFAULT_LIMITS.max_body_bytes):
     # Requests share a driver, while helpers open sessions per operation. Preserve serial
     # writes within this server, especially when two requests replace the full topology.
@@ -734,18 +781,11 @@ def make_handler(driver, api_token=None, *, max_body_bytes=DEFAULT_LIMITS.max_bo
             elif self.path == "/provenance":
                 self._send_json(200, get_provenance_neo4j(driver), content_type="application/ld+json")
             elif self.path == "/topology":
-                with driver.session() as session:
-                    nodes = [dict(r) for r in session.run(
-                        "MATCH (n:ServiceNode) RETURN n.id AS id, n.name AS name, "
-                        "coalesce(n.join_mode, 'ALL') AS join_mode, n.status AS status, n.last_output AS last_output ORDER BY n.id"
-                    )]
-                    edges = [dict(r) for r in session.run(
-                        "MATCH (s:ServiceNode)-[:OUTFLOW]->(e:Hyperedge)-[:INFLOW]->(d:ServiceNode) "
-                        "RETURN e.id AS id, e.label AS label, e.status AS status, e.is_blocking AS is_blocking, "
-                        "collect(DISTINCT s.id) AS sources, min(s.id) AS source, "
-                        "collect(DISTINCT d.id) AS destinations ORDER BY e.id"
-                    )]
-                self._send_json(200, {"nodes": nodes, "edges": edges})
+                topology = get_topology_neo4j(driver)
+                if topology is None:
+                    self._send_json(503, {"error": "Workflow topology is temporarily unavailable. Please retry."})
+                else:
+                    self._send_json(200, topology)
             else:
                 self._send_json(404, {"error": "Not found"})
 
