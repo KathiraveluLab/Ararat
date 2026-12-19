@@ -94,6 +94,8 @@ def main() raises:
             try:
                 iterations = atol(args[idx + 1])
             except:
+                if resume:
+                    raise Error("[Configuration Error] --iterations requires a number of iterations.")
                 print("[Warning] Invalid iteration count format. Defaulting to 5.")
             idx += 2
         elif args[idx] == "--backend" and idx + 1 < len(args):
