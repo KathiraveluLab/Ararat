@@ -89,6 +89,8 @@ class TestResumeArguments(unittest.TestCase):
             for arguments in (
                 (workflow, "--backend", "neo4j", "--iterations", "--resume"),
                 (workflow, "--iterations"),
+                ("--resume", "--iterations", workflow),
+                ("--resume", "--iterations", "five"),
             ):
                 with self.subTest(arguments=arguments[1:]):
                     process = self.run_main(*arguments)
