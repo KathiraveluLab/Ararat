@@ -164,6 +164,8 @@ def run_api() raises:
 
 When Neo4j is running, `scripts/northbound_api.py` exposes `GET /health`, `GET /topology`, `POST /hotswap`, `GET /policy`, `POST /policy`, and `GET /provenance` (Workflow Run RO-Crate JSON-LD) to inspect workflow state and provenance, switch active energy/carbon/cost placement policies, and commit atomic hyperedge updates over HTTP without restarting workers. Mutating `POST` routes enforce Bearer authentication when `ARARAT_API_TOKEN` (or `--api-token`) is set. Offline or live RO-Crate metadata can also be generated via `scripts/export_rocrate.py`.
 
+`GET /topology` includes `is_feedback` on an edge when its workflow or hot-swap supplied an explicit `true` or `false`. Clients can pass those values back to `POST /hotswap` to preserve the choices. An omitted or `null` value in the request lets Ararat determine whether the edge closes a loop. Workflows stored by older versions must be reloaded from their source to recover explicit choices.
+
 ### Connection and request limits
 
 | Option | Default | Effect |

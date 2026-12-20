@@ -146,7 +146,7 @@ class TestLiveHotSwap(unittest.TestCase):
             self.edge(13, [0, 4], 7),
             self.edge(14, [0, 5], 7),
             self.edge(15, [0, 6], 7),
-            self.edge(16, [7], 8),
+            self.edge(16, [7], 8, is_feedback=False),
             self.edge(17, [8], 7, is_feedback=True),
         ]
         for backend in ("python", "mojo"):
@@ -157,6 +157,12 @@ class TestLiveHotSwap(unittest.TestCase):
                 expected = dict.fromkeys(range(11, 17), ("IDLE", "NONE"))
                 expected.update({10: ("ACTIVE", "ASYNC_EMITTED"), 17: ("ACTIVE", "NONE")})
                 self.assertEqual(self.edge_states(), expected)
+                with self.driver.session() as session:
+                    overrides = session.run(
+                        "MATCH (e:Hyperedge) WHERE e.is_feedback_override IS NOT NULL "
+                        "RETURN e.id AS id, e.is_feedback_override AS value ORDER BY id"
+                    ).data()
+                self.assertEqual(overrides, [{"id": 16, "value": False}, {"id": 17, "value": True}])
 
     def test_waits_for_source_completion_before_reconciling(self):
         edge = self.edge(10, [1, 0], 2)
