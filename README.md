@@ -164,6 +164,8 @@ bash setup.sh
    pixi run python scripts/generate_fair_eo_plot.py
    ```
 
+Open `scripts/benchmark-explorer/index.html` from a local checkout in a browser and choose `scripts/benchmark_results.json` to compare protocols offline.
+
 ### Running Use Cases, CLI, and Tests
 
 ```bash

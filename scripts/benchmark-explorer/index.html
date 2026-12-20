@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Worker scaling | Ararat</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="benchmark-data.js"></script>
+  <script defer src="explorer.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="project">Ararat benchmarks</p>
+      <h1>Worker scaling</h1>
+      <p>Compare task-claim latency and throughput as worker count increases.</p>
+    </header>
+    <section class="panel" aria-labelledby="results-label">
+      <label id="results-label" for="results">Benchmark results file</label>
+      <input id="results" type="file" accept=".json,application/json" aria-describedby="file-help">
+      <p id="file-help">Choose a <code>benchmark_results.json</code> file from Ararat.</p>
+      <p id="status" role="status" hidden></p>
+    </section>
+    <section id="comparison" class="panel" aria-labelledby="comparison-title" hidden>
+      <h2 id="comparison-title">Worker comparison</h2>
+      <label for="metric">Metric</label>
+      <select id="metric">
+        <option value="mean_ms">Mean claim latency (ms)</option>
+        <option value="p95_ms">P95 claim latency (ms)</option>
+        <option value="throughput_tasks_s">Throughput (tasks/s)</option>
+      </select>
+      <fieldset id="protocols">
+        <legend>Protocols</legend>
+      </fieldset>
+      <p id="empty" hidden>No data for this selection. Choose another metric or protocol.</p>
+      <div id="figures">
+        <canvas id="chart" aria-hidden="true"></canvas>
+        <p class="axis-title">Concurrent workers</p>
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Benchmark values">
+          <table id="values"></table>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
