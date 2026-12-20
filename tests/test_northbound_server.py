@@ -394,12 +394,49 @@ class TestNorthboundLiveNeo4j(NorthboundHTTPTestCase):
         with self.driver.session() as session:
             count = session.run("MATCH (n) RETURN count(n) AS n").single()["n"]
             self.assertEqual(count, 0, "the integration test requires an empty, disposable database")
+            self.addCleanup(self.clear_database)
             session.run(
                 "UNWIND range(0, 3) AS id "
                 "CREATE (:ServiceNode {id: id, name: 'Node ' + toString(id), "
                 "status: 'PENDING', join_mode: 'ALL', last_output: ''})"
             ).consume()
         self.start_server(api_token=self.token, workers=4)
+
+    def clear_database(self):
+        with self.driver.session() as session:
+            session.run("MATCH (n) DETACH DELETE n").consume()
+
+    def test_topology_round_trip_preserves_only_explicit_feedback_settings(self):
+        headers = {"Authorization": f"Bearer {self.token}"}
+        forward = dict(EDGES[0], is_feedback=True)
+        back = {"id": 2, "label": "BACK", "source": 1, "destinations": [0], "is_feedback": False}
+
+        def save(edges):
+            status, _, response = self.request("/hotswap", payload={"edges": edges}, headers=headers)
+            self.assertEqual(status, 200, response)
+
+        def read_edges():
+            status, _, response = self.request("/topology")
+            self.assertEqual(status, 200, response)
+            return response["edges"]
+
+        save([forward, back])
+        edges = read_edges()
+        self.assertEqual([edge["is_feedback"] for edge in edges], [True, False])
+        self.assertEqual([edge["status"] for edge in edges], ["ACTIVE", "IDLE"])
+        save(edges)
+        self.assertEqual(read_edges(), edges)
+
+        # Clearing the forward override still lets detection pick it because the back edge is forbidden.
+        save([dict(edges[0], is_feedback=None), edges[1]])
+        detected, back = read_edges()
+        self.assertEqual(detected["status"], "ACTIVE")
+        self.assertNotIn("is_feedback", detected)
+        self.assertIs(back["is_feedback"], False)
+
+        # The auto-detected edge can be sent back after removing the loop.
+        save([detected])
+        self.assertEqual(read_edges(), [dict(detected, status="IDLE")])
 
     def test_concurrent_hot_swaps_and_policy_write_commit_complete_updates(self):
         routes = (

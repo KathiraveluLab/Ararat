@@ -279,7 +279,8 @@ struct Neo4jOrchestrator:
 
         var create_edge_q = (
             "CREATE (:Hyperedge {id: $id, label: $label, status: $status, "
-            "is_blocking: $is_blocking, is_feedback: $is_feedback, ack_status: 'NONE'})"
+            "is_blocking: $is_blocking, is_feedback: $is_feedback, "
+            "is_feedback_override: $is_feedback_override, ack_status: 'NONE'})"
         )
         var link_out_q = (
             "MATCH (src:ServiceNode {id: $src}), (e:Hyperedge {id: $eid}) "
@@ -299,6 +300,9 @@ struct Neo4jOrchestrator:
             eparams["status"] = init_status
             eparams["is_blocking"] = edge.is_blocking
             eparams["is_feedback"] = is_fb
+            eparams["is_feedback_override"] = Python.none()
+            if edge.is_feedback is not None:
+                eparams["is_feedback_override"] = edge.is_feedback.value()
             session.run(create_edge_q, eparams)
 
             for si in range(len(edge.source_ids)):
@@ -480,7 +484,8 @@ struct Neo4jOrchestrator:
             tx.run("MATCH (e:Hyperedge) DETACH DELETE e")
             var create_edge_q = (
                 "CREATE (:Hyperedge {id: $id, label: $label, status: $status, "
-                "is_blocking: $is_blocking, is_feedback: $is_feedback, ack_status: 'NONE'})"
+                "is_blocking: $is_blocking, is_feedback: $is_feedback, "
+                "is_feedback_override: $is_feedback_override, ack_status: 'NONE'})"
             )
             var link_out_q = (
                 "MATCH (src:ServiceNode {id: $src}), (e:Hyperedge {id: $eid}) "
@@ -500,6 +505,9 @@ struct Neo4jOrchestrator:
                 eparams["status"] = init_status
                 eparams["is_blocking"] = edge.is_blocking
                 eparams["is_feedback"] = is_fb
+                eparams["is_feedback_override"] = Python.none()
+                if edge.is_feedback is not None:
+                    eparams["is_feedback_override"] = edge.is_feedback.value()
                 tx.run(create_edge_q, eparams)
 
                 for si in range(len(edge.source_ids)):
