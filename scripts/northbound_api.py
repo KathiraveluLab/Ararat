@@ -493,6 +493,7 @@ def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="
     policy_name = policy_info.get("policy", "LATENCY_FIRST") if policy_info else "LATENCY_FIRST"
     completed = "http://schema.org/CompletedActionStatus"
     failed = "http://schema.org/FailedActionStatus"
+    active = "http://schema.org/ActiveActionStatus"
 
     agents = {}
     tools = {}  # node id -> tool, in order of first execution
@@ -563,29 +564,37 @@ def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="
     ]
     run_entities = []
     if records:
-        run_status = failed if any(e["actionStatus"] == failed for e in executions) else completed
-        run_end = max(e["endTime"] for e in executions)
-        run_entities = [
-            {
-                "@id": "#run",
-                "@type": "CreateAction",
-                "name": f"Run of {workflow_name}",
-                "instrument": {"@id": wf_id},
-                "endTime": run_end,
-                "actionStatus": run_status,
-            },
-            ARARAT_ENGINE,
-            {
-                "@id": "#organize",
-                "@type": "OrganizeAction",
-                "name": f"Orchestration of {workflow_name} by Ararat",
-                "instrument": {"@id": ARARAT_ENGINE["@id"]},
-                "object": [{"@id": c["@id"]} for c in controls],
-                "result": {"@id": "#run"},
-                "endTime": run_end,
-                "actionStatus": run_status,
-            },
-        ]
+        # A completed execution record is not proof that the whole workflow has finished.
+        # The live node state is authoritative while any service node is still running.
+        is_running = any(str(node.get("status") or "").upper() == "RUNNING" for node in nodes)
+        if is_running:
+            run_status = active
+            run_end = None
+        else:
+            run_status = failed if any(e["actionStatus"] == failed for e in executions) else completed
+            run_end = max(e["endTime"] for e in executions)
+
+        run_action = {
+            "@id": "#run",
+            "@type": "CreateAction",
+            "name": f"Run of {workflow_name}",
+            "instrument": {"@id": wf_id},
+            "actionStatus": run_status,
+        }
+        organize_action = {
+            "@id": "#organize",
+            "@type": "OrganizeAction",
+            "name": f"Orchestration of {workflow_name} by Ararat",
+            "instrument": {"@id": ARARAT_ENGINE["@id"]},
+            "object": [{"@id": c["@id"]} for c in controls],
+            "result": {"@id": "#run"},
+            "actionStatus": run_status,
+        }
+        # An active run has no completion time yet. Finished node actions keep their own endTime.
+        if run_end is not None:
+            run_action["endTime"] = run_end
+            organize_action["endTime"] = run_end
+        run_entities = [run_action, ARARAT_ENGINE, organize_action]
 
     profiles = (RUN_CRATE_PROFILES if records else []) + [WORKFLOW_RO_CRATE]
     if records:
