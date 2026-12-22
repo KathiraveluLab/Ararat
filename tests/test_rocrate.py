@@ -295,6 +295,54 @@ class TestRunProvenance(unittest.TestCase):
         self.assertEqual(graph["#exec-0-0"]["actionStatus"], "http://schema.org/FailedActionStatus")
         self.assertIn("endTime", graph["#exec-0-0"])
 
+    def test_ready_pending_node_keeps_aggregate_run_active(self):
+        nodes = [dict(NODES[0], status="COMPLETED"), dict(NODES[1], status="PENDING")]
+        crate = build_rocrate_provenance(
+            nodes, EDGES[:1], [RECORDS[0]], {"policy": "LATENCY_FIRST"}, workflow_name="Fusion"
+        )
+        graph = by_id(crate)
+        active = "http://schema.org/ActiveActionStatus"
+
+        self.assertEqual(graph["#run"]["actionStatus"], active)
+        self.assertNotIn("endTime", graph["#run"])
+        self.assertEqual(graph["#organize"]["actionStatus"], active)
+        self.assertNotIn("endTime", graph["#organize"])
+
+    def test_blocked_pending_node_does_not_keep_failed_run_active(self):
+        nodes = [dict(NODES[0], status="FAILED"), dict(NODES[1], status="PENDING")]
+        failed_record = _record(NODES[0], "FAILED", "2026-12-01T10:00:01+00:00")
+        crate = build_rocrate_provenance(
+            nodes, EDGES[:1], [failed_record], {"policy": "LATENCY_FIRST"}, workflow_name="Fusion"
+        )
+        graph = by_id(crate)
+
+        self.assertEqual(graph["#run"]["actionStatus"], "http://schema.org/FailedActionStatus")
+        self.assertEqual(graph["#run"]["endTime"], "2026-12-01T10:00:01+00:00")
+        self.assertEqual(graph["#organize"]["actionStatus"], "http://schema.org/FailedActionStatus")
+        self.assertEqual(graph["#organize"]["endTime"], "2026-12-01T10:00:01+00:00")
+
+    def test_any_join_pending_node_with_active_branch_keeps_run_active(self):
+        nodes = [
+            dict(NODES[0], status="FAILED"),
+            dict(NODES[1], status="COMPLETED"),
+            dict(NODES[2], status="PENDING", join_mode="ANY"),
+        ]
+        edges = [
+            {"id": 1, "label": "E1", "status": "IDLE", "sources": [0], "destinations": [2]},
+            {"id": 2, "label": "E2", "status": "ACTIVE", "sources": [1], "destinations": [2]},
+        ]
+        records = [
+            _record(NODES[0], "FAILED", "2026-12-01T10:00:01+00:00"),
+            _record(NODES[1], "COMPLETED", "2026-12-01T10:00:02+00:00"),
+        ]
+        crate = build_rocrate_provenance(nodes, edges, records, {"policy": "LATENCY_FIRST"}, workflow_name="Fusion")
+        graph = by_id(crate)
+
+        self.assertEqual(graph["#run"]["actionStatus"], "http://schema.org/ActiveActionStatus")
+        self.assertNotIn("endTime", graph["#run"])
+        self.assertEqual(graph["#organize"]["actionStatus"], "http://schema.org/ActiveActionStatus")
+        self.assertNotIn("endTime", graph["#organize"])
+
     def test_get_provenance_neo4j_uses_live_running_node_status(self):
         nodes = [dict(NODES[0], status="COMPLETED"), dict(NODES[1], status="RUNNING")]
         policy_result = MagicMock()

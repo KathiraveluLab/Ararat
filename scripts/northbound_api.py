@@ -478,6 +478,40 @@ def _count(n, noun):
     return f"{n} {noun}" + ("" if n == 1 else "s")
 
 
+def _edge_is_active(edge, node_status):
+    status = str(edge.get("status") or "").upper()
+    if status:
+        return status == "ACTIVE"
+    sources = edge.get("sources")
+    if sources is None:
+        sources = [edge["source"]] if "source" in edge else []
+    return bool(sources) and all(node_status.get(src) == "COMPLETED" for src in sources)
+
+
+def _has_active_work(nodes, edges):
+    """Returns True if any node is RUNNING or is PENDING and ready to be claimed."""
+    node_status = {n.get("id"): str(n.get("status") or "").upper() for n in nodes}
+    if any(status == "RUNNING" for status in node_status.values()):
+        return True
+    incoming_by_node = {}
+    for edge in edges:
+        for dst in edge.get("destinations") or []:
+            incoming_by_node.setdefault(dst, []).append(edge)
+    for node in nodes:
+        if str(node.get("status") or "").upper() != "PENDING":
+            continue
+        incoming = incoming_by_node.get(node.get("id"), [])
+        if not incoming:
+            return True
+        join_mode = str(node.get("join_mode") or "ALL").upper()
+        if join_mode == "ANY":
+            if any(_edge_is_active(edge, node_status) for edge in incoming):
+                return True
+        elif all(_edge_is_active(edge, node_status) for edge in incoming):
+            return True
+    return False
+
+
 def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="Ararat Workflow", workflow_sha256=""):
     """
     Builds an RO-Crate 1.1 JSON-LD document for an Ararat workflow.
@@ -565,9 +599,8 @@ def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="
     run_entities = []
     if records:
         # A completed execution record is not proof that the whole workflow has finished.
-        # The live node state is authoritative while any service node is still running.
-        is_running = any(str(node.get("status") or "").upper() == "RUNNING" for node in nodes)
-        if is_running:
+        # Keep the run active while any node is RUNNING or PENDING and ready for a worker.
+        if _has_active_work(nodes, edges):
             run_status = active
             run_end = None
         else:
@@ -658,11 +691,12 @@ def get_provenance_neo4j(driver):
     t0 = time.perf_counter_ns()
     with driver.session() as session:
         nodes = [dict(r) for r in session.run(
-            "MATCH (n:ServiceNode) RETURN n.id AS id, n.name AS name, n.platform AS platform, n.image AS image, n.status AS status ORDER BY n.id"
+            "MATCH (n:ServiceNode) RETURN n.id AS id, n.name AS name, n.platform AS platform, "
+            "n.image AS image, n.status AS status, coalesce(n.join_mode, 'ALL') AS join_mode ORDER BY n.id"
         )]
         edges = [dict(r) for r in session.run(
             "MATCH (s:ServiceNode)-[:OUTFLOW]->(e:Hyperedge)-[:INFLOW]->(d:ServiceNode) "
-            "RETURN e.id AS id, e.label AS label, e.is_blocking AS is_blocking, "
+            "RETURN e.id AS id, e.label AS label, e.status AS status, e.is_blocking AS is_blocking, "
             "collect(DISTINCT s.id) AS sources, min(s.id) AS source, "
             "collect(DISTINCT d.id) AS destinations ORDER BY e.id"
         )]
