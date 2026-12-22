@@ -8,10 +8,11 @@ import glob
 import os
 import sys
 import unittest
+from unittest.mock import MagicMock
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from scripts.northbound_api import build_rocrate_provenance  # noqa: E402
+from scripts.northbound_api import build_rocrate_provenance, get_provenance_neo4j  # noqa: E402
 
 try:
     import yaml  # noqa: F401
@@ -261,6 +262,55 @@ class TestRunProvenance(unittest.TestCase):
         self.assertEqual(ref_ids(organize[0]["object"]), [c["@id"] for c in self.of_type("ControlAction")])
         run = self.graph[organize[0]["result"]["@id"]]
         self.assertEqual(run["instrument"], {"@id": "#workflow-ararat"})
+
+    def test_running_node_keeps_aggregate_run_active(self):
+        nodes = [dict(NODES[0], status="COMPLETED"), dict(NODES[1], status="RUNNING")]
+        crate = build_rocrate_provenance(
+            nodes, EDGES[:1], [RECORDS[0]], {"policy": "LATENCY_FIRST"}, workflow_name="Fusion"
+        )
+        graph = by_id(crate)
+        active = "http://schema.org/ActiveActionStatus"
+        completed = "http://schema.org/CompletedActionStatus"
+
+        self.assertEqual(graph["#run"]["actionStatus"], active)
+        self.assertNotIn("endTime", graph["#run"])
+        self.assertEqual(graph["#organize"]["actionStatus"], active)
+        self.assertNotIn("endTime", graph["#organize"])
+        # The finished node action still describes its own completion.
+        self.assertEqual(graph["#exec-0-0"]["actionStatus"], completed)
+        self.assertIn("endTime", graph["#exec-0-0"])
+
+    def test_running_node_takes_precedence_over_prior_failure(self):
+        nodes = [dict(NODES[0], status="FAILED"), dict(NODES[1], status="RUNNING")]
+        failed_record = _record(NODES[0], "FAILED", "2026-12-01T10:00:01+00:00")
+        crate = build_rocrate_provenance(
+            nodes, EDGES[:1], [failed_record], {"policy": "LATENCY_FIRST"}, workflow_name="Fusion"
+        )
+        graph = by_id(crate)
+
+        self.assertEqual(graph["#run"]["actionStatus"], "http://schema.org/ActiveActionStatus")
+        self.assertNotIn("endTime", graph["#run"])
+        self.assertEqual(graph["#organize"]["actionStatus"], "http://schema.org/ActiveActionStatus")
+        self.assertNotIn("endTime", graph["#organize"])
+        self.assertEqual(graph["#exec-0-0"]["actionStatus"], "http://schema.org/FailedActionStatus")
+        self.assertIn("endTime", graph["#exec-0-0"])
+
+    def test_get_provenance_neo4j_uses_live_running_node_status(self):
+        nodes = [dict(NODES[0], status="COMPLETED"), dict(NODES[1], status="RUNNING")]
+        policy_result = MagicMock()
+        policy_result.single.return_value = {"policy": "LATENCY_FIRST"}
+
+        driver = MagicMock()
+        session = driver.session.return_value.__enter__.return_value
+        session.run.side_effect = [nodes, EDGES[:1], [RECORDS[0]], policy_result]
+
+        crate = get_provenance_neo4j(driver)
+        graph = by_id(crate)
+
+        self.assertEqual(graph["#run"]["actionStatus"], "http://schema.org/ActiveActionStatus")
+        self.assertNotIn("endTime", graph["#run"])
+        self.assertEqual(graph["#organize"]["actionStatus"], "http://schema.org/ActiveActionStatus")
+        self.assertNotIn("endTime", graph["#organize"])
 
     def test_failed_execution_fails_the_run(self):
         records = RECORDS + [_record(NODES[1], "FAILED", "2026-12-01T10:00:04+00:00")]
