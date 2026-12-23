@@ -783,6 +783,45 @@ class TestNorthboundBearerAuth(_NorthboundServer):
             with self.subTest(path=path):
                 self.assertEqual(self._request(path)[0], 200)
 
+    def test_wrong_token_with_non_ascii_characters_gets_401(self):
+        # The comparison raised TypeError on non-ASCII text, and the client got no reply.
+        for name, wire in (("latin-1", "café"), ("utf-8", _utf8_on_the_wire("café")), ("utf-8", _utf8_on_the_wire("日本語"))):
+            with self.subTest(encoding=name, token=wire):
+                code, body = self._request("/policy", {"policy": "CARBON_AWARE"},
+                                           headers={"Authorization": "Bearer " + wire})
+                self.assertEqual(code, 401)
+                self.assertIn("Unauthorized", body["error"])
+        self.assertEqual(self.driver.writes, [])
+
+
+def _utf8_on_the_wire(token):
+    """urllib writes header values as latin-1, so this makes it send the token's UTF-8 bytes."""
+    return token.encode("utf-8").decode("latin-1")
+
+
+class TestNorthboundNonAsciiToken(_NorthboundServer):
+    # Ends in "à" (UTF-8 bytes C3 A0): str.strip() would remove the A0 byte as a no-break space.
+    api_token = "pässwordà"
+
+    def _post(self, auth):
+        return self._request("/policy", {"policy": "CARBON_AWARE"}, headers={"Authorization": auth} if auth else None)
+
+    def test_correct_token_is_accepted_in_either_encoding(self):
+        # With a non-ASCII server token, every request that sent a token got no reply, even the correct one.
+        for name, wire in (("utf-8", _utf8_on_the_wire(self.api_token)), ("latin-1", self.api_token)):
+            with self.subTest(encoding=name):
+                self.assertEqual(self._post("Bearer " + wire)[0], 200)
+                self.assertNotEqual(self.driver.writes, [])
+                self.driver.writes = []
+
+    def test_wrong_or_missing_token_gets_401(self):
+        for auth in (None, "Bearer wrong", "Bearer passworda", "Bearer pässword", "Bearer " + _utf8_on_the_wire("pässword")):
+            with self.subTest(auth=auth):
+                code, body = self._post(auth)
+                self.assertEqual(code, 401)
+                self.assertIn("Unauthorized", body["error"])
+        self.assertEqual(self.driver.writes, [])
+
 
 class TestDomainScriptsAndJsonPipeline(unittest.TestCase):
     def test_bayesian_optimizer_math(self):
@@ -894,6 +933,19 @@ class TestNorthboundAndBandwidth(unittest.TestCase):
         self.assertFalse(check_bearer_auth({"Authorization": "Basic abc"}, "secret-token"))
         self.assertFalse(check_bearer_auth({"Authorization": "Bearer wrong"}, "secret-token"))
         self.assertTrue(check_bearer_auth({"Authorization": "Bearer secret-token"}, "secret-token"))
+
+    def test_bearer_token_auth_with_non_ascii_tokens(self):
+        from scripts.northbound_api import check_bearer_auth
+        # A token outside latin-1 can only arrive as UTF-8 bytes, which http.server decodes as latin-1.
+        token = "日本語"
+        on_the_wire = token.encode("utf-8").decode("latin-1")
+        self.assertTrue(check_bearer_auth({"Authorization": "Bearer " + on_the_wire}, token))
+        self.assertTrue(check_bearer_auth({"Authorization": "Bearer " + token}, token))
+        for wrong in ("???", "日本", "wrong", on_the_wire + "x"):
+            with self.subTest(wrong=wrong):
+                self.assertFalse(check_bearer_auth({"Authorization": "Bearer " + wrong}, token))
+        # ASCII whitespace around the token is still ignored, as before.
+        self.assertTrue(check_bearer_auth({"Authorization": "Bearer  secret-token \t"}, "secret-token"))
 
     def test_rocrate_provenance_structure(self):
         from scripts.northbound_api import build_rocrate_provenance
