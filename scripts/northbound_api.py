@@ -102,8 +102,22 @@ def check_bearer_auth(headers, api_token):
     auth = headers.get("Authorization", "")
     if not auth.startswith("Bearer "):
         return False
-    provided = auth[len("Bearer "):].strip()
-    return hmac.compare_digest(provided, api_token)
+    # Strip ASCII whitespace only: str.strip() also removes \xa0 and \x85, which can end a UTF-8 token.
+    provided = auth[len("Bearer "):].strip(" \t\r\n")
+    # hmac.compare_digest raises TypeError on str values with non-ASCII characters, so compare bytes.
+    # http.server decodes header bytes as latin-1, so encoding back gives the bytes the client sent.
+    try:
+        sent = provided.encode("latin-1")
+    except UnicodeEncodeError:
+        sent = provided.encode("utf-8", "surrogateescape")
+    # Clients send a non-ASCII token as UTF-8 (curl) or as latin-1 (Python's http.client).
+    expected = [api_token.encode("utf-8", "surrogateescape")]
+    try:
+        expected.append(api_token.encode("latin-1"))
+    except UnicodeEncodeError:
+        pass
+    matches = [hmac.compare_digest(sent, candidate) for candidate in expected]
+    return any(matches)
 
 
 VALID_POLICIES = (
