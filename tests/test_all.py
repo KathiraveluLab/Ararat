@@ -690,6 +690,37 @@ class TestNorthboundEndpoints(_NorthboundServer):
         self.assertIn("integer 'id'", body["error"])
         self.assertEqual(self.driver.writes, [])
 
+    def test_post_hotswap_rejects_ids_outside_the_signed_64_bit_range(self):
+        # Neo4j's driver raised OverflowError on these, and the client got no reply.
+        edge = {"id": 1, "label": "E", "source": 0, "destinations": [1]}
+        for bad_id in (2 ** 63, -(2 ** 63) - 1, 10 ** 30):
+            with self.subTest(id=bad_id):
+                code, body = self._request("/hotswap", {"edges": [edge, dict(edge, id=bad_id)]})
+                self.assertEqual(code, 400)
+                self.assertIn("index 1", body["error"])
+                self.assertIn("signed 64-bit integer", body["error"])
+                self.assertEqual(self.driver.writes, [])
+        for good_id in (2 ** 63 - 1, -(2 ** 63)):
+            with self.subTest(id=good_id):
+                self.assertEqual(self._request("/hotswap", {"edges": [dict(edge, id=good_id)]})[0], 200)
+                self.assertIn(good_id, self._created_edges())
+
+    def test_post_hotswap_rejects_repeated_sources_or_destinations(self):
+        # [0, 0] was accepted and created two relationships between the same node and hyperedge.
+        edge = {"id": 1, "label": "E", "source": 0, "destinations": [1]}
+        for field, value, repeated in (("sources", [0, 0], 0), ("destinations", [1, 1], 1),
+                                       ("sources", [0, 1, 0], 0), ("destinations", [0, 1, 1], 1)):
+            with self.subTest(field=field, value=value):
+                bad = dict({"id": 2, "label": "E", "sources": [0], "destinations": [1]}, **{field: value})
+                code, body = self._request("/hotswap", {"edges": [edge, bad]})
+                self.assertEqual(code, 400)
+                self.assertIn("index 1", body["error"])
+                self.assertIn(f"'{field}' contains duplicate node ID: {repeated}", body["error"])
+                self.assertEqual(self.driver.writes, [])
+        # The same node may still be both a source and a destination (a self-loop).
+        loop = {"id": 3, "label": "SELF", "sources": [0, 1], "destinations": [1, 0]}
+        self.assertEqual(self._request("/hotswap", {"edges": [loop]})[0], 200)
+
     def test_post_hotswap_rejects_non_string_labels_before_writing(self):
         edge = {"id": 1, "label": "E", "source": 0, "destinations": [1]}
         for label in (None, True, False, 0, 2.5, [], {"text": "E"}):

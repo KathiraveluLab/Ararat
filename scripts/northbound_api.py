@@ -200,6 +200,9 @@ def set_policy_neo4j(driver, policy, weights=None):
     return params
 
 
+INT64_MIN, INT64_MAX = -(2 ** 63), 2 ** 63 - 1
+
+
 def validate_hotswap_payload(payload, valid_node_ids=None):
     """
     Validates a Northbound POST /hotswap JSON payload.
@@ -226,6 +229,9 @@ def validate_hotswap_payload(payload, valid_node_ids=None):
             return False, f"Edge at index {idx} must provide integer 'source' or non-empty list 'sources'."
         if not isinstance(edge["id"], int) or isinstance(edge["id"], bool):
             return False, f"Edge at index {idx} must have integer 'id'."
+        # Neo4j stores 64-bit integers; the driver raises OverflowError on anything larger.
+        if not INT64_MIN <= edge["id"] <= INT64_MAX:
+            return False, f"Edge at index {idx} field 'id' must be a signed 64-bit integer."
         if has_sources:
             srcs = edge["sources"]
             if not isinstance(srcs, list) or len(srcs) == 0 or not all(isinstance(s, int) and not isinstance(s, bool) for s in srcs):
@@ -247,6 +253,13 @@ def validate_hotswap_payload(payload, valid_node_ids=None):
         dests = edge["destinations"]
         if not isinstance(dests, list) or len(dests) == 0 or not all(isinstance(d, int) and not isinstance(d, bool) for d in dests):
             return False, f"Edge at index {idx} must have a non-empty list of integer 'destinations'."
+        # The YAML loader rejects repeated endpoints too; here they would create duplicate relationships.
+        for field, ids in (("sources", srcs), ("destinations", dests)):
+            seen_nodes = set()
+            for node_id in ids:
+                if node_id in seen_nodes:
+                    return False, f"Edge at index {idx} field '{field}' contains duplicate node ID: {node_id}."
+                seen_nodes.add(node_id)
         if valid_set is not None:
             for s in srcs:
                 if s not in valid_set:
