@@ -668,6 +668,14 @@ class TestNorthboundEndpoints(_NorthboundServer):
         self.assertEqual((created[1]["is_blocking"], created[1]["is_feedback"]), (True, False))
         self.assertEqual((created[2]["is_blocking"], created[2]["is_feedback"]), (False, True))
 
+    def test_post_hotswap_empty_list_removes_all_edges(self):
+        code, body = self._request("/hotswap", {"edges": []})
+        self.assertEqual(code, 200)
+        self.assertEqual((body["status"], body["hyperedges"]), ("swapped", 0))
+        self.assertTrue(self.driver.committed)
+        self.assertIn(("MATCH (e:Hyperedge) DETACH DELETE e", {}), self.driver.writes)
+        self.assertEqual(self._created_edges(), {})
+
     def test_post_hotswap_validates_is_blocking(self):
         # "false" was stored as a blocking edge, because bool("false") is True.
         edge = {"id": 1, "label": "E", "source": 0, "destinations": [1]}
@@ -722,7 +730,9 @@ class TestNorthboundEndpoints(_NorthboundServer):
         edge = {"id": 1, "label": "E", "source": 0, "destinations": [1]}
         for payload in (
             [edge],
-            {"edges": []},
+            {},
+            {"edges": None},
+            {"edges": {}},
             {"edges": "E"},
             {"edges": [dict(edge, id="1")]},
             {"edges": [{k: v for k, v in edge.items() if k != "destinations"}]},
@@ -739,6 +749,7 @@ class TestNorthboundEndpoints(_NorthboundServer):
                 self.assertEqual(code, 400)
                 self.assertIn("error", body)
         self.assertEqual(self.driver.writes, [])
+        self.assertFalse(self.driver.committed)
 
     def test_post_rejects_invalid_content_length(self):
         # A negative length made the server read until the client hung up, blocking every other request.

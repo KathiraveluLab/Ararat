@@ -208,8 +208,8 @@ def validate_hotswap_payload(payload, valid_node_ids=None):
     if not isinstance(payload, dict) or "edges" not in payload:
         return False, "Payload must be a JSON object containing an 'edges' list."
     edges = payload["edges"]
-    if not isinstance(edges, list) or len(edges) == 0:
-        return False, "'edges' must be a non-empty list."
+    if not isinstance(edges, list):
+        return False, "'edges' must be a list."
     valid_set = set(valid_node_ids) if valid_node_ids is not None else None
     seen_ids = set()
     for idx, edge in enumerate(edges):

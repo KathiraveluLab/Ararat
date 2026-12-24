@@ -204,6 +204,38 @@ class TestLiveHotSwap(unittest.TestCase):
         self.assertEqual(self.edge_states(), {11: ("ACTIVE", "CONFIRMED"), 12: ("IDLE", "NONE")})
         self.assertIn("CLAIM 2", self.mojo("claim"))
 
+    def test_worker_can_finish_while_the_last_edge_is_removed(self):
+        self.seed(["COMPLETED", "RUNNING", "PENDING"], [self.edge(10, [1], 2)])
+        with self.driver.session() as session:
+            session.run(
+                "MATCH (n:ServiceNode {id: 1}) SET n.claimed_by = 'test-worker', "
+                "n.claim_token = 'live-test-claim', n.claim_expires_ms = timestamp() + 60000"
+            ).consume()
+
+        self.swap_with_blocked_worker([], "complete", "_lease_lock")
+
+        self.assertEqual(self.edge_states(), {})
+        with self.driver.session() as session:
+            records = session.run(
+                "MATCH (n:ServiceNode {id: 1})-[:EXECUTED]->(r:ExecutionRecord) "
+                "RETURN n.status AS node_status, r.status AS record_status"
+            ).data()
+        self.assertEqual(records, [{"node_status": "COMPLETED", "record_status": "COMPLETED"}])
+        self.assertIn("CLAIM 2", self.mojo("claim"))
+
+    def test_removing_last_edge_makes_waiting_node_claimable(self):
+        for mode in ("ALL", "ANY"):
+            with self.subTest(mode=mode):
+                self.seed(["RUNNING", "PENDING"], [self.edge(10, [0], 1)])
+                with self.driver.session() as session:
+                    session.run("MATCH (n:ServiceNode {id: 1}) SET n.join_mode = $mode", mode=mode).consume()
+                self.assertIn("CLAIM none", self.mojo("claim"))
+
+                self.swap("python", [])
+
+                self.assertEqual(self.edge_states(), {})
+                self.assertIn("CLAIM 1", self.mojo("claim"))
+
     def test_claim_rechecks_readiness_after_reroute(self):
         self.seed(["COMPLETED", "RUNNING", "PENDING"], [self.edge(10, [0], 2)])
         output = self.swap_with_blocked_worker([self.edge(11, [1], 2)], "claim", "_claim_lock")
