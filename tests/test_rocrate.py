@@ -8,10 +8,11 @@ import glob
 import os
 import sys
 import unittest
+from unittest.mock import MagicMock
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from scripts.northbound_api import build_rocrate_provenance  # noqa: E402
+from scripts.northbound_api import build_rocrate_provenance, get_provenance_neo4j  # noqa: E402
 
 try:
     import yaml  # noqa: F401
@@ -206,6 +207,33 @@ class TestRunProvenance(unittest.TestCase):
         self.assertEqual(runs[0]["actionStatus"], "http://schema.org/CompletedActionStatus")
         self.assertEqual(runs[0]["endTime"], "2026-12-01T10:00:03+00:00")
         self.assertIn(runs[0]["@id"], ref_ids(self.graph["./"]["mentions"]))
+
+    def test_active_run_keeps_recorded_node_end_time(self):
+        crate = build_rocrate_provenance(
+            NODES, EDGES, RECORDS[:1], {"policy": "LATENCY_FIRST"}, run_is_active=True,
+        )
+        graph = by_id(crate)
+        for action in ("#run", "#organize"):
+            self.assertEqual(graph[action]["actionStatus"], "http://schema.org/ActiveActionStatus")
+            self.assertNotIn("endTime", graph[action])
+        self.assertEqual(graph["#exec-0-0"]["actionStatus"], "http://schema.org/CompletedActionStatus")
+        self.assertEqual(graph["#exec-0-0"]["endTime"], RECORDS[0]["timestamp_utc"])
+
+    def test_live_export_keeps_run_active_between_task_claims(self):
+        nodes = [
+            dict(NODES[0], status="COMPLETED", has_active_work=False),
+            dict(NODES[1], status="PENDING", has_active_work=True),
+        ]
+        driver = MagicMock()
+        session = driver.session.return_value.__enter__.return_value
+        policy = MagicMock()
+        policy.single.return_value = None
+        session.run.side_effect = [nodes, EDGES[:1], RECORDS[:1], policy]
+
+        graph = by_id(get_provenance_neo4j(driver))
+
+        self.assertEqual(graph["#run"]["actionStatus"], "http://schema.org/ActiveActionStatus")
+        self.assertNotIn("endTime", graph["#run"])
 
     def test_each_execution_is_an_action_of_its_node(self):
         # Process Run Crate: the action's instrument is the tool that ran, not the whole workflow.
