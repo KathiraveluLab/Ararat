@@ -478,7 +478,9 @@ def _count(n, noun):
     return f"{n} {noun}" + ("" if n == 1 else "s")
 
 
-def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="Ararat Workflow", workflow_sha256=""):
+def build_rocrate_provenance(
+    nodes, edges, records, policy_info, workflow_name="Ararat Workflow", workflow_sha256="", *, run_is_active=False,
+):
     """
     Builds an RO-Crate 1.1 JSON-LD document for an Ararat workflow.
 
@@ -563,16 +565,20 @@ def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="
     ]
     run_entities = []
     if records:
-        run_status = failed if any(e["actionStatus"] == failed for e in executions) else completed
-        run_end = max(e["endTime"] for e in executions)
+        if run_is_active:
+            run_status = "http://schema.org/ActiveActionStatus"
+            run_timing = {}
+        else:
+            run_status = failed if any(e["actionStatus"] == failed for e in executions) else completed
+            run_timing = {"endTime": max(e["endTime"] for e in executions)}
         run_entities = [
             {
                 "@id": "#run",
                 "@type": "CreateAction",
                 "name": f"Run of {workflow_name}",
                 "instrument": {"@id": wf_id},
-                "endTime": run_end,
                 "actionStatus": run_status,
+                **run_timing,
             },
             ARARAT_ENGINE,
             {
@@ -582,8 +588,8 @@ def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="
                 "instrument": {"@id": ARARAT_ENGINE["@id"]},
                 "object": [{"@id": c["@id"]} for c in controls],
                 "result": {"@id": "#run"},
-                "endTime": run_end,
                 "actionStatus": run_status,
+                **run_timing,
             },
         ]
 
@@ -647,10 +653,27 @@ def get_provenance_neo4j(driver):
     a Workflow Run RO-Crate JSON-LD provenance bundle alongside query latency.
     """
     t0 = time.perf_counter_ns()
+    nodes = []
+    run_is_active = False
     with driver.session() as session:
-        nodes = [dict(r) for r in session.run(
-            "MATCH (n:ServiceNode) RETURN n.id AS id, n.name AS name, n.platform AS platform, n.image AS image, n.status AS status ORDER BY n.id"
-        )]
+        # A PENDING node can be ready between claims. Match the scheduler's ALL and ANY rules.
+        node_rows = session.run(
+            "MATCH (n:ServiceNode) "
+            "RETURN n.id AS id, n.name AS name, n.platform AS platform, n.image AS image, n.status AS status, "
+            "       (n.status = 'RUNNING' OR (n.status = 'PENDING' AND ("
+            "         (coalesce(n.join_mode, 'ALL') = 'ALL' "
+            "          AND NOT EXISTS { MATCH (n)<-[:INFLOW]-(:Hyperedge {status: 'IDLE'}) }) "
+            "         OR (n.join_mode = 'ANY' AND ("
+            "           NOT EXISTS { MATCH (n)<-[:INFLOW]-(:Hyperedge) } "
+            "           OR EXISTS { MATCH (n)<-[:INFLOW]-(:Hyperedge {status: 'ACTIVE'}) }"
+            "         ))"
+            "       ))) AS has_active_work ORDER BY n.id"
+        )
+        for row in node_rows:
+            node = dict(row)
+            if node.pop("has_active_work", False):
+                run_is_active = True
+            nodes.append(node)
         edges = [dict(r) for r in session.run(
             "MATCH (s:ServiceNode)-[:OUTFLOW]->(e:Hyperedge)-[:INFLOW]->(d:ServiceNode) "
             "RETURN e.id AS id, e.label AS label, e.is_blocking AS is_blocking, "
@@ -669,7 +692,7 @@ def get_provenance_neo4j(driver):
         ).single()
     latency_ms = round((time.perf_counter_ns() - t0) / 1e6, 3)
     pol_info = dict(pol_rec) if pol_rec is not None else {"policy": "LATENCY_FIRST"}
-    crate = build_rocrate_provenance(nodes, edges, records, pol_info)
+    crate = build_rocrate_provenance(nodes, edges, records, pol_info, run_is_active=run_is_active)
     crate["ararat:exportLatencyMs"] = latency_ms
     return crate
 
