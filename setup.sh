@@ -53,7 +53,11 @@ fi
 echo ""
 info "Verifying installation..."
 pixi run mojo --version
-ok "Ararat environment is ready. Run the simulation with:"
+ok "Ararat environment is ready. Run a workflow with:"
 echo ""
-echo "    pixi run mojo main.mojo"
+echo "    pixi run mojo main.mojo workflows/multisource_fusion.yaml --iterations 5"
+echo ""
+echo "Or run the research use-case suite with:"
+echo ""
+echo "    pixi run mojo run_use_cases.mojo"
 echo ""
