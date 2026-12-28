@@ -322,5 +322,54 @@ class TestRunProvenance(unittest.TestCase):
             self.assertNotIn("error", action)
 
 
+class FakeResult(list):
+    def single(self):
+        return self[0] if self else None
+
+
+class FakeDriver:
+    """Stands in for the Neo4j driver and its session, holding only service nodes."""
+
+    def __init__(self, nodes):
+        self.nodes = nodes
+
+    def session(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def run(self, query):
+        if not query.startswith("MATCH (n:ServiceNode)"):
+            return FakeResult()
+        # Like Neo4j, return only the fields the query asks for.
+        return FakeResult({k: v for k, v in n.items() if f" AS {k}" in query} for n in self.nodes)
+
+
+class TestWorkflowDigest(unittest.TestCase):
+    """The workflow's sha256 identifies its definition, not how far a run has got."""
+
+    def digest(self, nodes):
+        crate = build_rocrate_provenance(nodes, EDGES, [], {"policy": "LATENCY_FIRST"})
+        return by_id(crate)["#workflow-ararat"]["sha256"]
+
+    def test_digest_ignores_node_status(self):
+        pending = [dict(n, status="PENDING") for n in NODES]
+        completed = [dict(n, status="COMPLETED") for n in NODES]
+        self.assertEqual(self.digest(pending), self.digest(completed))
+
+    def test_live_digest_covers_join_mode(self):
+        # Goes through the live export, so it also checks that the query reads join_mode.
+        digests = []
+        for join_mode in ("ALL", "ANY"):
+            crate = get_provenance_neo4j(FakeDriver([dict(n, join_mode=join_mode) for n in NODES]))
+            self.assertEqual(by_id(crate)["#workflow-ararat"]["ararat:nodeCount"], len(NODES))
+            digests.append(by_id(crate)["#workflow-ararat"]["sha256"])
+        self.assertNotEqual(*digests)
+
+
 if __name__ == "__main__":
     unittest.main()
