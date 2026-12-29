@@ -4,4 +4,4 @@ WORKDIR /home/appuser
 COPY plant_model.py .
 RUN chown -R appuser:appuser /home/appuser
 USER appuser
-CMD ["python3", "/home/appuser/plant_model.py"]
+ENTRYPOINT ["python3", "/home/appuser/plant_model.py"]
