@@ -10,7 +10,10 @@ def claim_parameters(node_id: Int, token: String) raises -> PythonObject:
 
 
 def lock_claim(tx: PythonObject, node_id: Int, token: String, expired: Bool) raises -> PythonObject:
-    """Take the write lock before comparing the token and deadline."""
+    """
+    Take the write lock before comparing the token and deadline. A claim that has not expired
+    is locked to save its result, so its token is kept with that result (see result_was_saved).
+    """
     var parameters = claim_parameters(node_id, token)
     parameters["expired"] = expired
     var query = (
@@ -18,10 +21,32 @@ def lock_claim(tx: PythonObject, node_id: Int, token: String, expired: Bool) rai
         "SET n._lease_lock = true REMOVE n._lease_lock "
         "WITH n WHERE n.status = 'RUNNING' AND n.claim_token = $claim_token "
         "AND (n.claim_expires_ms <= datetime.realtime().epochMillis) = $expired "
+        "FOREACH (_ IN CASE WHEN $expired THEN [] ELSE [1] END | SET n.saved_token = $claim_token) "
         "RETURN n.claimed_by AS worker, "
         "coalesce(n.retry_on_worker_loss, false) AND coalesce(n.crash_replays, 0) = 0 AS can_replay"
     )
     return tx.run(query, parameters).single()
+
+
+def result_was_saved(session: PythonObject, node_id: Int, token: String) raises -> Bool:
+    """Whether the result of this attempt is in the graph. Answers that when the reply to a commit was lost."""
+    return session.run(
+        "MATCH (n:ServiceNode {id: $node_id}) WHERE n.saved_token = $claim_token RETURN n.id AS id",
+        claim_parameters(node_id, token),
+    ).single() is not None
+
+
+def find_live_claim(session: PythonObject, token: String) raises -> PythonObject:
+    """The node held by this token, or None. Answers whether a claim was made when its reply was lost."""
+    var parameters = Python.dict()
+    parameters["claim_token"] = token
+    return session.run(
+        "MATCH (n:ServiceNode {status: 'RUNNING', claim_token: $claim_token}) "
+        "WHERE n.claim_expires_ms > datetime.realtime().epochMillis "
+        "RETURN n.id AS id, n.name AS name, n.platform AS platform, n.image AS image, "
+        "n.claim_token AS claim_token",
+        parameters,
+    ).single()
 
 
 struct WorkerLease(LaunchMonitor):

@@ -1,7 +1,8 @@
 from std.python import Python, PythonObject
 from std.collections import Dict, List
-from src.infra.launcher import ServiceLauncher, output_summary
-from src.controller.worker_lease import WorkerLease, lock_claim
+from src.infra.launcher import ServiceLauncher, is_claim_lost, output_summary
+from src.controller.database_wait import wait_for_database
+from src.controller.worker_lease import WorkerLease, find_live_claim, lock_claim, result_was_saved
 from src.infra.parser import WorkflowParser
 from src.core.workflow_node import WorkflowNode
 from src.core.hyperedge import Hyperedge
@@ -172,6 +173,15 @@ def detect_feedback_edges(edges: List[Hyperedge]) raises -> List[Int]:
     return feedback_ids^
 
 
+def _new_token() raises -> String:
+    return String(Python.import_module("uuid").uuid4())
+
+
+# A worker gives up after this many passes, or attempts to save one result, that fail in a row
+# while the database can be reached. Then the problem is not the connection.
+comptime MAX_DATABASE_ERRORS = 3
+
+
 struct Neo4jOrchestrator:
     """
     Stateless, database-driven orchestrator for Ararat.
@@ -182,11 +192,23 @@ struct Neo4jOrchestrator:
     var launcher: ServiceLauncher
     var lease_ms: Int
     var idle_message: String  # What the last pass without a ready node printed.
+    var reconnect_ms: Int     # How long a worker waits for a database that went away.
+    var interruptions: Int    # Attempts and passes given up without an outcome so far.
+    var failed_passes: Int    # Passes in a row that ended with a database error.
+    var claiming_token: String  # Set while it is not known whether a claim was made.
 
-    def __init__(out self, uri: String, auth_user: String, auth_pass: String, lease_ms: Int = 30_000) raises:
+    def __init__(
+        out self, uri: String, auth_user: String, auth_pass: String, lease_ms: Int = 30_000, reconnect_ms: Int = 60_000
+    ) raises:
         """
         Initializes the connection to the Neo4j instance.
         """
+        if reconnect_ms < 0:
+            raise Error("The time to wait for the database cannot be negative")
+        self.reconnect_ms = reconnect_ms
+        self.interruptions = 0
+        self.failed_passes = 0
+        self.claiming_token = ""
         if lease_ms < 300 or lease_ms > 86_400_000:
             raise Error("Worker lease must be between 300 and 86400000 milliseconds")
         self.lease_ms = lease_ms
@@ -568,13 +590,15 @@ struct Neo4jOrchestrator:
         worker_id: String = "worker-0",
         worker_slot: Int = 0,
         window: Int = 16,
+        token: String = "",
     ) raises -> PythonObject:
         """
         Atomically claims a PENDING ServiceNode using a Contention-Spread Lock-Recheck
         Cypher query. Collecting up to `window` ready candidates and indexing by
         `worker_slot % sz` prevents head-of-line collisions across concurrent workers,
         while the post-lock recheck accounts for other claims and concurrent hot-swaps.
-        Each attempt receives a fresh token and an expiration from Neo4j's clock.
+        Each claim receives a fresh token and an expiration from Neo4j's clock. A caller that
+        passes its own token can still find the claim if the reply does not arrive.
         """
         var builtins = Python.import_module("builtins")
         var ready = self._ready_condition()
@@ -588,7 +612,7 @@ struct Neo4jOrchestrator:
             "WITH n "
             "WHERE n.status = 'PENDING' AND " + ready +
             "SET n.status = 'RUNNING', n.claimed_by = $worker_id, "
-            "n.claim_token = randomUUID(), n.claim_expires_ms = datetime.realtime().epochMillis + $lease_ms "
+            "n.claim_token = $claim_token, n.claim_expires_ms = datetime.realtime().epochMillis + $lease_ms "
             "RETURN n.id AS id, n.name AS name, n.platform AS platform, n.image AS image, "
             "n.claim_token AS claim_token"
         )
@@ -596,6 +620,7 @@ struct Neo4jOrchestrator:
         params["worker_id"] = worker_id
         params["worker_slot"] = worker_slot
         params["window"] = window
+        params["claim_token"] = token if token != "" else _new_token()
         params["lease_ms"] = self.lease_ms
 
         for _attempt in range(3):
@@ -650,6 +675,7 @@ struct Neo4jOrchestrator:
 
     def has_pending_worker_activity(self) raises -> Bool:
         """Tell a polling worker whether a claim can still complete, expire, or be taken."""
+        self.wait_for_database()
         var session = self.driver.session()
         try:
             var record = session.run(
@@ -670,11 +696,86 @@ struct Neo4jOrchestrator:
             session.close()
 
     def run_orchestration_loop(mut self, worker_id: String = "worker-0", worker_slot: Int = 0) raises -> Bool:
-        """Recover expired claims, then execute and finalize at most one ready node."""
+        """
+        Recover expired claims, then execute and finalize at most one ready node. Returns True
+        if the node completed.
+
+        A lost claim ends only that attempt, and a database error only this pass, once the
+        database is back. Both return False and add to `interruptions`. The error is raised if
+        the database stays away for reconnect_ms, or if passes keep failing without that.
+        """
+        try:
+            var completed = self._run_pass(worker_id, worker_slot)
+            self.failed_passes = 0
+            return completed
+        except error:
+            self.interruptions += 1
+            self.failed_passes += 1
+            if self.failed_passes == MAX_DATABASE_ERRORS:
+                raise Error(String(error))
+            print("   [Control Plane] Worker pass failed: " + String(error))
+            self.wait_for_database()
+            return False
+
+    def wait_for_database(self) raises:
+        """Returns once Neo4j answers. Raises an error if that takes longer than reconnect_ms."""
+        wait_for_database(self.driver, self.reconnect_ms)
+
+    def _claim_or_take_up(
+        mut self, session: PythonObject, worker_id: String, worker_slot: Int
+    ) raises -> PythonObject:
+        """
+        Claims a ready node. If the reply to the last claim was lost, first looks whether it was
+        made: nobody else would run that node before the claim expires.
+        """
+        if self.claiming_token != "":
+            var held = find_live_claim(session, self.claiming_token)
+            if held is not None:
+                self.claiming_token = ""
+                return held
+        self.claiming_token = _new_token()
+        var record = self.claim_next_ready_node(session, worker_id, worker_slot, token=self.claiming_token)
+        self.claiming_token = ""
+        return record
+
+    def _give_up(mut self, node_id: Int, name: String, reason: String):
+        """The claim is gone, so another worker decides what happens to the node."""
+        self.interruptions += 1
+        print("   [Control Plane] Gave up Node " + String(node_id) + " :: " + name + ": " + reason)
+
+    def _save_result(
+        self, session: PythonObject, node_id: Int, token: String, succeeded: Bool, output: String
+    ) raises -> Bool:
+        """
+        Saves the output of a finished service, or why it failed. The service is not run again
+        because of a database error: saving is retried while the claim can still be valid.
+        Returns False if the claim is gone and the result was not saved.
+        """
+        var clock = Python.import_module("time")
+        var until = Int(py=clock.monotonic_ns()) + self.lease_ms * 1_000_000
+        var errors = 0
+        while True:
+            try:
+                var saved: Bool
+                if succeeded:
+                    saved = self._mark_node_completed(session, node_id, token, output)
+                else:
+                    saved = self._mark_node_failed(session, node_id, token, output)
+                # An earlier try can have been saved although its reply was lost.
+                return saved or (errors > 0 and result_was_saved(session, node_id, token))
+            except error:
+                errors += 1
+                var left_ms = (until - Int(py=clock.monotonic_ns())) // 1_000_000
+                if errors == MAX_DATABASE_ERRORS or left_ms <= 0:
+                    raise Error(String(error))
+                print("   [Control Plane] Could not save the result of Node " + String(node_id) + ", retrying: " + String(error))
+                wait_for_database(self.driver, min(left_ms, self.reconnect_ms))
+
+    def _run_pass(mut self, worker_id: String, worker_slot: Int) raises -> Bool:
         var session = self.driver.session()
         try:
             _ = self.recover_expired_claims(session)
-            var record = self.claim_next_ready_node(session, worker_id, worker_slot)
+            var record = self._claim_or_take_up(session, worker_id, worker_slot)
             if record is None:
                 var message = self._describe_idle(session)
                 if message != self.idle_message:  # Polling workers get here many times a second.
@@ -691,19 +792,26 @@ struct Neo4jOrchestrator:
             print("   [Control Plane] Claimed Node " + String(node_id) + " :: " + name + " (worker=" + worker_id + ")")
             print("   [Control Plane] Executing on platform: " + platform + " with image: " + image)
 
+            var succeeded = True
             var output = String("COMPLETED_LOCAL")
             if platform != "" and image != "":
                 var lease = WorkerLease(session, node_id, token, self.lease_ms)
-                var result = self.launcher.launch_monitored(platform, image, self.lease_ms, lease)
-                if not result[0]:
-                    _ = self._mark_node_failed(session, node_id, token, result[1])
-                    return False
-                output = result[1].copy()
+                try:
+                    var result = self.launcher.launch_monitored(platform, image, self.lease_ms, lease)
+                    succeeded = result[0]
+                    output = result[1].copy()
+                except error:
+                    if is_claim_lost(String(error)):
+                        self._give_up(node_id, name, String(error))
+                        return False
+                    # The service could not be run here, for example because the disk is full.
+                    succeeded = False
+                    output = String(error)
 
-            if not self._mark_node_completed(session, node_id, token, output):
-                print("   [Control Plane] Claim expired before completion for Node " + String(node_id))
+            if not self._save_result(session, node_id, token, succeeded, output):
+                self._give_up(node_id, name, "Worker claim expired before the result was saved")
                 return False
-            return True
+            return succeeded
         finally:
             session.close()
 
