@@ -1,6 +1,7 @@
 from std.python import Python, PythonObject
 from std.collections import Dict, List
 from src.infra.launcher import ServiceLauncher, is_claim_lost, output_summary
+from src.controller.run_summary import NodeState, describe_unfinished, find_blockers, print_run_summary
 from src.infra.json_exchange import JsonExchange, JsonProducer, add_producer, combine_inputs, describe_inputs
 from src.controller.database_wait import wait_for_database
 from src.controller.worker_lease import WorkerLease, claim_columns, find_live_claim, json_inputs, lock_claim, note_json_inputs, result_was_saved
@@ -704,6 +705,14 @@ struct Neo4jOrchestrator:
         finally:
             session.close()
 
+    def failed_node_count(self) raises -> Int:
+        self.wait_for_database()
+        var session = self.driver.session()
+        try:
+            return Int(py=session.run("MATCH (n:ServiceNode {status: 'FAILED'}) RETURN count(n) AS n").single()["n"])
+        finally:
+            session.close()
+
     def has_workflow(self) raises -> Bool:
         var session = self.driver.session()
         try:
@@ -714,7 +723,8 @@ struct Neo4jOrchestrator:
     def run_orchestration_loop(mut self, worker_id: String = "worker-0", worker_slot: Int = 0) raises -> Bool:
         """
         Recover expired claims, then execute and finalize at most one ready node. Returns True
-        if the node completed.
+        if the node completed. False can mean that it failed or that none was ready, so a worker
+        should go on while has_pending_worker_activity() returns True.
 
         A lost claim ends only that attempt, and a database error only this pass, once the
         database is back. Both return False and add to `interruptions`. The error is raised if
@@ -873,8 +883,49 @@ struct Neo4jOrchestrator:
             message += "Node " + String(claim["id"]) + " (" + String(claim["name"]) + ", claimed by " + String(claim["worker"]) + ")"
         return message + " to complete or its claim to expire."
 
-    def report_failed_nodes(self) raises -> Bool:
-        """Report terminal failures and claims that have no live owner."""
+    def _node_states(self, session: PythonObject) raises -> List[NodeState]:
+        var rows = Python.import_module("builtins").list(session.run(
+            "MATCH (n:ServiceNode) RETURN n.id AS id, n.name AS name, n.status AS status, "
+            "coalesce(n.join_mode, 'ALL') AS join_mode, "
+            "n.status = 'PENDING' AND " + self._ready_condition() + "AS ready, "
+            "COUNT { (n)-[:EXECUTED]->(:ExecutionRecord {status: 'COMPLETED'}) } AS runs ORDER BY n.id"
+        ))
+        var nodes = List[NodeState]()
+        for i in range(len(rows)):
+            var row = rows[i]
+            nodes.append(NodeState(
+                Int(py=row["id"]), String(row["name"]), String(row["join_mode"]), String(row["status"]), Int(py=row["runs"]),
+                Bool(row["ready"]),
+            ))
+        return nodes^
+
+    def _read_edges(self, session: PythonObject) raises -> Tuple[List[Hyperedge], List[Bool]]:
+        """The hyperedges as they are now, and for each whether it is a feedback hyperedge."""
+        var rows = Python.import_module("builtins").list(session.run(
+            "MATCH (e:Hyperedge) RETURN e.id AS id, e.label AS label, coalesce(e.is_feedback, false) AS is_feedback, "
+            "[(source:ServiceNode)-[:OUTFLOW]->(e) | source.id] AS sources, "
+            "[(e)-[:INFLOW]->(target:ServiceNode) | target.id] AS targets"
+        ))
+        var edges = List[Hyperedge]()
+        var feedback = List[Bool]()
+        for i in range(len(rows)):
+            var row = rows[i]
+            var sources = List[Int]()
+            for id in row["sources"]:
+                sources.append(Int(py=id))
+            var targets = List[Int]()
+            for id in row["targets"]:
+                targets.append(Int(py=id))
+            edges.append(Hyperedge(Int(py=row["id"]), String(row["label"]), sources, targets))
+            feedback.append(Bool(row["is_feedback"]))
+        return (edges^, feedback^)
+
+    def report_failed_nodes(self, ended_because: String = "the run ended first") raises -> Bool:
+        """
+        Print how the run ended: terminal failures, claims that have no live owner, and nodes
+        that did not run. `ended_because` explains those that no failure holds back. Returns
+        False if there are failures or abandoned claims.
+        """
         var session = self.driver.session()
         try:
             var builtins = Python.import_module("builtins")
@@ -886,10 +937,17 @@ struct Neo4jOrchestrator:
                 "RETURN n.id AS id, n.name AS name, n.status AS status, n.failure_reason AS reason, "
                 "coalesce(n.failure_detail, '') AS detail ORDER BY n.id"
             ))
+            var nodes = self._node_states(session)
+            var graph = self._read_edges(session)
+            var unfinished = describe_unfinished(nodes, graph[0], graph[1], ended_because)
             if len(records) == 0:
+                var title = String("WORKFLOW COMPLETED SUCCESSFULLY")
+                for k in range(len(nodes)):
+                    if nodes[k].runs == 0:
+                        title = "WORKFLOW NOT FINISHED"
+                print_run_summary(title, unfinished, nodes)
                 return True
-            print("\n" + "="*40)
-            print(" WORKFLOW STOPPED WITH FAILURES")
+            var lines = List[String]()
             for i in range(len(records)):
                 var record = records[i]
                 var description = String("failed")
@@ -899,8 +957,10 @@ struct Neo4jOrchestrator:
                     description = "failed after losing its worker"
                 elif String(record.get("detail", "")) != "":
                     description = "failed: " + String(record["detail"])
-                print("   -> Node " + String(record["id"]) + " (" + String(record["name"]) + ") " + description)
-            print("="*40)
+                lines.append("Node " + String(record["id"]) + " (" + String(record["name"]) + ") " + description)
+            for i in range(len(unfinished)):
+                lines.append(unfinished[i])
+            print_run_summary("WORKFLOW COMPLETED WITH FAILURES", lines, nodes)
             return False
         finally:
             session.close()
@@ -931,36 +991,35 @@ struct Neo4jOrchestrator:
 
     def prune_downstream(self, session: PythonObject, failed_node_id: Int) raises:
         """
-        Finds service nodes downstream of the failed node (bounded to depth 20),
-        excluding loop predecessors, and updates their status to 'BLOCKED' to isolate the failure.
+        Marks the nodes that can no longer run because of the failed node as 'BLOCKED', by the
+        same rules as the in-memory backend (see find_blockers).
         """
-        var prune_query = (
-            "MATCH (failed:ServiceNode {id: $failed_node_id}) "
-            "MATCH path = (failed)-[:OUTFLOW|INFLOW*1..20]->(downstream:ServiceNode) "
-            "WHERE downstream <> failed AND downstream.status = 'PENDING' "
-            "AND NOT (downstream)-[:OUTFLOW|INFLOW*1..20]->(failed) "
-            "AND NOT ("
-            "  coalesce(downstream.join_mode, 'ALL') = 'ANY' "
-            "  AND EXISTS {"
-            "    MATCH (alt:Hyperedge)-[:INFLOW]->(downstream) "
-            "    WHERE NOT EXISTS {"
-            "      MATCH (s:ServiceNode)-[:OUTFLOW]->(alt) "
-            "      WHERE s.status IN ['FAILED', 'BLOCKED'] OR s = failed"
-            "    }"
-            "  }"
-            ") "
-            "WITH DISTINCT downstream ORDER BY downstream.id "
+        var nodes = self._node_states(session)
+        var failed_at = -1
+        for k in range(len(nodes)):
+            if nodes[k].id == failed_node_id:
+                nodes[k].status = "FAILED"
+                failed_at = k
+        var graph = self._read_edges(session)
+        var blockers = find_blockers(nodes, graph[0], graph[1])
+        var builtins = Python.import_module("builtins")
+        var ids = builtins.list()
+        for k in range(len(nodes)):
+            if nodes[k].status == "PENDING" and failed_at in blockers[k]:
+                ids.append(nodes[k].id)
+
+        # Take the write locks in ID order, then check again: another worker may have claimed one.
+        var parameters = Python.dict()
+        parameters["ids"] = ids
+        var records = builtins.list(session.run(
+            "MATCH (downstream:ServiceNode) WHERE downstream.id IN $ids "
+            "WITH downstream ORDER BY downstream.id "
             "SET downstream._prune_lock = true REMOVE downstream._prune_lock "
             "WITH downstream WHERE downstream.status = 'PENDING' "
             "SET downstream.status = 'BLOCKED' "
-            "RETURN DISTINCT downstream.id AS id, downstream.name AS name"
-        )
-        var parameters = Python.dict()
-        parameters["failed_node_id"] = failed_node_id
-
-        var builtins = Python.import_module("builtins")
-        var result = session.run(prune_query, parameters)
-        var records = builtins.list(result)
+            "RETURN downstream.id AS id, downstream.name AS name",
+            parameters,
+        ))
         print("   [Fault Isolation] Pruning downstream nodes from failed Node " + String(failed_node_id))
         for i in range(len(records)):
             var record = records[i]

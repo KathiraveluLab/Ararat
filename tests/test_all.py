@@ -378,7 +378,7 @@ class GraphDatabase:
             )
         out = (res.stdout or "") + (res.stderr or "")
         self.assertNotEqual(res.returncode, 0, msg=out)
-        self.assertIn("WORKFLOW STOPPED WITH FAILURES", out)
+        self.assertIn("WORKFLOW COMPLETED WITH FAILURES", out)
         self.assertIn("Node 0 (Worker) failed", out)
 
 
