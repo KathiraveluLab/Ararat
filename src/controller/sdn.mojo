@@ -3,7 +3,7 @@ from src.core.workflow_node import WorkflowNode
 from src.core.hyperedge import Hyperedge
 from src.infra.launcher import ServiceLauncher
 from src.infra.json_exchange import JsonExchange, JsonProducer, add_producer, combine_inputs, describe_inputs
-from src.controller.neo4j_orchestrator import detect_feedback_edges
+from src.core.feedback import detect_feedback_edges
 from src.controller.run_summary import NodeState, describe_blockers, find_blockers, print_run_summary
 
 

@@ -1314,7 +1314,7 @@ class TestFeedbackEdgeDetection(unittest.TestCase):
         lines = [
             "from std.collections import List",
             "from src.core.hyperedge import Hyperedge",
-            "from src.controller.neo4j_orchestrator import detect_feedback_edges",
+            "from src.core.feedback import detect_feedback_edges",
             "",
             "def main() raises:",
         ]

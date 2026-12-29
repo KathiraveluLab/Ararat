@@ -9,7 +9,7 @@ from std.testing import (
     assert_true,
 )
 
-from src.controller.neo4j_orchestrator import detect_feedback_edges
+from src.core.feedback import detect_feedback_edges
 from src.controller.run_summary import NodeState, describe_unfinished, find_blockers
 from src.controller.sdn import AraratOrchestrator
 from src.core.hyperedge import Hyperedge
