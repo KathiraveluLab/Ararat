@@ -59,6 +59,7 @@ edges:
 - `platform`: Target runtime (`local`, `docker`, or `singularity`).
 - `join_mode` (optional): `ALL` (default strict AND-join across all incoming hyperedges) or `ANY` (disjunctive OR-of-AND cohort trigger firing as soon as any incoming multi-source hyperedge activates).
 - `retry_on_worker_loss` (optional): Set to `true` only when the node can safely run twice. The Neo4j backend may replay it once after a lost worker. The default is `false`.
+- `json_io`, `json_input` and `json_fields` (optional): Let the node read and write JSON. See [Passing data between services](#passing-data-between-services).
 - `sources` / `source`: Use `source: <int>` for 1-to-many forward hyperedges or `sources: [<int>, ...]` for general many-to-many hyperedges requiring every tail node in `sources` to complete before activating all `destinations`.
 - `is_blocking` (optional) accepts `true` or `1` for a synchronous edge (`CONFIRMED` ACK semantics) and `false` or `0` for an asynchronous thin edge (`ASYNC_EMITTED`). Omission defaults to synchronous.
 - `is_feedback` (optional): `true` marks the edge that closes a loop (it is an error if the edge is not in a loop), `false` means another edge in the loop is used instead. When omitted, loop-closing edges are detected from the graph.
@@ -104,6 +105,126 @@ def run_neo4j() raises:
     neo.hot_swap_from_yaml("workflows/dynamic_update.yaml")
     neo.close()
 ```
+
+### Passing data between services
+
+By default a hyperedge only says *when* a service may run. With `json_io: true` on both ends, it also carries the output of its sources to its destinations:
+
+```yaml
+nodes:
+  - id: 0
+    name: Feature Extractor
+    platform: local
+    image: scripts/feature_extractor.py
+    json_io: true
+    json_fields: {gamma_band_power: number}
+  - id: 1
+    name: Controller (CTL)
+    platform: local
+    image: scripts/bayesian_optimizer.py
+    json_io: true
+edges:
+  - {id: 1, label: BIOMARKERS, source: 0, destinations: [1]}
+```
+
+Ararat then starts the service with two more arguments:
+
+| Argument | Meaning |
+| --- | --- |
+| `--json-in <file>` | The input. It is left out if there is none, for example for a node without producers. |
+| `--json-out <file>` | Where the service must write its output before it exits. |
+
+A service in any language can take part. In Python the smallest one is:
+
+```python
+import argparse, json
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--json-in")
+parser.add_argument("--json-out", required=True)
+args = parser.parse_args()
+
+data = json.load(open(args.json_in)) if args.json_in else {}
+json.dump({"total": sum(data.get("values", []))}, open(args.json_out, "w"))
+```
+
+#### What a service receives
+
+| Producers of the node | Content of `--json-in` |
+| --- | --- |
+| None, or none has delivered yet | `json_input` if the node sets it, otherwise the argument is left out |
+| One | Exactly the bytes that the producer wrote |
+| Several | An object with one entry per producer, under its node ID: `{"1": ..., "2": ...}` |
+
+- A producer is a source of an incoming hyperedge that also sets `json_io`. Other sources still decide when the node runs, but bring no data.
+- When a workflow is loaded, Ararat prints which nodes read from which, and warns about a `json_io` node that has sources but none that writes JSON.
+- The shape depends on the workflow, not on who has finished. With `join_mode: ANY`, the entries of a cohort that has not delivered are missing, but the others stay under their node ID.
+- A feedback hyperedge brings the latest output of its source, which is normally that of the previous round. A node that is its own source can keep state this way.
+- After a hot-swap, a node receives the outputs of its new sources, including those that finished before the swap.
+
+#### Node settings
+
+| Setting | Meaning |
+| --- | --- |
+| `json_io` | `true` to exchange JSON. The node needs a `platform` and an `image`. The default is `false`. |
+| `json_input` | A mapping the service reads until a producer has delivered. Use it to configure a node without producers, or for the first round of a loop. |
+| `json_fields` | The fields the output must have, with their types: `number`, `string`, `boolean`, `array` or `object`. More fields are allowed. |
+
+#### When an output is not usable
+
+The attempt counts as failed, and is retried like any other failure, if the service exits with 0 but
+
+- wrote no file, or something that is not a regular file
+- wrote invalid JSON or JSON that is not UTF-8. `NaN` and `Infinity` are not valid JSON
+- wrote more than 1 MiB. Store larger data elsewhere and pass on its location and digest
+- left out one of its `json_fields`, or gave it another type
+
+The launcher prints the reason. On Neo4j the execution record has `failure_reason: invalid_json`, and its `failure_detail` says what was wrong. Each attempt starts with the original input and without the files of the one before.
+
+#### Containers
+
+Docker and Singularity/Apptainer containers find the files in `/ararat-data`, which Ararat mounts for the run. The arguments go to the image's entry point. An image that only defines `CMD` loses its command when it gets arguments, so use `ENTRYPOINT`. If you built `kathiravelulab/neuromod-pm:latest` before it had an entry point, build it again before you set `json_io` on it:
+
+```bash
+docker build -t kathiravelulab/neuromod-pm:latest scripts/neuromod-pm/
+```
+
+The files are created in the temporary directory (`TMPDIR`), which the Docker daemon must be able to mount. They are deleted after the run.
+
+#### On the Neo4j backend
+
+A node's latest output is stored as `json_output` on its `:ServiceNode`, together with the status that activates its hyperedges, in one transaction. Workers therefore do not have to share a file system, `--resume` continues with the data of the earlier run, and a replay after a lost worker reads the same input again. Outputs are readable by anyone who can read the database, so do not pass secrets on.
+
+`GET /data/<node ID>` returns the latest output of a node, byte for byte:
+
+```bash
+curl -H "Authorization: Bearer $ARARAT_API_TOKEN" http://localhost:8080/data/5
+```
+
+Unlike the other `GET` routes it asks for the Bearer token if one is set.
+
+`GET /topology` says for each node whether it sets `json_io`.
+
+#### Tracing a result back
+
+Each execution record has the size and SHA-256 digest of its JSON output, and a `:USED` relationship to every execution whose output it read. `GET /provenance` exports these as the `object` and `result` of each action. `scripts/trace_data.py` follows them from a node back to the start:
+
+```console
+$ python3 scripts/trace_data.py --node 5 --depth 3 --verify
+Radiometric Calibration (node 5, run 2): 143 bytes, sha256 7c967c4e8235
+<- Multi-Band Fusion Join (node 4, run 2): 189 bytes, sha256 25e0cdd9ea89
+   <- Cloud Masking Branch (node 1, run 2): 5581 bytes, sha256 9fd1b398fbb7
+      <- Satellite Tile Ingest (node 0, run 2): 43839 bytes, sha256 73cfe89e39a2 [older inputs left out, raise --depth above 3]
+   ...
+Node 5: stored output matches Radiometric Calibration (node 5, run 2)
+```
+
+| Option | Effect |
+| --- | --- |
+| `--run <n>` | Start from the n-th execution of the node instead of the newest. |
+| `--depth <n>` | How many steps to go back. The default is 12. |
+| `--format json` or `dot` | Print the lineage for a program or for Graphviz. |
+| `--verify` | Compare the stored outputs with their records. The exit code is 1 if one differs. |
 
 ### Finding out why a service failed
 
@@ -185,7 +306,7 @@ def run_api() raises:
 
 ## 3. Northbound HTTP Control Interface
 
-When Neo4j is running, `scripts/northbound_api.py` exposes `GET /health`, `GET /topology`, `POST /hotswap`, `GET /policy`, `POST /policy`, and `GET /provenance` (Workflow Run RO-Crate JSON-LD) to inspect workflow state and provenance, switch active energy/carbon/cost placement policies, and commit atomic hyperedge updates over HTTP without restarting workers. Mutating `POST` routes enforce Bearer authentication when `ARARAT_API_TOKEN` (or `--api-token`) is set. Offline or live RO-Crate metadata can also be generated via `scripts/export_rocrate.py`.
+When Neo4j is running, `scripts/northbound_api.py` exposes `GET /health`, `GET /topology`, `POST /hotswap`, `GET /policy`, `POST /policy`, `GET /data/<node ID>`, and `GET /provenance` (Workflow Run RO-Crate JSON-LD) to inspect workflow state and provenance, switch active energy/carbon/cost placement policies, and commit atomic hyperedge updates over HTTP without restarting workers. Mutating `POST` routes enforce Bearer authentication when `ARARAT_API_TOKEN` (or `--api-token`) is set. Offline or live RO-Crate metadata can also be generated via `scripts/export_rocrate.py`.
 
 `POST /hotswap` replaces the full hyperedge list. Send `{"edges": []}` to remove all hyperedges while keeping the service nodes.
 
@@ -234,7 +355,7 @@ Every attempt to run a node on Neo4j leaves an `:ExecutionRecord`, which `GET /p
 | | Record in Neo4j | In the exported crate |
 | --- | --- | --- |
 | Completed | `output_sha256` and `output_bytes` of everything the service wrote to stdout | the action's `result`, with `sha256` and `contentSize` |
-| Failed | `failure_reason`: `service_failed` or `worker_lost`; no digest or size | the action's `error` and `ararat:failureReason`; no `result` |
+| Failed | `failure_reason`: `service_failed`, `invalid_json` or `worker_lost`; no digest or size | the action's `error` and `ararat:failureReason`; no `result` |
 
 The digest is of the exact bytes, so you can check a saved output against it:
 

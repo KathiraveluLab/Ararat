@@ -1,6 +1,7 @@
 from std.python import Python, PythonObject
 from std.collections import Dict, List
 from src.infra.launcher import ServiceLauncher, output_summary
+from src.infra.json_exchange import JsonExchange, JsonProducer, add_producer, combine_inputs, describe_inputs
 from src.controller.worker_lease import WorkerLease, lock_claim
 from src.infra.parser import WorkflowParser
 from src.core.workflow_node import WorkflowNode
@@ -220,6 +221,7 @@ struct Neo4jOrchestrator:
         session.run("CREATE INDEX hyperedge_status IF NOT EXISTS FOR (e:Hyperedge) ON (e.status)")
         session.run("CREATE INDEX network_node_id IF NOT EXISTS FOR (n:NetworkNode) ON (n.id)")
         session.run("CREATE INDEX exec_record_ts IF NOT EXISTS FOR (r:ExecutionRecord) ON (r.timestamp_utc)")
+        session.run("CREATE INDEX exec_record_id IF NOT EXISTS FOR (r:ExecutionRecord) ON (r.execution_id)")
         session.close()
 
     def initialize_workflow(self, nodes: List[WorkflowNode], edges: List[Hyperedge]) raises:
@@ -275,7 +277,8 @@ struct Neo4jOrchestrator:
 
             var create_node_q = (
                 "CREATE (:ServiceNode {id: $id, name: $name, platform: $platform, "
-                "image: $image, join_mode: $join_mode, retry_on_worker_loss: $retry_on_worker_loss, status: 'PENDING', last_output: ''})"
+                "image: $image, join_mode: $join_mode, retry_on_worker_loss: $retry_on_worker_loss, "
+                "json_io: $json_io, json_input: $json_input, json_fields: $json_fields, status: 'PENDING', last_output: ''})"
             )
             for i in range(len(nodes)):
                 var node = nodes[i].copy()
@@ -286,6 +289,9 @@ struct Neo4jOrchestrator:
                 params["image"] = node.image
                 params["join_mode"] = node.join_mode
                 params["retry_on_worker_loss"] = node.retry_on_worker_loss
+                params["json_io"] = node.json_io
+                params["json_input"] = node.json_input
+                params["json_fields"] = node.json_fields
                 tx.run(create_node_q, params)
 
             var create_edge_q = (
@@ -583,6 +589,7 @@ struct Neo4jOrchestrator:
         `worker_slot % sz` prevents head-of-line collisions across concurrent workers,
         while the post-lock recheck accounts for other claims and concurrent hot-swaps.
         Each attempt receives a fresh token and an expiration from Neo4j's clock.
+        For a json_io node, the same statement reads its inputs and notes the executions they came from.
         """
         var builtins = Python.import_module("builtins")
         var ready = self._ready_condition()
@@ -595,10 +602,19 @@ struct Neo4jOrchestrator:
             "SET n._claim_lock = $worker_id REMOVE n._claim_lock "
             "WITH n "
             "WHERE n.status = 'PENDING' AND " + ready +
+            "WITH n, randomUUID() AS execution_id, CASE WHEN n.json_io THEN "
+            "  [(n)<-[:INFLOW]-(e:Hyperedge)<-[:OUTFLOW]-(source:ServiceNode) WHERE source.json_io | "
+            "   {id: source.id, execution_id: source.json_execution_id, "
+            "    output: CASE WHEN e.status = 'ACTIVE' THEN source.json_output END}] "
+            "ELSE [] END AS json_producers "
             "SET n.status = 'RUNNING', n.claimed_by = $worker_id, "
-            "n.claim_token = randomUUID(), n.claim_expires_ms = datetime.realtime().epochMillis + $lease_ms "
+            "n.claim_token = execution_id, n.claim_expires_ms = datetime.realtime().epochMillis + $lease_ms, "
+            "n.execution_id = execution_id, "
+            "n.json_input_executions = CASE WHEN n.json_io THEN "
+            "  [p IN json_producers WHERE p.output IS NOT NULL | p.execution_id] END "
             "RETURN n.id AS id, n.name AS name, n.platform AS platform, n.image AS image, "
-            "n.claim_token AS claim_token"
+            "n.claim_token AS claim_token, coalesce(n.json_io, false) AS json_io, "
+            "coalesce(n.json_input, '') AS json_input, coalesce(n.json_fields, '') AS json_fields, json_producers"
         )
         var params = Python.dict()
         params["worker_id"] = worker_id
@@ -700,20 +716,43 @@ struct Neo4jOrchestrator:
             print("   [Control Plane] Executing on platform: " + platform + " with image: " + image)
 
             var output = String("COMPLETED_LOCAL")
+            var exchange = JsonExchange()
             if platform != "" and image != "":
-                var lease = WorkerLease(session, node_id, token, self.lease_ms)
-                var result = self.launcher.launch_monitored(platform, image, self.lease_ms, lease)
-                if not result[0]:
-                    _ = self._mark_node_failed(session, node_id, token, result[1])
-                    return False
-                output = result[1].copy()
+                if Bool(record["json_io"]):
+                    exchange = self._open_exchange(node_id, platform, record)
+                try:
+                    var lease = WorkerLease(session, node_id, token, self.lease_ms)
+                    var result = self.launcher.launch_monitored(platform, image, self.lease_ms, lease, exchange)
+                    if not result[0]:
+                        var reason = String("invalid_json") if exchange.rejected else String("service_failed")
+                        _ = self._mark_node_failed(session, node_id, token, reason, result[1])
+                        return False
+                    output = result[1].copy()
+                finally:
+                    exchange.close()
 
-            if not self._mark_node_completed(session, node_id, token, output):
+            if not self._mark_node_completed(session, node_id, token, output, exchange.output):
                 print("   [Control Plane] Claim expired before completion for Node " + String(node_id))
                 return False
             return True
         finally:
             session.close()
+
+    def _open_exchange(
+        self, node_id: Int, platform: String, claim: PythonObject
+    ) raises -> JsonExchange:
+        """Prepare the JSON files of a claimed node from the outputs its claim returned."""
+        var rows = claim["json_producers"]
+        var producers = List[JsonProducer]()
+        for i in range(len(rows)):
+            var producer = JsonProducer(Int(py=rows[i]["id"]))
+            if rows[i]["output"] is not None:
+                producer.output = String(rows[i]["output"])
+            add_producer(producers, producer)
+        var input = combine_inputs(producers, String(claim["json_input"]))
+        if input:
+            print("   [Data] Node " + String(node_id) + " reads " + describe_inputs(producers))
+        return JsonExchange(platform, input, String(claim["json_fields"]))
 
     def _describe_idle(self, session: PythonObject) raises -> String:
         """Say why no node is ready: other workers still hold claims, or nothing is left to run."""
@@ -836,11 +875,14 @@ struct Neo4jOrchestrator:
         output: String,
         failure_reason: String = "",
         failure_detail: String = "",
+        json_output: Optional[String] = None,
     ) raises:
         """
         Appends an immutable :ExecutionRecord provenance vertex with the size and SHA-256 digest
         of the complete output, UTC timestamp, worker identity, runtime image, and active
         placement policy. A failed attempt has no output, so its record has no digest or size.
+        A json_io node's record also has the size and digest of its JSON output, and a :USED
+        relationship to each execution whose JSON output it read.
         """
         var hashlib = Python.import_module("hashlib")
         var dt_mod = Python.import_module("datetime")
@@ -852,17 +894,27 @@ struct Neo4jOrchestrator:
             var raw_bytes = builtins.str(output).encode("utf-8")
             sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
             out_len = builtins.len(raw_bytes)
+        var json_sha256 = Python.none()
+        var json_bytes = Python.none()
+        if json_output:
+            var raw_json = builtins.str(json_output.value()).encode("utf-8")
+            json_sha256 = hashlib.sha256(raw_json).hexdigest()
+            json_bytes = builtins.len(raw_json)
         var ts_utc = dt_mod.datetime.now(dt_mod.timezone.utc).isoformat()
 
         var prov_query = (
             "MATCH (n:ServiceNode {id: $node_id}) "
             "OPTIONAL MATCH (p:ControlPolicy {id: 'active'}) "
-            "CREATE (n)-[:EXECUTED]->(:ExecutionRecord {"
+            "CREATE (n)-[:EXECUTED]->(r:ExecutionRecord {"
             "node_id: n.id, node_name: n.name, worker_id: $worker_id, "
             "status: $status, timestamp_utc: $ts, output_sha256: $sha256, "
             "output_bytes: $out_bytes, platform: n.platform, image: n.image, "
             "policy: coalesce(p.policy, 'LATENCY_FIRST'), failure_reason: $failure_reason, "
-            "failure_detail: $failure_detail})"
+            "failure_detail: $failure_detail, "
+            "execution_id: n.execution_id, json_sha256: $json_sha256, json_bytes: $json_bytes}) "
+            "WITH r, n.json_input_executions AS inputs WHERE inputs IS NOT NULL "
+            "MATCH (used:ExecutionRecord) WHERE used.execution_id IN inputs "
+            "CREATE (r)-[:USED]->(used)"
         )
         var params = Python.dict()
         params["node_id"] = node_id
@@ -873,10 +925,13 @@ struct Neo4jOrchestrator:
         params["out_bytes"] = out_len
         params["failure_reason"] = failure_reason
         params["failure_detail"] = failure_detail
+        params["json_sha256"] = json_sha256
+        params["json_bytes"] = json_bytes
         session.run(prov_query, params).consume()
 
     def _mark_node_completed(
-        self, session: PythonObject, node_id: Int, claim_token: String, output: String = ""
+        self, session: PythonObject, node_id: Int, claim_token: String, output: String = "",
+        json_output: Optional[String] = None,
     ) raises -> Bool:
         """Finalize only the current attempt, together with its graph and provenance changes."""
         var tx = session.begin_transaction()
@@ -886,7 +941,16 @@ struct Neo4jOrchestrator:
                 return False
             var worker = String(claim["worker"])
             var records = self._complete_and_activate(tx, node_id, output_summary(output))
-            self._record_execution_provenance(tx, node_id, worker, "COMPLETED", output)
+            self._record_execution_provenance(tx, node_id, worker, "COMPLETED", output, json_output=json_output)
+            if json_output:
+                var json_params = Python.dict()
+                json_params["node_id"] = node_id
+                json_params["json_output"] = json_output.value()
+                tx.run(
+                    "MATCH (n:ServiceNode {id: $node_id}) "
+                    "SET n.json_output = $json_output, n.json_execution_id = n.execution_id",
+                    json_params,
+                ).consume()
             tx.commit()
             print("   [Control Plane] Node " + String(node_id) + " marked COMPLETED.")
             for i in range(len(records)):
@@ -959,7 +1023,8 @@ struct Neo4jOrchestrator:
         return records^
 
     def _mark_node_failed(
-        self, session: PythonObject, node_id: Int, claim_token: String, detail: String = ""
+        self, session: PythonObject, node_id: Int, claim_token: String,
+        reason: String = "service_failed", detail: String = "",
     ) raises -> Bool:
         """Fail only the current attempt. The detail says what went wrong in the service."""
         var tx = session.begin_transaction()
@@ -967,7 +1032,7 @@ struct Neo4jOrchestrator:
             var claim = lock_claim(tx, node_id, claim_token, False)
             if claim is None:
                 return False
-            self._fail_claimed_node(tx, node_id, String(claim["worker"]), "service_failed", detail)
+            self._fail_claimed_node(tx, node_id, String(claim["worker"]), reason, detail)
             tx.commit()
             print("   [Control Plane] Node " + String(node_id) + " marked FAILED.")
             return True

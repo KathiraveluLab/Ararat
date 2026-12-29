@@ -16,6 +16,7 @@ from src.core.link import Link
 from src.core.node import Node
 from src.core.service import Service
 from src.core.workflow_node import WorkflowNode
+from src.infra.json_exchange import JsonProducer, add_producer, combine_inputs
 from src.infra.parser import WorkflowParser
 from src.optimization.bandwidth_allocation import BandwidthAllocator
 from src.optimization.heuristics import (
@@ -104,6 +105,26 @@ def test_workflow_node_context_and_copy() raises:
     var n_copy = n.copy()
     n.update_context("gamma_power", 99.0)
     assert_almost_equal(n_copy.get_context("gamma_power"), 42.5, atol=1e-9)
+
+
+def test_json_input_shape_depends_on_the_producers_only() raises:
+    var producers = List[JsonProducer]()
+    assert_false(combine_inputs(producers))
+    assert_equal(combine_inputs(producers, '{"start": 1}').value(), '{"start": 1}')
+
+    # A single producer is passed on as it is, but only once it has delivered.
+    add_producer(producers, JsonProducer(10))
+    assert_false(combine_inputs(producers))
+    assert_equal(combine_inputs(producers, '{"start": 1}').value(), '{"start": 1}')
+    add_producer(producers, JsonProducer(10, String("[10]")))
+    assert_equal(len(producers), 1)
+    assert_equal(combine_inputs(producers).value(), "[10]")
+
+    # With several, each keeps its ID, in ID order, and one that has not delivered is left out.
+    add_producer(producers, JsonProducer(2, String("[2]")))
+    add_producer(producers, JsonProducer(7))
+    add_producer(producers, JsonProducer(10))
+    assert_equal(combine_inputs(producers).value(), '{"2": [2], "10": [10]}')
 
 
 def test_node_power_and_carbon_model() raises:

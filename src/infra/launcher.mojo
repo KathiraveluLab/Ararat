@@ -1,4 +1,5 @@
 from std.python import Python, PythonObject
+from src.infra.json_exchange import JsonExchange
 
 
 trait LaunchMonitor:
@@ -59,7 +60,9 @@ struct ServiceLauncher:
     def __init__(out self):
         pass
 
-    def _command(self, platform: String, image: String, params: String) raises -> PythonObject:
+    def _command(
+        self, platform: String, image: String, params: String, exchange: JsonExchange
+    ) raises -> PythonObject:
         var shlex = Python.import_module("shlex")
         var shutil = Python.import_module("shutil")
         var builtins = Python.import_module("builtins")
@@ -72,6 +75,7 @@ struct ServiceLauncher:
             cmd_list.append("docker")
             cmd_list.append("run")
             cmd_list.append("--rm")
+            cmd_list.extend(exchange.mount_arguments(platform))
             cmd_list.append(image)
         elif platform == "singularity" or platform == "apptainer":
             var sing_bin = shutil.which("singularity")
@@ -83,6 +87,7 @@ struct ServiceLauncher:
             else:
                 cmd_list.append("singularity")
             cmd_list.append("run")
+            cmd_list.extend(exchange.mount_arguments(platform))
             cmd_list.append(image)
         else:
             cmd_list.append(sys.executable)
@@ -92,6 +97,7 @@ struct ServiceLauncher:
             var param_args = shlex.split(params)
             for i in range(len(param_args)):
                 cmd_list.append(param_args[i])
+        cmd_list.extend(exchange.service_arguments())
         return cmd_list^
 
     def _report_output(self, stdout: PythonObject) raises -> String:
@@ -104,8 +110,15 @@ struct ServiceLauncher:
 
     def launch_container(mut self, platform: String, image: String, params: String) raises -> String:
         """Launch a service using an argument list and return its stdout summary."""
+        var no_exchange = JsonExchange()
+        return self.launch_container(platform, image, params, no_exchange)
+
+    def launch_container(
+        mut self, platform: String, image: String, params: String, mut exchange: JsonExchange
+    ) raises -> String:
+        """The same for a service that exchanges JSON. An attempt without usable JSON counts as failed."""
         var subprocess = Python.import_module("subprocess")
-        var cmd_list = self._command(platform, image, params)
+        var cmd_list = self._command(platform, image, params, exchange)
         var max_retries = 3
         var attempt = 0
         var success = False
@@ -117,10 +130,12 @@ struct ServiceLauncher:
             try:
                 if attempt > 1:
                     print("   [Launcher] Retry attempt " + String(attempt) + "/" + String(max_retries) + " for " + image)
+                exchange.prepare_attempt()
                 var proc = subprocess.run(cmd_list, shell=False, capture_output=True)
                 stderr = proc.stderr
                 if Int(py=proc.returncode) != 0:
                     raise Error(failure_cause(Int(py=proc.returncode), stderr))
+                exchange.collect_output()
                 var text = proc.stdout.decode("utf-8")
                 captured_out = self._report_output(text.replace("\r\n", "\n").replace("\r", "\n"))
                 success = True
@@ -139,15 +154,29 @@ struct ServiceLauncher:
         Run the service with the usual retry limit while renewing its claim.
         Returns True and its complete stdout, or False and why the last attempt failed.
         """
-        var command = self._command(platform, image, "")
+        var no_exchange = JsonExchange()
+        return self.launch_monitored(platform, image, lease_ms, monitor, no_exchange)
+
+    def launch_monitored[M: LaunchMonitor](
+        self, platform: String, image: String, lease_ms: Int, monitor: M, mut exchange: JsonExchange
+    ) raises -> Tuple[Bool, String]:
+        """The same for a service that exchanges JSON. An attempt without usable JSON counts as failed."""
+        var command = self._command(platform, image, "", exchange)
         var cause = String("")
         for attempt in range(1, 4):
             if attempt > 1:
                 print("   [Launcher] Retry attempt " + String(attempt) + "/3 for " + image)
+            exchange.prepare_attempt()
             var result = self._monitored_attempt(command, lease_ms, monitor)
             if result[0]:
-                return (True, self._report_output(result[1]))
-            cause = String(result[1])
+                try:
+                    exchange.collect_output()
+                except error:
+                    cause = String(error)
+                if not exchange.rejected:
+                    return (True, self._report_output(result[1]))
+            else:
+                cause = String(result[1])
             print("   [Launcher] Attempt " + String(attempt) + "/3 failed: " + cause)
             if attempt == 3:
                 print_stderr(result[2])

@@ -7,6 +7,9 @@ struct WorkflowNode(Copyable, Movable):
     var image: String
     var join_mode: String
     var retry_on_worker_loss: Bool
+    var json_io: Bool
+    var json_input: String  # JSON text a json_io service reads until a producer has delivered, or "".
+    var json_fields: String  # JSON object of field name -> type that the output must have, or "".
     var contextual_variables: Dict[String, Float64]
     
     def __init__(
@@ -17,6 +20,9 @@ struct WorkflowNode(Copyable, Movable):
         image: String = "",
         join_mode: String = "ALL",
         retry_on_worker_loss: Bool = False,
+        json_io: Bool = False,
+        json_input: String = "",
+        json_fields: String = "",
     ):
         self.id = id
         self.name = name
@@ -24,6 +30,9 @@ struct WorkflowNode(Copyable, Movable):
         self.image = image
         self.join_mode = join_mode
         self.retry_on_worker_loss = retry_on_worker_loss
+        self.json_io = json_io
+        self.json_input = json_input
+        self.json_fields = json_fields
         self.contextual_variables = Dict[String, Float64]()
         
     def __copyinit__(out self, other: Self):
@@ -33,6 +42,9 @@ struct WorkflowNode(Copyable, Movable):
         self.image = other.image
         self.join_mode = other.join_mode
         self.retry_on_worker_loss = other.retry_on_worker_loss
+        self.json_io = other.json_io
+        self.json_input = other.json_input
+        self.json_fields = other.json_fields
         self.contextual_variables = other.contextual_variables.copy()
 
     def __moveinit__(out self, owned other: Self):
@@ -42,10 +54,16 @@ struct WorkflowNode(Copyable, Movable):
         self.image = other.image^
         self.join_mode = other.join_mode^
         self.retry_on_worker_loss = other.retry_on_worker_loss
+        self.json_io = other.json_io
+        self.json_input = other.json_input^
+        self.json_fields = other.json_fields^
         self.contextual_variables = other.contextual_variables^
 
     def copy(self) -> Self:
-        var res = WorkflowNode(self.id, self.name, self.platform, self.image, self.join_mode, self.retry_on_worker_loss)
+        var res = WorkflowNode(
+            self.id, self.name, self.platform, self.image, self.join_mode, self.retry_on_worker_loss,
+            self.json_io, self.json_input, self.json_fields,
+        )
         res.contextual_variables = self.contextual_variables.copy()
         return res^
 
