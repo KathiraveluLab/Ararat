@@ -181,6 +181,9 @@ pixi run mojo run_use_cases.mojo
 # Execute custom YAML workflow (in-memory or Neo4j backend)
 pixi run mojo main.mojo workflows/neuromodulation.yaml --iterations 5 --backend memory
 pixi run mojo main.mojo workflows/neuromodulation.yaml --iterations 5 --backend neo4j
+
+# Stop at the first failed node instead of running the nodes that do not depend on it
+pixi run mojo main.mojo workflows/neuromodulation.yaml --iterations 5 --backend neo4j --stop-on-failure
 ```
 
 For YAML schema details and Mojo API examples, see [docs/USER-GUIDE.md](docs/USER-GUIDE.md).
