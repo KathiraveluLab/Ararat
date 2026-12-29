@@ -18,7 +18,9 @@ CLAIM_LOST = "RAISED Worker claim expired during service execution"
 
 # Appends to a file while it runs, so a test can tell whether it is still running. Ends by itself after 30 s.
 BEAT = """
-import sys, time
+import os, sys, time
+with open(sys.argv[1] + ".pid", "w") as pid:
+    pid.write(str(os.getpid()))
 until = time.monotonic() + 30
 while time.monotonic() < until:
     with open(sys.argv[1], "a") as beats:
@@ -54,10 +56,20 @@ class TestStopAfterLostClaim(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
+        self.addCleanup(self.stop_beats)
         self.scratch = Path(directory.name)
         self.lost = self.scratch / "claim_lost"
         self.beat = self.scratch / "beat.py"
         self.beat.write_text(BEAT, encoding="utf-8")
+
+    def stop_beats(self):
+        """Stop what a test left running. It would still write to the directory while that is deleted."""
+        for path in self.scratch.glob("*.pid"):
+            try:
+                os.kill(int(path.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        time.sleep(0.1)
 
     def start(self, platform, image, **options):
         worker = subprocess.Popen(

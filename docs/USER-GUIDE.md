@@ -303,7 +303,9 @@ Each claim has a unique token and a deadline stored in Neo4j. Workers renew the 
 
 The next worker pass checks for expired claims. If the node opted in with `retry_on_worker_loss: true`, it becomes ready for one replay when its dependencies permit. Otherwise, or if the replay also loses its worker, Ararat marks the node failed and applies downstream fault isolation. Each expired attempt has a failed execution record with reason `worker_lost`.
 
-A worker that finds its claim expired stops the running service before it exits. This includes every process the service started and, for `platform: docker`, its container. A worker that is killed cannot do this, so its service may keep running.
+A worker that finds its claim expired stops the running service. This includes every process the service started and, for `platform: docker`, its container. A worker that is killed cannot do this, so its service may keep running.
+
+A lost claim ends only that attempt. The worker prints `Gave up Node <id>` with the reason, and goes on with the next ready node. It also waits until the lost claim is settled as described above, so it can run the replay itself.
 
 Replay can repeat external side effects if the original process continued running or finished before its worker exited. Reserve it for idempotent services. The token protects writes to Ararat's graph.
 
@@ -315,6 +317,47 @@ pixi run --locked mojo main.mojo --resume --iterations 20
 
 The resume command waits while a worker claim can still complete or expire. It prints which node and worker it is waiting for, and prints again only when that changes. `--iterations` limits the number of successful steps this process performs. The default lease is 30,000 milliseconds and can be set with `--lease-ms`. Set a duration that allows for scheduler and database pauses. A worker renews roughly every third of the duration. Embedded daemons can pass `lease_ms` when creating a `Neo4jOrchestrator` and keep polling while `has_pending_worker_activity()` returns true.
 
+#### When Neo4j is not reachable for a while
+
+A worker does not exit when its connection to Neo4j drops. What it does depends on the moment:
+
+| The connection drops | What the worker does |
+|---|---|
+| while a service runs | Keeps the service running and retries the renewal. If the claim is about to expire, it stops the service and gives up that attempt. |
+| when a service has finished | Keeps the result and saves it when Neo4j is back. If the claim has expired by then, the result is discarded. |
+| while it saves a result or claims a node | Looks in the graph whether that was done before it tries again. A saved result is not saved twice, and a node it already holds is run. |
+| between two nodes | Waits, then goes on. |
+
+It waits up to 60,000 milliseconds for Neo4j to come back, and then exits with the connection error. Change that with `--reconnect-ms`:
+
+```bash
+pixi run mojo main.mojo --resume --iterations 20 --lease-ms 120000 --reconnect-ms 300000
+```
+
+A service survives an outage only while its claim is valid, so set `--lease-ms` above the outages you want to sit out. The price is that the work of a killed worker is picked up later.
+
+An error that is not about the connection, such as a violated constraint, still ends the worker once it has happened three times in a row.
+
+Embedded daemons get the same behaviour from `run_orchestration_loop`, and set the limit with `reconnect_ms` when creating a `Neo4jOrchestrator`. The call returns `False` after a lost claim or a dropped connection. The field `interruptions` counts these, so a daemon can report them:
+
+```mojo
+from std.python import Python
+from src.controller.neo4j_orchestrator import Neo4jOrchestrator
+
+def drain(mut neo: Neo4jOrchestrator) raises -> Bool:
+    var clock = Python.import_module("time")
+    var seen = 0
+    while True:
+        if not neo.run_orchestration_loop("worker-0"):
+            if neo.interruptions > seen:
+                seen = neo.interruptions
+                print("Interrupted " + String(seen) + " times so far")
+            if not neo.has_pending_worker_activity():
+                break
+            clock.sleep(0.1)
+    return neo.report_failed_nodes()
+```
+
 Stop workers using the old code before running the new workers against the same graph. An older `RUNNING` record without a token is reported as an untracked claim. Because its old worker might still own external work, resolve its status after checking whether that work completed.
 
 The live recovery tests require a disposable empty Neo4j database:
@@ -324,6 +367,8 @@ ARARAT_RECOVERY_TEST_URI=bolt://localhost:7687 \
 ARARAT_RECOVERY_TEST_PASSWORD=your-test-password \
 pixi run --locked python -m unittest discover -s tests -p test_neo4j_worker_recovery.py
 ```
+
+With the same variables, `-p test_worker_interruptions.py` runs the tests for lost claims and dropped connections.
 
 ## 2. Programmatic Initialization (Mojo API)
 

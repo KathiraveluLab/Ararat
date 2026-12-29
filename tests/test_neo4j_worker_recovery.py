@@ -561,8 +561,9 @@ class TestWorkerRecovery(unittest.TestCase):
         worker, log = self.launch("run", "slow", lease_ms=900)
         self.wait_for(beats.exists, "service did not start its child")
         self.expire()
-        self.assertNotEqual(worker.wait(timeout=20), 0)
+        self.assertEqual(worker.wait(timeout=20), 0, log.read_text())
         self.assertIn("Worker claim expired during service execution", log.read_text())
+        self.assertIn("RAN False", log.read_text())
         written = beats.stat().st_size
         time.sleep(0.5)
         self.assertEqual(beats.stat().st_size, written, "the child was still running")

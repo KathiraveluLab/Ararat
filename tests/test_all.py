@@ -339,6 +339,9 @@ class _Session:
 class _Driver:
     failed = False
 
+    def verify_connectivity(self):
+        pass
+
     def session(self):
         return _Session()
 

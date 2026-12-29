@@ -7,7 +7,7 @@ from src.infra.parser import WorkflowParser
 
 def run_workflow(
     yaml_path: String, iterations: Int = 5, backend: String = "memory", place_topology: Bool = False,
-    resume: Bool = False, lease_ms: Int = 30_000, stop_on_failure: Bool = False,
+    resume: Bool = False, lease_ms: Int = 30_000, stop_on_failure: Bool = False, reconnect_ms: Int = 60_000,
 ) raises -> Bool:
     """
     Utility function to load and execute a user-developed workflow safely.
@@ -37,7 +37,7 @@ def run_workflow(
         var password = String(os.getenv("NEO4J_PASSWORD", ""))
         if password == "":
             raise Error("[Configuration Error] NEO4J_PASSWORD environment variable must be set for neo4j backend.")
-        var neo = Neo4jOrchestrator(uri, user, password, lease_ms)
+        var neo = Neo4jOrchestrator(uri, user, password, lease_ms, reconnect_ms)
         try:
             if resume:
                 if not neo.has_workflow():
@@ -64,6 +64,7 @@ def run_workflow(
                 else:
                     ended_because = "it is waiting for a node that has not completed"
                     break
+            neo.wait_for_database()
             return neo.report_failed_nodes(ended_because)
         finally:
             neo.close()
@@ -76,6 +77,13 @@ def run_workflow(
     return orchestrator.run_simulation(iterations, stop_on_failure)
 
 
+def _milliseconds(option: String, value: String) raises -> Int:
+    try:
+        return Int(py=Python.import_module("builtins").int(value))
+    except:
+        raise Error("[Configuration Error] " + option + " requires an integer number of milliseconds.")
+
+
 def main() raises:
     var args = sys.argv()
     if len(args) < 2:
@@ -83,8 +91,8 @@ def main() raises:
         print(" Ararat Software-Defined Workflow Framework")
         print("====================================================")
         print("Usage:")
-        print("  pixi run mojo main.mojo <workflow_yaml_path> [--iterations <N>] [--backend memory|neo4j] [--place] [--lease-ms <milliseconds>] [--stop-on-failure]")
-        print("  pixi run mojo main.mojo --resume [--iterations <N>] [--lease-ms <milliseconds>] [--stop-on-failure]")
+        print("  pixi run mojo main.mojo <workflow_yaml_path> [--iterations <N>] [--backend memory|neo4j] [--place] [--lease-ms <milliseconds>] [--reconnect-ms <milliseconds>] [--stop-on-failure]")
+        print("  pixi run mojo main.mojo --resume [--iterations <N>] [--lease-ms <milliseconds>] [--reconnect-ms <milliseconds>] [--stop-on-failure]")
         print("\nExample:")
         print("  pixi run mojo main.mojo workflows/neuromodulation.yaml --iterations 5 --backend neo4j --place")
         print("====================================================")
@@ -96,6 +104,7 @@ def main() raises:
     var backend = String("neo4j") if resume else String("memory")
     var place_topology = False
     var lease_ms = 30_000
+    var reconnect_ms = 60_000
     var stop_on_failure = False
 
     var idx = 2
@@ -122,17 +131,15 @@ def main() raises:
             stop_on_failure = True
             idx += 1
         elif args[idx] == "--lease-ms":
-            if idx + 1 >= len(args):
-                raise Error("[Configuration Error] --lease-ms requires an integer number of milliseconds.")
-            try:
-                lease_ms = Int(py=Python.import_module("builtins").int(args[idx + 1]))
-            except:
-                raise Error("[Configuration Error] --lease-ms requires an integer number of milliseconds.")
+            lease_ms = _milliseconds(args[idx], args[idx + 1] if idx + 1 < len(args) else "")
+            idx += 2
+        elif args[idx] == "--reconnect-ms":
+            reconnect_ms = _milliseconds(args[idx], args[idx + 1] if idx + 1 < len(args) else "")
             idx += 2
         elif args[idx] == "--resume" or (resume and not args[idx].startswith("--")):
             raise Error("[Configuration Error] --resume continues the saved Neo4j workflow and cannot be combined with a workflow file.")
         else:
             idx += 1
 
-    if not run_workflow(yaml_path, iterations, backend, place_topology, resume, lease_ms, stop_on_failure):
+    if not run_workflow(yaml_path, iterations, backend, place_topology, resume, lease_ms, stop_on_failure, reconnect_ms):
         raise Error("[Ararat Framework] Workflow run failed: one or more nodes did not complete.")
