@@ -512,6 +512,9 @@ FAILURE_REASONS = {
     "invalid_json": "The service finished but did not write the expected JSON to its --json-out file.",
 }
 
+# The node fields that define a workflow. Its digest leaves out run state such as status.
+WORKFLOW_NODE_FIELDS = ("id", "name", "platform", "image", "join_mode")
+
 
 def _count(n, noun):
     return f"{n} {noun}" + ("" if n == 1 else "s")
@@ -530,6 +533,7 @@ def build_rocrate_provenance(
     Without records it describes only the workflow, as a Workflow RO-Crate 1.0.
     """
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    node_definitions = [{field: n.get(field) for field in WORKFLOW_NODE_FIELDS} for n in nodes]
     wf_id = "#workflow-ararat"
     policy_name = policy_info.get("policy", "LATENCY_FIRST") if policy_info else "LATENCY_FIRST"
     completed = "http://schema.org/CompletedActionStatus"
@@ -693,7 +697,7 @@ def build_rocrate_provenance(
         "name": workflow_name,
         "programmingLanguage": {"@id": WORKFLOW_LANGUAGE["@id"]},
         "sha256": workflow_sha256 or hashlib.sha256(
-            json.dumps({"nodes": nodes, "edges": edges}, sort_keys=True, default=str).encode("utf-8")
+            json.dumps({"nodes": node_definitions, "edges": edges}, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest(),
         "ararat:placementPolicy": policy_name,
         "ararat:nodeCount": len(nodes),
@@ -727,7 +731,8 @@ def get_provenance_neo4j(driver):
         # A PENDING node can be ready between claims. Match the scheduler's ALL and ANY rules.
         node_rows = session.run(
             "MATCH (n:ServiceNode) "
-            "RETURN n.id AS id, n.name AS name, n.platform AS platform, n.image AS image, n.status AS status, "
+            "RETURN n.id AS id, n.name AS name, n.platform AS platform, n.image AS image, "
+            "       coalesce(n.join_mode, 'ALL') AS join_mode, n.status AS status, "
             "       (n.status = 'RUNNING' OR (n.status = 'PENDING' AND ("
             "         (coalesce(n.join_mode, 'ALL') = 'ALL' "
             "          AND NOT EXISTS { MATCH (n)<-[:INFLOW]-(:Hyperedge {status: 'IDLE'}) }) "
