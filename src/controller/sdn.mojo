@@ -4,6 +4,7 @@ from src.core.hyperedge import Hyperedge
 from src.infra.launcher import ServiceLauncher
 from src.infra.json_exchange import JsonExchange, JsonProducer, add_producer, combine_inputs, describe_inputs
 from src.core.feedback import detect_feedback_edges
+from src.core.loop_goal import LoopProgress, check_loop_goals, goal_node
 from src.controller.run_summary import NodeState, describe_blockers, find_blockers, print_run_summary
 
 
@@ -44,6 +45,7 @@ struct AraratOrchestrator:
     var queued: List[Bool]
     var ready_heap: List[Int]             # ready nodes, smallest list position first
     var json_outputs: Dict[Int, String]   # node id -> latest JSON output, kept from pass to pass
+    var loops: Dict[Int, LoopProgress]    # feedback hyperedge id -> rounds of its loop so far
     
     def __init__(out self):
         self.nodes = List[WorkflowNode]()
@@ -69,6 +71,7 @@ struct AraratOrchestrator:
         self.queued = List[Bool]()
         self.ready_heap = List[Int]()
         self.json_outputs = Dict[Int, String]()
+        self.loops = Dict[Int, LoopProgress]()
         
     def _validate_edges_against_nodes(self, edges: List[Hyperedge]) raises:
         """
@@ -90,6 +93,40 @@ struct AraratOrchestrator:
                 if dst_id not in self.node_status:
                     raise Error("[Orchestrator Error] Hyperedge '" + edge.label + "' (ID " + String(edge.id) + ") references unknown destination node ID: " + String(dst_id))
 
+    def _check_loops(self, edges: List[Hyperedge]) raises -> List[Int]:
+        """Finds the hyperedges that close a loop and checks the goals set on them."""
+        var feedback_ids = detect_feedback_edges(edges)
+        var json_fields = Dict[Int, String]()
+        for i in range(len(self.nodes)):
+            json_fields[self.nodes[i].id] = self.nodes[i].json_fields
+        check_loop_goals(edges, feedback_ids, json_fields)
+        return feedback_ids^
+
+    def _finish_rounds(mut self) raises -> Bool:
+        """
+        Counts the rounds that this pass has completed. Returns True if every loop of the workflow
+        has reached its goal or its limit, so that another pass has nothing left to do.
+        """
+        var open_loops = 0
+        var ended_loops = 0
+        for e in range(len(self.hyperedges)):
+            if not self.edge_is_feedback[e]:
+                continue
+            ref edge = self.hyperedges[e]
+            if edge.until == "" and edge.max_rounds == 0:
+                open_loops += 1
+                continue
+            var progress = self.loops.get(edge.id, LoopProgress())
+            if self.edge_remaining[e] == 0:
+                var output = String("") if edge.until == "" else self.json_outputs[goal_node(edge)]
+                progress.finish_round(edge.until, edge.max_rounds, output)
+            if progress.ended == "":
+                open_loops += 1
+            else:
+                ended_loops += 1
+            self.loops[edge.id] = progress^
+        return ended_loops > 0 and open_loops == 0
+
     def initialize_workflow(mut self, nodes: List[WorkflowNode], edges: List[Hyperedge]) raises:
         """
         Algorithm 1: Parse and set the workflow representation.
@@ -104,6 +141,7 @@ struct AraratOrchestrator:
         self.blocked_runs.clear()
         self.blocked_reason.clear()
         self.json_outputs.clear()
+        self.loops.clear()
         self.pass_count = 0
         
         # Algorithm 1: serviceInit for all nodes
@@ -119,7 +157,7 @@ struct AraratOrchestrator:
             print("   -> Initializing Service Agent at Node " + String(node_id) + ": " + self.nodes[i].name)
 
         self._validate_edges_against_nodes(edges)
-        self.feedback_ids = detect_feedback_edges(edges)
+        self.feedback_ids = self._check_loops(edges)
         self.hyperedges = edges.copy()
         self._build_index()
 
@@ -138,7 +176,7 @@ struct AraratOrchestrator:
         Allows the Orchestrator to re-route data flows without process restart.
         """
         self._validate_edges_against_nodes(new_edges)
-        self.feedback_ids = detect_feedback_edges(new_edges)
+        self.feedback_ids = self._check_loops(new_edges)
         print("\n[Control Plane] !!! HOT-SWAPPING WORKFLOW TOPOLOGY !!!")
         self.hyperedges = new_edges.copy()
         self._build_index()
@@ -148,7 +186,7 @@ struct AraratOrchestrator:
     def run_simulation(mut self, iterations: Int, stop_on_failure: Bool = False) raises -> Bool:
         """
         Executes the closed-loop workflow for N iterations as defined in Equation 2, or until
-        the first failure if stop_on_failure is set.
+        every loop has reached its goal or limit, or the first failure if stop_on_failure is set.
         Returns False if any node failed in any pass, True otherwise.
         """
         print("\n" + "="*40)
@@ -168,6 +206,8 @@ struct AraratOrchestrator:
             self.orchestrate_pass(stop_on_failure)
             if stop_on_failure and len(self.failures) > 0:
                 break
+            if self._finish_rounds():
+                break
 
         var succeeded = len(self.failures) == 0
         var title = String("WORKFLOW COMPLETED SUCCESSFULLY") if succeeded else String("WORKFLOW COMPLETED WITH FAILURES")
@@ -182,6 +222,12 @@ struct AraratOrchestrator:
                 )
             elif nodes[k].status == "PENDING":
                 lines.append(nodes[k].label() + " did not run: stopped at the first failure (--stop-on-failure)")
+        for e in range(len(self.hyperedges)):
+            var id = self.hyperedges[e].id
+            if self.edge_is_feedback[e] and id in self.loops:
+                lines.append(self.loops[id].describe(self.hyperedges[e].label))
+                if succeeded and self.loops[id].ended == "":
+                    title = "WORKFLOW NOT FINISHED"
         print_run_summary(title, lines, nodes)
         return succeeded
 

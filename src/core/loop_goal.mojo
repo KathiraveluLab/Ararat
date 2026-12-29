@@ -1,0 +1,148 @@
+from std.collections import Dict, List
+from std.python import Python, PythonObject
+from src.core.hyperedge import Hyperedge
+
+
+# A feedback hyperedge can say when its loop is done:
+#
+#     until: {field: relative_error, at_most: 0.01}   # checked after every round
+#     max_rounds: 20                                  # ends the loop in any case
+#
+# Hyperedge.until holds the mapping as JSON text. scripts/northbound_api.py applies the same rules.
+
+
+def _json_kind(value: PythonObject) raises -> String:
+    """The json_fields type of a value that a goal can compare, or an empty string."""
+    var builtins = Python.import_module("builtins")
+    if builtins.isinstance(value, builtins.bool):  # Before number, because a Python bool is also an int.
+        return "boolean"
+    if builtins.isinstance(value, builtins.str):
+        return "string"
+    if builtins.isinstance(value, Python.tuple(builtins.int, builtins.float)):
+        try:
+            if Bool(Python.import_module("math").isfinite(value)):
+                return "number"
+        except:
+            pass  # An integer too large for a float.
+    return ""
+
+
+def goal_problem(goal: PythonObject) raises -> String:
+    """What is wrong with an `until` mapping by itself, or an empty string."""
+    var builtins = Python.import_module("builtins")
+    if not builtins.isinstance(goal, builtins.dict):
+        return "'until' must be a mapping such as {field: error, at_most: 0.01}"
+    for key in goal:
+        if String(key) not in ("node", "field", "at_least", "at_most", "equals"):
+            return "'until' has an unknown key '" + String(key) + "'"
+    var field = goal.get("field")
+    if not builtins.isinstance(field, builtins.str) or String(field) == "":
+        return "'until' must name the output field to check in 'field'"
+    if "node" in goal and (
+        builtins.isinstance(goal["node"], builtins.bool) or not builtins.isinstance(goal["node"], builtins.int)
+    ):
+        return "'until' must give 'node' as an integer node ID"
+    var has_limit = "at_least" in goal or "at_most" in goal
+    if has_limit == ("equals" in goal):
+        return "'until' needs either 'equals' or at least one of 'at_least' and 'at_most'"
+    if "equals" in goal:
+        return "" if _json_kind(goal["equals"]) != "" else "'until' must give 'equals' as a number, string or boolean"
+    for key in Python.list("at_least", "at_most"):
+        if key in goal and _json_kind(goal[key]) != "number":
+            return "'until' must give '" + String(key) + "' as a number"
+    if "at_least" in goal and "at_most" in goal and Bool(goal["at_least"] > goal["at_most"]):
+        return "'until' can never be met: 'at_least' is above 'at_most'"
+    return ""
+
+
+def check_loop_goals(edges: List[Hyperedge], feedback_ids: List[Int], json_fields: Dict[Int, String]) raises:
+    """
+    Check the goals of a whole graph, so that a goal which can never be read is rejected when the
+    workflow is loaded and not after hours of rounds. json_fields maps every node ID to what the
+    node declares. A declared field is checked in every output, so it is there when a round ends.
+    """
+    var json = Python.import_module("json")
+    for i in range(len(edges)):
+        if edges[i].until == "" and edges[i].max_rounds == 0:
+            continue
+        var context = "Hyperedge '" + edges[i].label + "' (ID " + String(edges[i].id) + ")"
+        if edges[i].max_rounds < 0:
+            raise Error(context + ": 'max_rounds' must be at least 1")
+        if edges[i].id not in feedback_ids:
+            raise Error(
+                context + " sets 'until' or 'max_rounds' but does not close a loop. Set them on the feedback hyperedge."
+            )
+        if edges[i].until == "":
+            continue
+        var goal = json.loads(edges[i].until)
+        var problem = goal_problem(goal)
+        if problem != "":
+            raise Error(context + ": " + problem)
+        if "node" not in goal and len(edges[i].source_ids) > 1:
+            raise Error(context + " has several sources, so 'until' must say which one to check in 'node'")
+        var node = goal_node(edges[i])
+        if not edges[i].has_source(node):
+            raise Error(context + ": 'until' checks node " + String(node) + ", which is not a source of this hyperedge")
+        var field = String(goal["field"])
+        var declared = json_fields.get(node, "")
+        var kind = String("")
+        if declared != "":
+            kind = String(json.loads(declared).get(field, ""))
+        if kind == "":
+            raise Error(context + ": 'until' checks '" + field + "', which node " + String(node) + " does not declare in 'json_fields'")
+        var expected = _json_kind(goal["equals"]) if "equals" in goal else String("number")
+        if kind != expected:
+            raise Error(context + ": 'until' compares '" + field + "' with a " + expected + ", but its type is " + kind)
+
+
+def goal_node(edge: Hyperedge) raises -> Int:
+    """The source whose output decides whether the loop is done."""
+    var goal = Python.import_module("json").loads(edge.until)
+    return Int(py=goal["node"]) if "node" in goal else edge.source_id
+
+
+def goal_met(until: String, output: String) raises -> Bool:
+    var json = Python.import_module("json")
+    var goal = json.loads(until)
+    var value = json.loads(output)[goal["field"]]
+    if "equals" in goal:
+        return _json_kind(value) == _json_kind(goal["equals"]) and Bool(value == goal["equals"])
+    return ("at_least" not in goal or Bool(value >= goal["at_least"])) and (
+        "at_most" not in goal or Bool(value <= goal["at_most"])
+    )
+
+
+def describe_value(until: String, output: String) raises -> String:
+    """The checked field as the service wrote it, for example `error = 0.004`."""
+    var json = Python.import_module("json")
+    var field = json.loads(until)["field"]
+    var text = String(json.dumps(json.loads(output)[field], ensure_ascii=False))
+    var shown = String(Python.import_module("builtins").str(text)[:80])
+    return String(field) + " = " + shown
+
+
+struct LoopProgress(Copyable, Movable):
+    """How far the loop of one feedback hyperedge has come."""
+
+    var rounds: Int  # Rounds that all sources of the hyperedge have completed.
+    var ended: String  # Why the loop does not start another round, or "" while it goes on.
+
+    def __init__(out self, rounds: Int = 0, ended: String = ""):
+        self.rounds = rounds
+        self.ended = ended
+
+    def finish_round(mut self, until: String, max_rounds: Int, output: String) raises:
+        """Count a round and decide whether it was the last. `output` is only read if there is a goal."""
+        self.rounds += 1
+        self.ended = ""
+        if until != "" and goal_met(until, output):
+            self.ended = "reached its goal with " + describe_value(until, output)
+        elif max_rounds > 0 and self.rounds >= max_rounds:
+            self.ended = "stopped at the limit of " + String(max_rounds)
+            if until != "":
+                self.ended += " without reaching its goal (" + describe_value(until, output) + ")"
+
+    def describe(self, label: String) -> String:
+        return "Loop " + label + ": " + String(self.rounds) + " round(s), " + (
+            self.ended if self.ended != "" else "not done yet"
+        )

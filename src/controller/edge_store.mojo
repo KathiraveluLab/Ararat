@@ -1,0 +1,150 @@
+from std.collections import Dict, List
+from std.python import Python, PythonObject
+from src.core.hyperedge import Hyperedge
+from src.core.loop_goal import LoopProgress, check_loop_goals
+
+
+def check_endpoints(edges: List[Hyperedge], node_ids: List[Int]) raises:
+    """Raise an error for a hyperedge without sources or destinations, or with an unknown one."""
+    var known = Dict[Int, Bool]()
+    for i in range(len(node_ids)):
+        known[node_ids[i]] = True
+    for i in range(len(edges)):
+        var context = "[Neo4j Orchestrator Error] Hyperedge '" + edges[i].label + "' (ID " + String(edges[i].id) + ")"
+        if len(edges[i].source_ids) == 0:
+            raise Error(context + " has empty sources")
+        if len(edges[i].destination_ids) == 0:
+            raise Error(context + " has empty destinations")
+        for j in range(len(edges[i].source_ids)):
+            if edges[i].source_ids[j] not in known:
+                raise Error(context + " references unknown source node ID: " + String(edges[i].source_ids[j]))
+        for j in range(len(edges[i].destination_ids)):
+            if edges[i].destination_ids[j] not in known:
+                raise Error(context + " references unknown destination node ID: " + String(edges[i].destination_ids[j]))
+
+
+def replace_edges(tx: PythonObject, edges: List[Hyperedge], feedback_ids: List[Int]) raises:
+    """
+    Replace all hyperedges in the caller's transaction. Forward hyperedges start IDLE. Feedback
+    hyperedges start ACTIVE, so that a loop can begin. A loop that keeps the ID of its feedback
+    hyperedge keeps its round count, so a hot-swap does not give it more rounds than it may have.
+    """
+    var builtins = Python.import_module("builtins")
+    var progress = Python.dict()
+    for row in builtins.list(tx.run(
+        "MATCH (e:Hyperedge) WHERE coalesce(e.rounds, 0) > 0 "
+        "RETURN e.id AS id, e.rounds AS rounds, coalesce(e.loop_ended, '') AS ended"
+    )):
+        progress[row["id"]] = row
+    tx.run("MATCH (e:Hyperedge) DETACH DELETE e").consume()
+
+    var rows = builtins.list()
+    for i in range(len(edges)):
+        ref edge = edges[i]
+        var is_feedback = edge.id in feedback_ids
+        var row = Python.dict()
+        row["id"] = edge.id
+        row["label"] = edge.label
+        row["status"] = "ACTIVE" if is_feedback else "IDLE"
+        row["is_blocking"] = edge.is_blocking
+        row["is_feedback"] = is_feedback
+        row["override"] = Python.none()
+        if edge.is_feedback is not None:
+            row["override"] = edge.is_feedback.value()
+        row["until"] = edge.until
+        row["max_rounds"] = edge.max_rounds
+        row["rounds"] = 0
+        row["ended"] = ""
+        if is_feedback and row["id"] in progress:
+            row["rounds"] = progress[row["id"]]["rounds"]
+            row["ended"] = progress[row["id"]]["ended"]
+        var sources = builtins.list()
+        for j in range(len(edge.source_ids)):
+            sources.append(edge.source_ids[j])
+        var destinations = builtins.list()
+        for j in range(len(edge.destination_ids)):
+            destinations.append(edge.destination_ids[j])
+        row["sources"] = sources
+        row["destinations"] = destinations
+        rows.append(row)
+    var parameters = Python.dict()
+    parameters["edges"] = rows
+    tx.run(
+        "UNWIND $edges AS edge "
+        "CREATE (:Hyperedge {id: edge.id, label: edge.label, status: edge.status, "
+        "is_blocking: edge.is_blocking, is_feedback: edge.is_feedback, "
+        "is_feedback_override: edge.override, ack_status: 'NONE', until: edge.until, "
+        "max_rounds: edge.max_rounds, rounds: edge.rounds, loop_ended: edge.ended})",
+        parameters,
+    ).consume()
+    tx.run(
+        "UNWIND $edges AS edge MATCH (e:Hyperedge {id: edge.id}) "
+        "UNWIND edge.sources AS id MATCH (n:ServiceNode {id: id}) CREATE (n)-[:OUTFLOW]->(e)",
+        parameters,
+    ).consume()
+    tx.run(
+        "UNWIND $edges AS edge MATCH (e:Hyperedge {id: edge.id}) "
+        "UNWIND edge.destinations AS id MATCH (n:ServiceNode {id: id}) CREATE (e)-[:INFLOW]->(n)",
+        parameters,
+    ).consume()
+
+
+def check_stored_goals(tx: PythonObject, edges: List[Hyperedge], feedback_ids: List[Int]) raises:
+    """Check the goals of new hyperedges against the nodes that are already in the graph."""
+    var declared = Dict[Int, String]()
+    for row in Python.import_module("builtins").list(tx.run(
+        "MATCH (n:ServiceNode) RETURN n.id AS id, coalesce(n.json_fields, '') AS json_fields"
+    )):
+        declared[Int(py=row["id"])] = String(row["json_fields"])
+    check_loop_goals(edges, feedback_ids, declared)
+
+
+def finish_round(tx: PythonObject, edge: PythonObject, node_id: Int, json_output: Optional[String]) raises -> LoopProgress:
+    """
+    Count a round of the loop that this feedback hyperedge closes, and save whether it was the last.
+    `node_id` is the source that completed just now and whose output is not stored yet.
+    """
+    var until = String(edge["until"])
+    var progress = LoopProgress(Int(py=edge["rounds"]))
+    var output = String("")
+    if until != "":
+        var goal = Python.import_module("json").loads(until)
+        var node = Int(py=goal.get("node", edge["source"]))
+        if node == node_id and json_output:
+            output = json_output.value()
+        else:
+            var parameters = Python.dict()
+            parameters["id"] = node
+            output = String(tx.run("MATCH (n:ServiceNode {id: $id}) RETURN n.json_output AS output", parameters).single()["output"])
+    progress.finish_round(until, Int(py=edge["max_rounds"]), output)
+    var parameters = Python.dict()
+    parameters["id"] = edge["eid"]
+    parameters["rounds"] = progress.rounds
+    parameters["ended"] = progress.ended
+    tx.run("MATCH (e:Hyperedge {id: $id}) SET e.rounds = $rounds, e.loop_ended = $ended", parameters).consume()
+    return progress^
+
+
+def reopen_ended_loops(tx: PythonObject) raises:
+    """
+    An outer loop that starts another round resets the nodes of the loops inside it. Let those
+    that had ended count from the start again.
+    """
+    tx.run(
+        "MATCH (:ServiceNode {status: 'PENDING'})-[:OUTFLOW]->(e:Hyperedge) "
+        "WHERE coalesce(e.loop_ended, '') <> '' SET e.rounds = 0, e.loop_ended = ''"
+    ).consume()
+
+
+def describe_loops(session: PythonObject) raises -> Tuple[List[String], Bool]:
+    """One line for each loop with a goal or a limit, and whether all of them have ended."""
+    var lines = List[String]()
+    var all_ended = True
+    for row in Python.import_module("builtins").list(session.run(
+        "MATCH (e:Hyperedge) WHERE coalesce(e.until, '') <> '' OR coalesce(e.max_rounds, 0) > 0 "
+        "RETURN e.label AS label, e.rounds AS rounds, e.loop_ended AS ended ORDER BY e.id"
+    )):
+        var progress = LoopProgress(Int(py=row["rounds"]), String(row["ended"]))
+        lines.append(progress.describe(String(row["label"])))
+        all_ended = all_ended and progress.ended != ""
+    return (lines^, all_ended)

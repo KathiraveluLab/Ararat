@@ -9,6 +9,8 @@ from src.infra.parser import WorkflowParser
 from src.core.workflow_node import WorkflowNode
 from src.core.hyperedge import Hyperedge
 from src.core.feedback import detect_feedback_edges
+from src.core.loop_goal import check_loop_goals
+from src.controller.edge_store import check_endpoints, check_stored_goals, describe_loops, finish_round, reopen_ended_loops, replace_edges
 from src.sim.topology import EuropeanCoreTopology
 from src.optimization.heuristics import FineGrainedHeuristic, reserve_resources
 from src.optimization.bandwidth_allocation import BandwidthAllocator
@@ -96,34 +98,13 @@ struct Neo4jOrchestrator:
         bootstrap without deadlocking the entry node.
         """
         var declared_ids = List[Int]()
+        var json_fields = Dict[Int, String]()
         for i in range(len(nodes)):
             declared_ids.append(nodes[i].id)
-        for i in range(len(edges)):
-            var edge = edges[i].copy()
-            if len(edge.source_ids) == 0:
-                raise Error("[Neo4j Orchestrator Error] Hyperedge '" + edge.label + "' (ID " + String(edge.id) + ") has empty sources")
-            if len(edge.destination_ids) == 0:
-                raise Error("[Neo4j Orchestrator Error] Hyperedge '" + edge.label + "' (ID " + String(edge.id) + ") has empty destinations")
-            for si in range(len(edge.source_ids)):
-                var src_id = edge.source_ids[si]
-                var found_src = False
-                for k in range(len(declared_ids)):
-                    if declared_ids[k] == src_id:
-                        found_src = True
-                        break
-                if not found_src:
-                    raise Error("[Neo4j Orchestrator Error] Hyperedge '" + edge.label + "' (ID " + String(edge.id) + ") references unknown source node ID: " + String(src_id))
-            for dj in range(len(edge.destination_ids)):
-                var dst_id = edge.destination_ids[dj]
-                var found_dst = False
-                for k in range(len(declared_ids)):
-                    if declared_ids[k] == dst_id:
-                        found_dst = True
-                        break
-                if not found_dst:
-                    raise Error("[Neo4j Orchestrator Error] Hyperedge '" + edge.label + "' (ID " + String(edge.id) + ") references unknown destination node ID: " + String(dst_id))
-
+            json_fields[nodes[i].id] = nodes[i].json_fields
+        check_endpoints(edges, declared_ids)
         var feedback_ids = detect_feedback_edges(edges)
+        check_loop_goals(edges, feedback_ids, json_fields)
         self.ensure_indexes()
         var session = self.driver.session()
         try:
@@ -157,45 +138,7 @@ struct Neo4jOrchestrator:
                 params["json_fields"] = node.json_fields
                 tx.run(create_node_q, params)
 
-            var create_edge_q = (
-                "CREATE (:Hyperedge {id: $id, label: $label, status: $status, "
-                "is_blocking: $is_blocking, is_feedback: $is_feedback, "
-                "is_feedback_override: $is_feedback_override, ack_status: 'NONE'})"
-            )
-            var link_out_q = (
-                "MATCH (src:ServiceNode {id: $src}), (e:Hyperedge {id: $eid}) "
-                "CREATE (src)-[:OUTFLOW]->(e)"
-            )
-            var link_in_q = (
-                "MATCH (e:Hyperedge {id: $eid}), (dst:ServiceNode {id: $dst}) "
-                "CREATE (e)-[:INFLOW]->(dst)"
-            )
-            for i in range(len(edges)):
-                var edge = edges[i].copy()
-                var is_fb = edge.id in feedback_ids
-                var init_status = String("ACTIVE") if is_fb else String("IDLE")
-                var eparams = Python.dict()
-                eparams["id"] = edge.id
-                eparams["label"] = edge.label
-                eparams["status"] = init_status
-                eparams["is_blocking"] = edge.is_blocking
-                eparams["is_feedback"] = is_fb
-                eparams["is_feedback_override"] = Python.none()
-                if edge.is_feedback is not None:
-                    eparams["is_feedback_override"] = edge.is_feedback.value()
-                tx.run(create_edge_q, eparams)
-
-                for si in range(len(edge.source_ids)):
-                    var oparams = Python.dict()
-                    oparams["src"] = edge.source_ids[si]
-                    oparams["eid"] = edge.id
-                    tx.run(link_out_q, oparams)
-
-                for j in range(len(edge.destination_ids)):
-                    var iparams = Python.dict()
-                    iparams["eid"] = edge.id
-                    iparams["dst"] = edge.destination_ids[j]
-                    tx.run(link_in_q, iparams)
+            replace_edges(tx, edges, feedback_ids)
             tx.commit()
         finally:
             session.close()
@@ -332,29 +275,8 @@ struct Neo4jOrchestrator:
             var existing_ids = List[Int]()
             for ri in range(len(existing_rows)):
                 existing_ids.append(atol(String(existing_rows[ri]["id"])))
-
-            for i in range(len(new_edges)):
-                var edge = new_edges[i].copy()
-                if len(edge.source_ids) == 0 or len(edge.destination_ids) == 0:
-                    raise Error("[Neo4j Orchestrator Error] Hyperedge '" + edge.label + "' (ID " + String(edge.id) + ") must define non-empty sources and destinations")
-                for si in range(len(edge.source_ids)):
-                    var src_id = edge.source_ids[si]
-                    var found_src = False
-                    for k in range(len(existing_ids)):
-                        if existing_ids[k] == src_id:
-                            found_src = True
-                            break
-                    if not found_src:
-                        raise Error("[Neo4j Orchestrator Error] Hyperedge '" + edge.label + "' (ID " + String(edge.id) + ") references unknown source node ID: " + String(src_id))
-                for dj in range(len(edge.destination_ids)):
-                    var dst_id = edge.destination_ids[dj]
-                    var found_dst = False
-                    for k in range(len(existing_ids)):
-                        if existing_ids[k] == dst_id:
-                            found_dst = True
-                            break
-                    if not found_dst:
-                        raise Error("[Neo4j Orchestrator Error] Hyperedge '" + edge.label + "' (ID " + String(edge.id) + ") references unknown destination node ID: " + String(dst_id))
+            check_endpoints(new_edges, existing_ids)
+            check_stored_goals(tx, new_edges, feedback_ids)
 
             # Lock both endpoints before replacing relationships, in the same order
             # as the Northbound API. This serializes the swap with worker completion.
@@ -362,47 +284,7 @@ struct Neo4jOrchestrator:
                 "MATCH (n:ServiceNode) WITH n ORDER BY n.id "
                 "SET n._hotswap_lock = true REMOVE n._hotswap_lock"
             ).consume()
-            tx.run("MATCH (e:Hyperedge) DETACH DELETE e")
-            var create_edge_q = (
-                "CREATE (:Hyperedge {id: $id, label: $label, status: $status, "
-                "is_blocking: $is_blocking, is_feedback: $is_feedback, "
-                "is_feedback_override: $is_feedback_override, ack_status: 'NONE'})"
-            )
-            var link_out_q = (
-                "MATCH (src:ServiceNode {id: $src}), (e:Hyperedge {id: $eid}) "
-                "CREATE (src)-[:OUTFLOW]->(e)"
-            )
-            var link_in_q = (
-                "MATCH (e:Hyperedge {id: $eid}), (dst:ServiceNode {id: $dst}) "
-                "CREATE (e)-[:INFLOW]->(dst)"
-            )
-            for i in range(len(new_edges)):
-                var edge = new_edges[i].copy()
-                var is_fb = edge.id in feedback_ids
-                var init_status = String("ACTIVE") if is_fb else String("IDLE")
-                var eparams = Python.dict()
-                eparams["id"] = edge.id
-                eparams["label"] = edge.label
-                eparams["status"] = init_status
-                eparams["is_blocking"] = edge.is_blocking
-                eparams["is_feedback"] = is_fb
-                eparams["is_feedback_override"] = Python.none()
-                if edge.is_feedback is not None:
-                    eparams["is_feedback_override"] = edge.is_feedback.value()
-                tx.run(create_edge_q, eparams)
-
-                for si in range(len(edge.source_ids)):
-                    var oparams = Python.dict()
-                    oparams["src"] = edge.source_ids[si]
-                    oparams["eid"] = edge.id
-                    tx.run(link_out_q, oparams)
-
-                for j in range(len(edge.destination_ids)):
-                    var iparams = Python.dict()
-                    iparams["eid"] = edge.id
-                    iparams["dst"] = edge.destination_ids[j]
-                    tx.run(link_in_q, iparams)
-
+            replace_edges(tx, new_edges, feedback_ids)
             # Feedback edges already start ACTIVE. Keep their bootstrap state.
             tx.run(
                 "MATCH (e:Hyperedge {status: 'IDLE'}) "
@@ -780,8 +662,11 @@ struct Neo4jOrchestrator:
             var nodes = self._node_states(session)
             var graph = self._read_edges(session)
             var unfinished = describe_unfinished(nodes, graph[0], graph[1], ended_because)
+            var loops = describe_loops(session)
+            for i in range(len(loops[0])):
+                unfinished.append(loops[0][i])
             if len(records) == 0:
-                var title = String("WORKFLOW COMPLETED SUCCESSFULLY")
+                var title = String("WORKFLOW COMPLETED SUCCESSFULLY") if loops[1] else String("WORKFLOW NOT FINISHED")
                 for k in range(len(nodes)):
                     if nodes[k].runs == 0:
                         title = "WORKFLOW NOT FINISHED"
@@ -941,7 +826,7 @@ struct Neo4jOrchestrator:
             if claim is None:
                 return False
             var worker = String(claim["worker"])
-            var records = self._complete_and_activate(tx, node_id, output_summary(output))
+            var records = self._complete_and_activate(tx, node_id, output_summary(output), json_output)
             self._record_execution_provenance(tx, node_id, worker, "COMPLETED", output, json_output=json_output)
             if json_output:
                 var json_params = Python.dict()
@@ -963,9 +848,12 @@ struct Neo4jOrchestrator:
             tx.close()
 
     def _complete_and_activate(
-        self, tx: PythonObject, node_id: Int, summary: String
+        self, tx: PythonObject, node_id: Int, summary: String, json_output: Optional[String] = None
     ) raises -> PythonObject:
-        """Activate ready outbound edges and reset feedback iterations in the caller's transaction."""
+        """
+        Activate ready outbound edges in the caller's transaction, and start the next round of each
+        loop that they close, unless the loop has reached its goal or its limit.
+        """
         var complete_query = (
             "MATCH (n:ServiceNode {id: $node_id}) "
             "SET n.status = 'COMPLETED', n.last_output = $output, n.crash_replays = 0 "
@@ -984,7 +872,9 @@ struct Neo4jOrchestrator:
             "SET edge.status = 'ACTIVE', "
             "    edge.ack_status = CASE WHEN edge.is_blocking THEN 'CONFIRMED' ELSE 'ASYNC_EMITTED' END "
             "RETURN edge.id AS eid, edge.label AS label, edge.is_blocking AS is_blocking, "
-            "       edge.is_feedback AS is_feedback, edge.ack_status AS ack_status"
+            "       edge.is_feedback AS is_feedback, edge.ack_status AS ack_status, "
+            "       coalesce(edge.until, '') AS until, coalesce(edge.max_rounds, 0) AS max_rounds, "
+            "       coalesce(edge.rounds, 0) AS rounds, $node_id AS source"
         )
         var parameters = Python.dict()
         parameters["node_id"] = node_id
@@ -996,17 +886,26 @@ struct Neo4jOrchestrator:
         var feedback_ids = builtins.list()
         for i in range(len(records)):
             var record = records[i]
-            if record["is_feedback"] is not None and Bool(record["is_feedback"]):
-                feedback_ids.append(record["eid"])
+            if record["is_feedback"] is None or not Bool(record["is_feedback"]):
+                continue
+            if String(record["until"]) != "" or Int(py=record["max_rounds"]) > 0:
+                var progress = finish_round(tx, record, node_id, json_output)
+                if progress.ended != "":
+                    print("   [Control Plane] " + progress.describe(String(record["label"])))
+                    continue
+            feedback_ids.append(record["eid"])
 
         if len(feedback_ids) > 0:
             # Distinct endpoints let Neo4j prune revisits during traversal. Include the
             # heads themselves and collect completed nodes before writing any new status.
+            # Do not follow other feedback hyperedges: a round of an inner loop must not restart
+            # the start of the loop around it.
             var reset_loop_q = (
                 "MATCH (feedback:Hyperedge)-[:INFLOW]->(head:ServiceNode) "
                 "WHERE feedback.id IN $feedback_ids AND feedback.is_feedback = true "
                 "WITH DISTINCT head "
-                "MATCH (head)-[:OUTFLOW|INFLOW*0..]->(n:ServiceNode) "
+                "MATCH path = (head)-[:OUTFLOW|INFLOW*0..]->(n:ServiceNode) "
+                "WHERE all(x IN nodes(path) WHERE NOT coalesce(x.is_feedback, false)) "
                 "WITH DISTINCT head, n "
                 "WHERE n.status = 'COMPLETED' "
                 "WITH collect(DISTINCT n) AS reset_nodes "
@@ -1021,6 +920,7 @@ struct Neo4jOrchestrator:
             var reset_params = Python.dict()
             reset_params["feedback_ids"] = feedback_ids
             tx.run(reset_loop_q, reset_params).consume()
+            reopen_ended_loops(tx)
         return records^
 
     def _mark_node_failed(
