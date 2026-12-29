@@ -89,6 +89,7 @@ Ararat workflows are authored declaratively as **YAML 1.2** files stored under `
 | YAML file | Purpose |
 | :--- | :--- |
 | `workflows/neuromodulation.yaml` | Closed-loop 4-node neuromodulation workflow with synchronous hyperedges |
+| `workflows/neuromodulation_closed_loop.yaml` | The same loop without Docker, in which each service computes on the output of the one before it (`json_io: true`) |
 | `workflows/dynamic_update.yaml` | Hot-swap update converting the neural recording edge to asynchronous (`is_blocking: 0`) |
 | `workflows/carbon_aware_eo.yaml` | 6-node Fork-Join, Async, and Cyclic Earth-Observation workflow declaring `placement_policy: CARBON_AWARE` |
 | `workflows/multisource_fusion.yaml` | 6-node general many-to-many DHG (`sources: [0, 1]` and `[2, 3]` -> `[4, 5]`) with `join_mode: ANY` cohort failover |
@@ -139,6 +140,38 @@ With `--backend memory`, each iteration runs every node at most once, following 
 
 ---
 
+## Closing the Loop with Data
+
+In `neuromodulation.yaml` the hyperedges only decide the order of the services. In `neuromodulation_closed_loop.yaml` every node also sets `json_io: true`, so each service computes on what the one before it wrote:
+
+```bash
+pixi run mojo main.mojo workflows/neuromodulation_closed_loop.yaml --iterations 4 --backend memory
+```
+
+1. The plant model starts with the stimulation in its `json_input` and writes a 30 kHz recording.
+2. The feature extractor reads the recording and writes its gamma-band power.
+3. The optimizer reads that power and picks a new frequency and amplitude.
+4. The stimulator writes the pulses it delivers, and the plant model reads them in the next iteration.
+
+The log says what each node reads:
+
+```text
+   [Data] Node 0 reads the starting input of the workflow
+   [Data] Node 1 reads the JSON output of node(s) 0
+```
+
+`carbon_aware_eo.yaml` shows a loop that settles. The simulated sensor reads 8% too low. The calibration node compares the cloud-free pixels with a ground reference and sends a gain back to the ingest node. It reports `ADJUSTING` in the first iteration and `CALIBRATED` from the second:
+
+```bash
+pixi run mojo main.mojo workflows/carbon_aware_eo.yaml --iterations 3 --backend memory | grep eo_calibrate
+```
+
+`multisource_fusion.yaml` runs one script as four different sensors, each configured by its `json_input`. The fusion nodes weigh the readings of the sensors that have delivered.
+
+To pass data between your own services, see [Passing data between services](USER-GUIDE.md#passing-data-between-services).
+
+---
+
 ## Running the Full Use-Case Suite (`run_use_cases.mojo`)
 
 ```bash
@@ -167,5 +200,6 @@ pixi run python scripts/northbound_api.py --port 8080
 Supported HTTP endpoints:
 - `GET /health` and `GET /topology`: inspect API health, auth state, and live `:ServiceNode` / `:Hyperedge` states.
 - `GET /policy` and `POST /policy`: inspect or atomically switch the active placement policy (`LATENCY_FIRST`, `ENERGY_AWARE`, `CARBON_AWARE`, `COST_AWARE`, `BALANCED_GREEN`).
+- `GET /data/<node ID>`: read the latest JSON output of a node with `json_io: true` (needs the Bearer token if one is set).
 - `POST /hotswap`: atomically replace active `:Hyperedge` routing inside Neo4j without restarting running workers.
 - `GET /provenance`: export the live Workflow Run RO-Crate 1.1 JSON-LD / W3C PROV provenance bundle built from immutable `:ExecutionRecord` vertices (`scripts/export_rocrate.py` also exports it live via `--neo4j`, or offline from YAML via `--yaml`, which describes the workflow without a run as a Workflow RO-Crate).
