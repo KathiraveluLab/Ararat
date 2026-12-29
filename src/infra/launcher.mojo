@@ -126,16 +126,23 @@ struct ServiceLauncher:
         
         while attempt < max_retries and not success:
             attempt += 1
+            var stderr = Python.import_module("builtins").bytes()
             try:
                 if attempt > 1:
                     print("   [Launcher] Retry attempt " + String(attempt) + "/" + String(max_retries) + " for " + image)
                 exchange.prepare_attempt()
-                var proc = subprocess.run(cmd_list, shell=False, check=True, capture_output=True, text=True)
+                var proc = subprocess.run(cmd_list, shell=False, capture_output=True)
+                stderr = proc.stderr
+                if Int(py=proc.returncode) != 0:
+                    raise Error(failure_cause(Int(py=proc.returncode), stderr))
                 exchange.collect_output()
-                captured_out = self._report_output(proc.stdout)
+                var text = proc.stdout.decode("utf-8")
+                captured_out = self._report_output(text.replace("\r\n", "\n").replace("\r", "\n"))
                 success = True
             except err:
+                print("   [Launcher] Attempt " + String(attempt) + "/" + String(max_retries) + " failed: " + String(err))
                 if attempt == max_retries:
+                    print_stderr(stderr)
                     print("   [Launcher] ERROR: All " + String(max_retries) + " attempts failed for " + image + ": " + String(err))
                     raise Error(String(err))
         return output_summary(captured_out)
@@ -143,7 +150,10 @@ struct ServiceLauncher:
     def launch_monitored[M: LaunchMonitor](
         self, platform: String, image: String, lease_ms: Int, monitor: M
     ) raises -> Tuple[Bool, String]:
-        """Run the service with the usual retry limit while renewing its claim. Returns its complete stdout."""
+        """
+        Run the service with the usual retry limit while renewing its claim.
+        Returns True and its complete stdout, or False and why the last attempt failed.
+        """
         var no_exchange = JsonExchange()
         return self.launch_monitored(platform, image, lease_ms, monitor, no_exchange)
 
@@ -152,6 +162,7 @@ struct ServiceLauncher:
     ) raises -> Tuple[Bool, String]:
         """The same for a service that exchanges JSON. An attempt without usable JSON counts as failed."""
         var command = self._command(platform, image, "", exchange)
+        var cause = String("")
         for attempt in range(1, 4):
             if attempt > 1:
                 print("   [Launcher] Retry attempt " + String(attempt) + "/3 for " + image)
@@ -161,15 +172,21 @@ struct ServiceLauncher:
                 try:
                     exchange.collect_output()
                 except error:
-                    print("   [Launcher] " + String(error))
-                    continue
-                return (True, self._report_output(result[1]))
-        print("   [Launcher] ERROR: All 3 attempts failed for " + image)
-        return (False, String(""))
+                    cause = String(error)
+                if not exchange.rejected:
+                    return (True, self._report_output(result[1]))
+            else:
+                cause = String(result[1])
+            print("   [Launcher] Attempt " + String(attempt) + "/3 failed: " + cause)
+            if attempt == 3:
+                print_stderr(result[2])
+        print("   [Launcher] ERROR: All 3 attempts failed for " + image + ": " + cause)
+        return (False, cause^)
 
     def _monitored_attempt[M: LaunchMonitor](
         self, command: PythonObject, lease_ms: Int, monitor: M
-    ) raises -> Tuple[Bool, PythonObject]:
+    ) raises -> Tuple[Bool, PythonObject, PythonObject]:
+        """Returns whether the service succeeded, its stdout or the cause of the failure, and the end of its stderr."""
         var subprocess = Python.import_module("subprocess")
         var clock = Python.import_module("time")
         var tempfile = Python.import_module("tempfile")
@@ -182,6 +199,7 @@ struct ServiceLauncher:
         # Files avoid blocking the subprocess if it writes more than a pipe can buffer.
         # newline="" keeps line endings as written: the output is hashed for provenance.
         var output = tempfile.TemporaryFile(mode="w+t", encoding="utf-8", newline="")
+        var errors = open_stderr_file()
         var process = Python.none()
         var service_id = String(Python.import_module("uuid").uuid4().hex)
         var environment = Python.import_module("os").environ.copy()
@@ -194,11 +212,10 @@ struct ServiceLauncher:
             # Use the same argument list as the unmonitored launcher.
             try:
                 process = subprocess.Popen(
-                    arguments, shell=False, stdout=output, stderr=subprocess.DEVNULL, env=environment
+                    arguments, shell=False, stdout=output, stderr=errors, env=environment
                 )
             except error:
-                print("   [Launcher] Could not start service: " + String(error))
-                return (False, Python.none())
+                return (False, PythonObject("Could not start service: " + String(error)), read_tail(errors))
             var interval_ns = lease_ns // 3
             var retry_ns = interval_ns // 3
             var next_heartbeat = Int(py=clock.monotonic_ns()) + interval_ns
@@ -220,24 +237,26 @@ struct ServiceLauncher:
                         raise Error("Worker claim expired during service execution")
                     confirmed_ns = now
                     next_heartbeat = now + interval_ns
+                keep_tail(errors)
                 clock.sleep(0.025)
 
+            var stderr = read_tail(errors)
             if Int(py=process.returncode) != 0:
-                return (False, Python.none())
+                return (False, PythonObject(failure_cause(Int(py=process.returncode), stderr)), stderr)
             output.seek(0)
             var text: PythonObject
             try:
                 text = output.read()
             except error:
-                print("   [Launcher] Could not read service output: " + String(error))
-                return (False, Python.none())
-            return (True, text)
+                return (False, PythonObject("Could not read service output: " + String(error)), stderr)
+            return (True, text, stderr)
         finally:
             if process is not None and process.poll() is None:
                 process.kill()
                 process.wait()
                 self._stop_leftovers(service_id, is_docker)
             output.close()
+            errors.close()
 
 
     def _stop_leftovers(self, service_id: String, is_docker: Bool):
@@ -273,3 +292,58 @@ struct ServiceLauncher:
 
         subprocess.run(cmd_list, shell=False, check=True)
 
+
+def failure_cause(returncode: Int, stderr: PythonObject) raises -> String:
+    """One line that says how a service ended, with the last line it wrote to stderr."""
+    var cause = "exit code " + String(returncode)
+    if returncode < 0:
+        cause = "killed by signal " + String(-returncode)
+        try:
+            cause += " (" + String(Python.import_module("signal").Signals(-returncode).name) + ")"
+        except:
+            pass  # Real-time signals have no name.
+    var lines = _stderr_lines(stderr)
+    if len(lines) > 0:
+        cause += ": " + String(lines[len(lines) - 1].strip()[:300])
+    return cause
+
+
+def print_stderr(stderr: PythonObject) raises:
+    """Print the last lines a failed service wrote to stderr."""
+    var lines = _stderr_lines(stderr)[-20:]
+    if len(lines) > 0:
+        print("   [Launcher] Last lines of stderr:")
+    for line in lines:
+        print("      | " + String(line))
+
+
+def _stderr_lines(stderr: PythonObject) raises -> PythonObject:
+    # A service may write any bytes to stderr. They must not hide the failure they come with.
+    var lines = Python.list()
+    for line in stderr.decode("utf-8", "replace").splitlines():
+        if String(line.strip()) != "":
+            lines.append(line.rstrip())
+    return lines^
+
+
+def open_stderr_file() raises -> PythonObject:
+    """A temporary file in append mode, so that a service keeps writing at its end after keep_tail empties it."""
+    var fcntl = Python.import_module("fcntl")
+    var file = Python.import_module("tempfile").TemporaryFile(mode="w+b", buffering=0)
+    fcntl.fcntl(file, fcntl.F_SETFL, fcntl.fcntl(file, fcntl.F_GETFL) | Python.import_module("os").O_APPEND)
+    return file^
+
+
+def read_tail(file: PythonObject) raises -> PythonObject:
+    """The last 8 KiB of the file."""
+    var size = Int(py=file.seek(0, 2))
+    file.seek(max(0, size - 8192))
+    return file.read()
+
+
+def keep_tail(file: PythonObject) raises:
+    """Cut the file down to its end once it is over 1 MiB, so a service that logs for days cannot fill the disk."""
+    if Int(py=Python.import_module("os").fstat(file.fileno()).st_size) > 1_048_576:
+        var tail = read_tail(file)
+        file.truncate(0)
+        file.write(tail)

@@ -460,6 +460,37 @@ class TestWorkerRecovery(unittest.TestCase):
             "policy": "CARBON_AWARE",
         }])
 
+    def details(self):
+        return [row["detail"] for row in self.query(
+            "MATCH (:ServiceNode {id: 0})-[:EXECUTED]->(r) RETURN r.failure_detail AS detail ORDER BY r.timestamp_utc"
+        )]
+
+    def test_cause_of_a_service_failure_is_saved_and_shown_later(self):
+        script = self.scratch / "failing_service.py"
+        script.write_text("raise ValueError('reading out of range')\n", encoding="utf-8")
+        self.seed(image=str(script))
+        self.assertIn("RAN False", self.invoke("run", "worker").stdout)
+        cause = "exit code 1: ValueError: reading out of range"
+        self.assertEqual(self.node()["failure_reason"], "service_failed")
+        self.assertEqual(self.node()["failure_detail"], cause)
+        self.assertEqual(self.details(), [cause])
+        self.assertIn(f"Node 0 (Producer) failed: {cause}\n", self.invoke("report").stdout)
+
+    def test_failure_saved_without_a_cause_is_still_reported(self):
+        self.seed()
+        self.query("MATCH (n:ServiceNode {id: 0}) SET n.status = 'FAILED', n.failure_reason = 'service_failed'")
+        self.assertIn("Node 0 (Producer) failed\n", self.invoke("report").stdout)
+
+    def test_lost_worker_and_completed_node_have_no_cause(self):
+        self.seed(replay=True)
+        self.query("MATCH (n:ServiceNode {id: 0}) SET n.failure_detail = 'from an earlier run'")
+        self.claim("crashed")
+        self.expire()
+        self.assertIn("RECOVERED 1", self.invoke("recover").stdout)
+        self.assertIn("RAN True", self.invoke("run", "replacement").stdout)
+        self.assertNotIn("failure_detail", self.node())
+        self.assertEqual(self.details(), ["", ""])
+
     def test_utf8_output_outside_ascii_still_completes(self):
         script, _ = self.write_service("unicode_service.py", "café ✓\n".encode("utf-8"))
         self.seed(image=str(script))
@@ -682,6 +713,28 @@ class TestWorkerRecovery(unittest.TestCase):
             capture_output=True, text=True, timeout=45,
             env=dict(os.environ, NEO4J_URI=URI, NEO4J_USER=self.user, NEO4J_PASSWORD=self.password),
         )
+
+    def test_resume_says_once_which_worker_it_waits_for(self):
+        self.seed(replay=True)
+        self.claim("other-worker", lease_ms=60_000)
+        log = self.scratch / "resume.log"
+        with log.open("w", encoding="utf-8") as output:
+            worker = subprocess.Popen(
+                [MOJO, "main.mojo", "--resume", "--iterations", "2"], cwd=ROOT,
+                stdout=output, stderr=subprocess.STDOUT, text=True,
+                env=dict(os.environ, NEO4J_URI=URI, NEO4J_USER=self.user, NEO4J_PASSWORD=self.password,
+                         PYTHONUNBUFFERED="1"),
+            )
+        self.addCleanup(self.stop, worker)
+        waiting = "Waiting for Node 0 (Producer, claimed by other-worker) to complete or its claim to expire."
+        self.wait_for(lambda: waiting in log.read_text(), "resume did not say what it waits for", timeout=40)
+        time.sleep(1)  # About ten more polls.
+        self.expire()
+        self.assertEqual(worker.wait(timeout=20), 0, log.read_text())
+        self.assertEqual(log.read_text().count("Waiting for"), 1)
+        self.assertNotIn("completed or blocked", log.read_text())
+        self.assertEqual(self.node(1)["status"], "COMPLETED")
+        self.assertEqual(self.run_cli("--resume").stdout.count("Workflow completed or blocked."), 1)
 
     def test_resume_after_a_workflow_file_keeps_the_saved_graph(self):
         self.seed()

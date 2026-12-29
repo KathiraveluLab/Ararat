@@ -182,6 +182,7 @@ struct Neo4jOrchestrator:
     var driver: PythonObject
     var launcher: ServiceLauncher
     var lease_ms: Int
+    var idle_message: String  # What the last pass without a ready node printed.
 
     def __init__(out self, uri: String, auth_user: String, auth_pass: String, lease_ms: Int = 30_000) raises:
         """
@@ -190,6 +191,7 @@ struct Neo4jOrchestrator:
         if lease_ms < 300 or lease_ms > 86_400_000:
             raise Error("Worker lease must be between 300 and 86400000 milliseconds")
         self.lease_ms = lease_ms
+        self.idle_message = ""
         var neo4j = Python.import_module("neo4j")
         var builtins = Python.import_module("builtins")
         var auth_list = builtins.list()
@@ -690,8 +692,12 @@ struct Neo4jOrchestrator:
             _ = self.recover_expired_claims(session)
             var record = self.claim_next_ready_node(session, worker_id, worker_slot)
             if record is None:
-                print("   [Control Plane] No pending ready nodes found. Workflow completed or blocked.")
+                var message = self._describe_idle(session)
+                if message != self.idle_message:  # Polling workers get here many times a second.
+                    print("   [Control Plane] " + message)
+                    self.idle_message = message^
                 return False
+            self.idle_message = ""
 
             var node_id = Int(py=record["id"])
             var name = String(record["name"])
@@ -711,7 +717,7 @@ struct Neo4jOrchestrator:
                     var result = self.launcher.launch_monitored(platform, image, self.lease_ms, lease, exchange)
                     if not result[0]:
                         var reason = String("invalid_json") if exchange.rejected else String("service_failed")
-                        _ = self._mark_node_failed(session, node_id, token, reason)
+                        _ = self._mark_node_failed(session, node_id, token, reason, result[1])
                         return False
                     output = result[1].copy()
                 finally:
@@ -740,6 +746,23 @@ struct Neo4jOrchestrator:
             print("   [Data] Node " + String(node_id) + " reads " + describe_inputs(producers))
         return JsonExchange(platform, input, String(claim["json_fields"]))
 
+    def _describe_idle(self, session: PythonObject) raises -> String:
+        """Say why no node is ready: other workers still hold claims, or nothing is left to run."""
+        var claims = Python.import_module("builtins").list(session.run(
+            "MATCH (n:ServiceNode {status: 'RUNNING'}) "
+            "WHERE n.claim_token IS NOT NULL AND n.claim_expires_ms IS NOT NULL "
+            "RETURN n.id AS id, n.name AS name, n.claimed_by AS worker ORDER BY n.id"
+        ))
+        if len(claims) == 0:
+            return "No pending ready nodes found. Workflow completed or blocked."
+        var message = String("Waiting for ")
+        for i in range(len(claims)):
+            if i > 0:
+                message += ", "
+            var claim = claims[i]
+            message += "Node " + String(claim["id"]) + " (" + String(claim["name"]) + ", claimed by " + String(claim["worker"]) + ")"
+        return message + " to complete or its claim to expire."
+
     def report_failed_nodes(self) raises -> Bool:
         """Report terminal failures and claims that have no live owner."""
         var session = self.driver.session()
@@ -750,7 +773,8 @@ struct Neo4jOrchestrator:
                 "WHERE n.status = 'FAILED' OR (n.status = 'RUNNING' AND "
                 "(n.claim_token IS NULL OR n.claim_expires_ms IS NULL "
                 "OR n.claim_expires_ms <= datetime.realtime().epochMillis)) "
-                "RETURN n.id AS id, n.name AS name, n.status AS status, n.failure_reason AS reason ORDER BY n.id"
+                "RETURN n.id AS id, n.name AS name, n.status AS status, n.failure_reason AS reason, "
+                "coalesce(n.failure_detail, '') AS detail ORDER BY n.id"
             ))
             if len(records) == 0:
                 return True
@@ -763,8 +787,8 @@ struct Neo4jOrchestrator:
                     description = "has an abandoned or untracked worker claim"
                 elif record["reason"] is not None and String(record["reason"]) == "worker_lost":
                     description = "failed after losing its worker"
-                elif record["reason"] is not None and String(record["reason"]) == "invalid_json":
-                    description = "failed because it did not write the expected JSON to --json-out"
+                elif String(record.get("detail", "")) != "":
+                    description = "failed: " + String(record["detail"])
                 print("   -> Node " + String(record["id"]) + " (" + String(record["name"]) + ") " + description)
             print("="*40)
             return False
@@ -842,6 +866,7 @@ struct Neo4jOrchestrator:
         status: String,
         output: String,
         failure_reason: String = "",
+        failure_detail: String = "",
         json_output: Optional[String] = None,
     ) raises:
         """
@@ -877,6 +902,7 @@ struct Neo4jOrchestrator:
             "status: $status, timestamp_utc: $ts, output_sha256: $sha256, "
             "output_bytes: $out_bytes, platform: n.platform, image: n.image, "
             "policy: coalesce(p.policy, 'LATENCY_FIRST'), failure_reason: $failure_reason, "
+            "failure_detail: $failure_detail, "
             "execution_id: n.execution_id, json_sha256: $json_sha256, json_bytes: $json_bytes}) "
             "WITH r, n.json_input_executions AS inputs WHERE inputs IS NOT NULL "
             "MATCH (used:ExecutionRecord) WHERE used.execution_id IN inputs "
@@ -890,6 +916,7 @@ struct Neo4jOrchestrator:
         params["sha256"] = sha256_hex
         params["out_bytes"] = out_len
         params["failure_reason"] = failure_reason
+        params["failure_detail"] = failure_detail
         params["json_sha256"] = json_sha256
         params["json_bytes"] = json_bytes
         session.run(prov_query, params).consume()
@@ -906,7 +933,7 @@ struct Neo4jOrchestrator:
                 return False
             var worker = String(claim["worker"])
             var records = self._complete_and_activate(tx, node_id, output_summary(output))
-            self._record_execution_provenance(tx, node_id, worker, "COMPLETED", output, "", json_output)
+            self._record_execution_provenance(tx, node_id, worker, "COMPLETED", output, json_output=json_output)
             if json_output:
                 var json_params = Python.dict()
                 json_params["node_id"] = node_id
@@ -933,7 +960,7 @@ struct Neo4jOrchestrator:
         var complete_query = (
             "MATCH (n:ServiceNode {id: $node_id}) "
             "SET n.status = 'COMPLETED', n.last_output = $output, n.crash_replays = 0 "
-            "REMOVE n.claim_token, n.claim_expires_ms, n.claimed_by, n.failure_reason "
+            "REMOVE n.claim_token, n.claim_expires_ms, n.claimed_by, n.failure_reason, n.failure_detail "
             "WITH n "
             "OPTIONAL MATCH (n)-[:OUTFLOW]->(edge:Hyperedge) "
             "FOREACH (_ IN CASE WHEN edge IS NOT NULL THEN [1] ELSE [] END | "
@@ -988,30 +1015,33 @@ struct Neo4jOrchestrator:
         return records^
 
     def _mark_node_failed(
-        self, session: PythonObject, node_id: Int, claim_token: String, reason: String = "service_failed"
+        self, session: PythonObject, node_id: Int, claim_token: String, reason: String, detail: String
     ) raises -> Bool:
-        """Fail only the current attempt."""
+        """Fail only the current attempt. The detail says what went wrong in the service."""
         var tx = session.begin_transaction()
         try:
             var claim = lock_claim(tx, node_id, claim_token, False)
             if claim is None:
                 return False
-            self._fail_claimed_node(tx, node_id, String(claim["worker"]), reason)
+            self._fail_claimed_node(tx, node_id, String(claim["worker"]), reason, detail)
             tx.commit()
             print("   [Control Plane] Node " + String(node_id) + " marked FAILED.")
             return True
         finally:
             tx.close()
 
-    def _fail_claimed_node(self, tx: PythonObject, node_id: Int, worker: String, reason: String) raises:
+    def _fail_claimed_node(
+        self, tx: PythonObject, node_id: Int, worker: String, reason: String, detail: String = ""
+    ) raises:
         var params = Python.dict()
         params["node_id"] = node_id
         params["reason"] = reason
+        params["detail"] = detail
         tx.run(
             "MATCH (n:ServiceNode {id: $node_id}) "
-            "SET n.status = 'FAILED', n.failure_reason = $reason "
+            "SET n.status = 'FAILED', n.failure_reason = $reason, n.failure_detail = $detail "
             "REMOVE n.claim_token, n.claim_expires_ms, n.claimed_by",
             params,
         ).consume()
-        self._record_execution_provenance(tx, node_id, worker, "FAILED", "", reason)
+        self._record_execution_provenance(tx, node_id, worker, "FAILED", "", reason, detail)
         self.prune_downstream(tx, node_id)

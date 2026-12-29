@@ -289,7 +289,7 @@ class TestNeo4jBackend(JsonDataTest):
         code, output = self.run_mojo("main.mojo", "--resume", "--iterations", 3)
         self.assertNotEqual(code, 0)
         self.assertEqual(self.received(), [["a", None]] + [["b", "[1]"]] * 3)
-        self.assertIn("Node 1 (b) failed because it did not write the expected JSON to --json-out", output)
+        self.assertIn("Node 1 (b) failed: The service wrote no file to --json-out", output)
         action = self.crate()["#exec-1-1"]
         self.assertEqual(action["ararat:failureReason"], "invalid_json")
         self.assertIn("did not write the expected JSON", action["error"])

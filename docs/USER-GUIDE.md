@@ -179,7 +179,7 @@ The attempt counts as failed, and is retried like any other failure, if the serv
 - wrote more than 1 MiB. Store larger data elsewhere and pass on its location and digest
 - left out one of its `json_fields`, or gave it another type
 
-The launcher prints the reason. On Neo4j the execution record has `failure_reason: invalid_json`. Each attempt starts with the original input and without the files of the one before.
+The launcher prints the reason. On Neo4j the execution record has `failure_reason: invalid_json`, and its `failure_detail` says what was wrong. Each attempt starts with the original input and without the files of the one before.
 
 #### Containers
 
@@ -226,6 +226,27 @@ Node 5: stored output matches Radiometric Calibration (node 5, run 2)
 | `--format json` or `dot` | Print the lineage for a program or for Graphviz. |
 | `--verify` | Compare the stored outputs with their records. The exit code is 1 if one differs. |
 
+### Finding out why a service failed
+
+Ararat runs a failing service up to three times. For each attempt it prints the exit code, or the signal that ended the service, with the last line the service wrote to stderr. After the last attempt it also prints up to 20 lines of stderr:
+
+```
+   [Launcher] Attempt 3/3 failed: exit code 1: ValueError: reading out of range
+   [Launcher] Last lines of stderr:
+      | Traceback (most recent call last):
+      |   File "sensor.py", line 12, in <module>
+      | ValueError: reading out of range
+```
+
+The summary at the end of a run repeats the cause next to the failed node. The Neo4j backend saves it as `failure_detail` on the node and on its execution record, so `--resume` shows it too:
+
+```cypher
+MATCH (:ServiceNode {id: 0})-[:EXECUTED]->(r {status: 'FAILED'})
+RETURN r.timestamp_utc, r.worker_id, r.failure_reason, r.failure_detail
+```
+
+`failure_detail` holds the last line of stderr, up to 300 characters, so a service should not write secrets there. The provenance exports do not include it. Stderr of a service that succeeds is not shown.
+
 ### Recovering after a Neo4j worker exits
 
 Each claim has a unique token and a deadline stored in Neo4j. Workers renew the deadline while their service process runs. An expired token cannot renew a claim, save output, activate edges, or write a successful execution record after the attempt is recovered.
@@ -242,7 +263,7 @@ To continue a graph already stored in Neo4j, use the same connection settings an
 pixi run --locked mojo main.mojo --resume --iterations 20
 ```
 
-The resume command waits while a worker claim can still complete or expire. `--iterations` limits the number of successful steps this process performs. The default lease is 30,000 milliseconds and can be set with `--lease-ms`. Set a duration that allows for scheduler and database pauses. A worker renews roughly every third of the duration. Embedded daemons can pass `lease_ms` when creating a `Neo4jOrchestrator` and keep polling while `has_pending_worker_activity()` returns true.
+The resume command waits while a worker claim can still complete or expire. It prints which node and worker it is waiting for, and prints again only when that changes. `--iterations` limits the number of successful steps this process performs. The default lease is 30,000 milliseconds and can be set with `--lease-ms`. Set a duration that allows for scheduler and database pauses. A worker renews roughly every third of the duration. Embedded daemons can pass `lease_ms` when creating a `Neo4jOrchestrator` and keep polling while `has_pending_worker_activity()` returns true.
 
 Stop workers using the old code before running the new workers against the same graph. An older `RUNNING` record without a token is reported as an untracked claim. Because its old worker might still own external work, resolve its status after checking whether that work completed.
 
