@@ -105,11 +105,34 @@ def run_neo4j() raises:
     neo.close()
 ```
 
+### Finding out why a service failed
+
+Ararat runs a failing service up to three times. For each attempt it prints the exit code, or the signal that ended the service, with the last line the service wrote to stderr. After the last attempt it also prints up to 20 lines of stderr:
+
+```
+   [Launcher] Attempt 3/3 failed: exit code 1: ValueError: reading out of range
+   [Launcher] Last lines of stderr:
+      | Traceback (most recent call last):
+      |   File "sensor.py", line 12, in <module>
+      | ValueError: reading out of range
+```
+
+The summary at the end of a run repeats the cause next to the failed node. The Neo4j backend saves it as `failure_detail` on the node and on its execution record, so `--resume` shows it too:
+
+```cypher
+MATCH (:ServiceNode {id: 0})-[:EXECUTED]->(r {status: 'FAILED'})
+RETURN r.timestamp_utc, r.worker_id, r.failure_reason, r.failure_detail
+```
+
+`failure_detail` holds the last line of stderr, up to 300 characters, so a service should not write secrets there. The provenance exports do not include it. Stderr of a service that succeeds is not shown.
+
 ### Recovering after a Neo4j worker exits
 
 Each claim has a unique token and a deadline stored in Neo4j. Workers renew the deadline while their service process runs. An expired token cannot renew a claim, save output, activate edges, or write a successful execution record after the attempt is recovered.
 
 The next worker pass checks for expired claims. If the node opted in with `retry_on_worker_loss: true`, it becomes ready for one replay when its dependencies permit. Otherwise, or if the replay also loses its worker, Ararat marks the node failed and applies downstream fault isolation. Each expired attempt has a failed execution record with reason `worker_lost`.
+
+A worker that finds its claim expired stops the running service before it exits. This includes every process the service started and, for `platform: docker`, its container. A worker that is killed cannot do this, so its service may keep running.
 
 Replay can repeat external side effects if the original process continued running or finished before its worker exited. Reserve it for idempotent services. The token protects writes to Ararat's graph.
 
@@ -119,7 +142,7 @@ To continue a graph already stored in Neo4j, use the same connection settings an
 pixi run --locked mojo main.mojo --resume --iterations 20
 ```
 
-The resume command waits while a worker claim can still complete or expire. `--iterations` limits the number of successful steps this process performs. The default lease is 30,000 milliseconds and can be set with `--lease-ms`. Set a duration that allows for scheduler and database pauses. A worker renews roughly every third of the duration. Embedded daemons can pass `lease_ms` when creating a `Neo4jOrchestrator` and keep polling while `has_pending_worker_activity()` returns true.
+The resume command waits while a worker claim can still complete or expire. It prints which node and worker it is waiting for, and prints again only when that changes. `--iterations` limits the number of successful steps this process performs. The default lease is 30,000 milliseconds and can be set with `--lease-ms`. Set a duration that allows for scheduler and database pauses. A worker renews roughly every third of the duration. Embedded daemons can pass `lease_ms` when creating a `Neo4jOrchestrator` and keep polling while `has_pending_worker_activity()` returns true.
 
 Stop workers using the old code before running the new workers against the same graph. An older `RUNNING` record without a token is reported as an untracked claim. Because its old worker might still own external work, resolve its status after checking whether that work completed.
 
@@ -164,6 +187,8 @@ def run_api() raises:
 
 When Neo4j is running, `scripts/northbound_api.py` exposes `GET /health`, `GET /topology`, `POST /hotswap`, `GET /policy`, `POST /policy`, and `GET /provenance` (Workflow Run RO-Crate JSON-LD) to inspect workflow state and provenance, switch active energy/carbon/cost placement policies, and commit atomic hyperedge updates over HTTP without restarting workers. Mutating `POST` routes enforce Bearer authentication when `ARARAT_API_TOKEN` (or `--api-token`) is set. Offline or live RO-Crate metadata can also be generated via `scripts/export_rocrate.py`.
 
+`POST /hotswap` replaces the full hyperedge list. Send `{"edges": []}` to remove all hyperedges while keeping the service nodes.
+
 `GET /topology` includes `is_feedback` on an edge when its workflow or hot-swap supplied an explicit `true` or `false`. Clients can pass those values back to `POST /hotswap` to preserve the choices. An omitted or `null` value in the request lets Ararat determine whether the edge closes a loop. Workflows stored by older versions must be reloaded from their source to recover explicit choices.
 
 ### Connection and request limits
@@ -201,3 +226,23 @@ pixi run --locked python -m unittest discover -s tests -p test_northbound_server
 ```
 
 Set `ARARAT_NORTHBOUND_TEST_USER` if the disposable instance uses an account other than `neo4j`.
+
+### What an execution record holds
+
+Every attempt to run a node on Neo4j leaves an `:ExecutionRecord`, which `GET /provenance` exports as one action of the crate.
+
+| | Record in Neo4j | In the exported crate |
+| --- | --- | --- |
+| Completed | `output_sha256` and `output_bytes` of everything the service wrote to stdout | the action's `result`, with `sha256` and `contentSize` |
+| Failed | `failure_reason`: `service_failed` or `worker_lost`; no digest or size | the action's `error` and `ararat:failureReason`; no `result` |
+
+The digest is of the exact bytes, so you can check a saved output against it:
+
+```bash
+python3 scripts/feature_extractor.py > output.txt
+sha256sum output.txt
+```
+
+The node itself keeps only the first 256 characters, in `last_output`. Records written by earlier versions hold the digest of that shortened text, so for longer outputs it does not match the full output.
+
+Each run of `main.mojo` on Neo4j uses its own worker ID, such as `cli-worker-3f9a1c07`, and prints it when it claims a node. The records therefore show which run lost a node and which one took over.

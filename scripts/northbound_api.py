@@ -103,8 +103,22 @@ def check_bearer_auth(headers, api_token):
     auth = headers.get("Authorization", "")
     if not auth.startswith("Bearer "):
         return False
-    provided = auth[len("Bearer "):].strip()
-    return hmac.compare_digest(provided, api_token)
+    # Strip ASCII whitespace only: str.strip() also removes \xa0 and \x85, which can end a UTF-8 token.
+    provided = auth[len("Bearer "):].strip(" \t\r\n")
+    # hmac.compare_digest raises TypeError on str values with non-ASCII characters, so compare bytes.
+    # http.server decodes header bytes as latin-1, so encoding back gives the bytes the client sent.
+    try:
+        sent = provided.encode("latin-1")
+    except UnicodeEncodeError:
+        sent = provided.encode("utf-8", "surrogateescape")
+    # Clients send a non-ASCII token as UTF-8 (curl) or as latin-1 (Python's http.client).
+    expected = [api_token.encode("utf-8", "surrogateescape")]
+    try:
+        expected.append(api_token.encode("latin-1"))
+    except UnicodeEncodeError:
+        pass
+    matches = [hmac.compare_digest(sent, candidate) for candidate in expected]
+    return any(matches)
 
 
 VALID_POLICIES = (
@@ -201,6 +215,9 @@ def set_policy_neo4j(driver, policy, weights=None):
     return params
 
 
+INT64_MIN, INT64_MAX = -(2 ** 63), 2 ** 63 - 1
+
+
 def validate_hotswap_payload(payload, valid_node_ids=None):
     """
     Validates a Northbound POST /hotswap JSON payload.
@@ -209,8 +226,8 @@ def validate_hotswap_payload(payload, valid_node_ids=None):
     if not isinstance(payload, dict) or "edges" not in payload:
         return False, "Payload must be a JSON object containing an 'edges' list."
     edges = payload["edges"]
-    if not isinstance(edges, list) or len(edges) == 0:
-        return False, "'edges' must be a non-empty list."
+    if not isinstance(edges, list):
+        return False, "'edges' must be a list."
     valid_set = set(valid_node_ids) if valid_node_ids is not None else None
     seen_ids = set()
     for idx, edge in enumerate(edges):
@@ -227,6 +244,9 @@ def validate_hotswap_payload(payload, valid_node_ids=None):
             return False, f"Edge at index {idx} must provide integer 'source' or non-empty list 'sources'."
         if not isinstance(edge["id"], int) or isinstance(edge["id"], bool):
             return False, f"Edge at index {idx} must have integer 'id'."
+        # Neo4j stores 64-bit integers; the driver raises OverflowError on anything larger.
+        if not INT64_MIN <= edge["id"] <= INT64_MAX:
+            return False, f"Edge at index {idx} field 'id' must be a signed 64-bit integer."
         if has_sources:
             srcs = edge["sources"]
             if not isinstance(srcs, list) or len(srcs) == 0 or not all(isinstance(s, int) and not isinstance(s, bool) for s in srcs):
@@ -248,6 +268,13 @@ def validate_hotswap_payload(payload, valid_node_ids=None):
         dests = edge["destinations"]
         if not isinstance(dests, list) or len(dests) == 0 or not all(isinstance(d, int) and not isinstance(d, bool) for d in dests):
             return False, f"Edge at index {idx} must have a non-empty list of integer 'destinations'."
+        # The YAML loader rejects repeated endpoints too; here they would create duplicate relationships.
+        for field, ids in (("sources", srcs), ("destinations", dests)):
+            seen_nodes = set()
+            for node_id in ids:
+                if node_id in seen_nodes:
+                    return False, f"Edge at index {idx} field '{field}' contains duplicate node ID: {node_id}."
+                seen_nodes.add(node_id)
         if valid_set is not None:
             for s in srcs:
                 if s not in valid_set:
@@ -477,11 +504,20 @@ WORKFLOW_LANGUAGE = {
 }
 
 
+# What each failure_reason of an :ExecutionRecord means, for the crate's readers.
+FAILURE_REASONS = {
+    "service_failed": "The service could not be started or did not finish successfully.",
+    "worker_lost": "The worker lost its claim before the service's result was saved.",
+}
+
+
 def _count(n, noun):
     return f"{n} {noun}" + ("" if n == 1 else "s")
 
 
-def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="Ararat Workflow", workflow_sha256=""):
+def build_rocrate_provenance(
+    nodes, edges, records, policy_info, workflow_name="Ararat Workflow", workflow_sha256="", *, run_is_active=False,
+):
     """
     Builds an RO-Crate 1.1 JSON-LD document for an Ararat workflow.
 
@@ -523,10 +559,11 @@ def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="
                 "@type": ["SoftwareApplication", "prov:Agent"],
                 "name": worker_id,
             }
-        action_status = completed if str(rec.get("status", "COMPLETED")) == "COMPLETED" else failed
+        succeeded = str(rec.get("status", "COMPLETED")) == "COMPLETED"
+        action_status = completed if succeeded else failed
         act_id = f"#exec-{idx}-{node_id}"
         out_id = f"#output-{idx}-{node_id}"
-        executions.append({
+        execution = {
             "@id": act_id,
             "@type": ["CreateAction", "prov:Activity"],
             "name": f"Execute {node_name} ({node_id})",
@@ -541,16 +578,24 @@ def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="
                 "image": rec.get("image", ""),
                 "policy": rec.get("policy", policy_name),
             },
-            "result": {"@id": out_id},
-        })
-        outputs.append({
-            "@id": out_id,
-            "@type": "CreativeWork",
-            "name": f"Output of {node_name} ({node_id})",
-            "sha256": rec.get("output_sha256", ""),
-            "contentSize": rec.get("output_bytes", 0),
-            "encodingFormat": "application/json",
-        })
+        }
+        executions.append(execution)
+        if succeeded:
+            execution["result"] = {"@id": out_id}
+            outputs.append({
+                "@id": out_id,
+                "@type": "CreativeWork",
+                "name": f"Output of {node_name} ({node_id})",
+                "sha256": rec.get("output_sha256", ""),
+                "contentSize": rec.get("output_bytes", 0),
+                "encodingFormat": "application/json",
+            })
+        else:
+            # A failed attempt has no output. Older records still hold the digest of an empty one.
+            reason = rec.get("failure_reason")
+            if reason:
+                execution["error"] = FAILURE_REASONS.get(reason, reason)
+                execution["ararat:failureReason"] = reason
         controls.append({
             "@id": f"#control-{idx}-{node_id}",
             "@type": "ControlAction",
@@ -566,16 +611,20 @@ def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="
     ]
     run_entities = []
     if records:
-        run_status = failed if any(e["actionStatus"] == failed for e in executions) else completed
-        run_end = max(e["endTime"] for e in executions)
+        if run_is_active:
+            run_status = "http://schema.org/ActiveActionStatus"
+            run_timing = {}
+        else:
+            run_status = failed if any(e["actionStatus"] == failed for e in executions) else completed
+            run_timing = {"endTime": max(e["endTime"] for e in executions)}
         run_entities = [
             {
                 "@id": "#run",
                 "@type": "CreateAction",
                 "name": f"Run of {workflow_name}",
                 "instrument": {"@id": wf_id},
-                "endTime": run_end,
                 "actionStatus": run_status,
+                **run_timing,
             },
             ARARAT_ENGINE,
             {
@@ -585,8 +634,8 @@ def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="
                 "instrument": {"@id": ARARAT_ENGINE["@id"]},
                 "object": [{"@id": c["@id"]} for c in controls],
                 "result": {"@id": "#run"},
-                "endTime": run_end,
                 "actionStatus": run_status,
+                **run_timing,
             },
         ]
 
@@ -650,10 +699,27 @@ def get_provenance_neo4j(driver):
     a Workflow Run RO-Crate JSON-LD provenance bundle alongside query latency.
     """
     t0 = time.perf_counter_ns()
+    nodes = []
+    run_is_active = False
     with driver.session() as session:
-        nodes = [dict(r) for r in session.run(
-            "MATCH (n:ServiceNode) RETURN n.id AS id, n.name AS name, n.platform AS platform, n.image AS image, n.status AS status ORDER BY n.id"
-        )]
+        # A PENDING node can be ready between claims. Match the scheduler's ALL and ANY rules.
+        node_rows = session.run(
+            "MATCH (n:ServiceNode) "
+            "RETURN n.id AS id, n.name AS name, n.platform AS platform, n.image AS image, n.status AS status, "
+            "       (n.status = 'RUNNING' OR (n.status = 'PENDING' AND ("
+            "         (coalesce(n.join_mode, 'ALL') = 'ALL' "
+            "          AND NOT EXISTS { MATCH (n)<-[:INFLOW]-(:Hyperedge {status: 'IDLE'}) }) "
+            "         OR (n.join_mode = 'ANY' AND ("
+            "           NOT EXISTS { MATCH (n)<-[:INFLOW]-(:Hyperedge) } "
+            "           OR EXISTS { MATCH (n)<-[:INFLOW]-(:Hyperedge {status: 'ACTIVE'}) }"
+            "         ))"
+            "       ))) AS has_active_work ORDER BY n.id"
+        )
+        for row in node_rows:
+            node = dict(row)
+            if node.pop("has_active_work", False):
+                run_is_active = True
+            nodes.append(node)
         edges = [dict(r) for r in session.run(
             "MATCH (s:ServiceNode)-[:OUTFLOW]->(e:Hyperedge)-[:INFLOW]->(d:ServiceNode) "
             "RETURN e.id AS id, e.label AS label, e.is_blocking AS is_blocking, "
@@ -664,7 +730,8 @@ def get_provenance_neo4j(driver):
             "MATCH (r:ExecutionRecord) "
             "RETURN r.node_id AS node_id, r.node_name AS node_name, r.worker_id AS worker_id, "
             "r.status AS status, r.timestamp_utc AS timestamp_utc, r.output_sha256 AS output_sha256, "
-            "r.output_bytes AS output_bytes, r.platform AS platform, r.image AS image, r.policy AS policy "
+            "r.output_bytes AS output_bytes, r.platform AS platform, r.image AS image, r.policy AS policy, "
+            "r.failure_reason AS failure_reason "
             "ORDER BY r.timestamp_utc, r.node_id"
         )]
         pol_rec = session.run(
@@ -672,9 +739,61 @@ def get_provenance_neo4j(driver):
         ).single()
     latency_ms = round((time.perf_counter_ns() - t0) / 1e6, 3)
     pol_info = dict(pol_rec) if pol_rec is not None else {"policy": "LATENCY_FIRST"}
-    crate = build_rocrate_provenance(nodes, edges, records, pol_info)
+    crate = build_rocrate_provenance(nodes, edges, records, pol_info, run_is_active=run_is_active)
     crate["ararat:exportLatencyMs"] = latency_ms
     return crate
+
+
+def get_topology_neo4j(driver):
+    """Read the nodes and edges, retrying if a topology replacement overlaps the read."""
+    from neo4j.exceptions import ClientError, TransientError
+
+    with driver.session() as session:
+        for _ in range(3):
+            try:
+                # A reload or hot-swap can commit between reads. Compare both sets
+                # of database elements in one transaction to detect reused workflow IDs.
+                with session.begin_transaction() as tx:
+                    nodes = [dict(row) for row in tx.run(
+                        "MATCH (n:ServiceNode) RETURN n.id AS id, n.name AS name, "
+                        "coalesce(n.join_mode, 'ALL') AS join_mode, n.status AS status, "
+                        "n.last_output AS last_output, elementId(n) AS element_id ORDER BY n.id"
+                    )]
+                    edges = [dict(row) for row in tx.run(
+                        "MATCH (s:ServiceNode)-[:OUTFLOW]->(e:Hyperedge)-[:INFLOW]->(d:ServiceNode) "
+                        "WITH e, collect(DISTINCT s.id) AS sources, min(s.id) AS source, "
+                        "collect(DISTINCT d.id) AS destinations "
+                        "RETURN e.id AS id, e.label AS label, e.status AS status, e.is_blocking AS is_blocking, "
+                        "e[$feedback_override_key] AS is_feedback, "
+                        "sources, source, destinations, elementId(e) AS element_id ORDER BY e.id",
+                        feedback_override_key="is_feedback_override",
+                    )]
+                    current = tx.run(
+                        "MATCH (n:ServiceNode) WITH collect(elementId(n)) AS node_elements "
+                        "OPTIONAL MATCH (e:Hyperedge) "
+                        "WHERE EXISTS { MATCH (:ServiceNode)-[:OUTFLOW]->(e) } "
+                        "AND EXISTS { MATCH (e)-[:INFLOW]->(:ServiceNode) } "
+                        "RETURN node_elements, collect(elementId(e)) AS edge_elements"
+                    ).single()
+            except TransientError:
+                continue
+            except ClientError as exc:
+                if exc.code != "Neo.ClientError.Statement.EntityNotFound":
+                    raise
+                continue
+
+            if (
+                {node.pop("element_id") for node in nodes} != set(current["node_elements"])
+                or {edge.pop("element_id") for edge in edges} != set(current["edge_elements"])
+            ):
+                continue
+            node_ids = {node["id"] for node in nodes}
+            if all(node_ids.issuperset(edge["sources"]) and node_ids.issuperset(edge["destinations"]) for edge in edges):
+                for edge in edges:
+                    if edge.get("is_feedback") is None:
+                        edge.pop("is_feedback", None)
+                return {"nodes": nodes, "edges": edges}
+    return None
 
 
 def make_handler(driver, api_token=None, *, max_body_bytes=DEFAULT_LIMITS.max_body_bytes):
@@ -737,24 +856,11 @@ def make_handler(driver, api_token=None, *, max_body_bytes=DEFAULT_LIMITS.max_bo
             elif self.path == "/provenance":
                 self._send_json(200, get_provenance_neo4j(driver), content_type="application/ld+json")
             elif self.path == "/topology":
-                with driver.session() as session:
-                    nodes = [dict(r) for r in session.run(
-                        "MATCH (n:ServiceNode) RETURN n.id AS id, n.name AS name, "
-                        "coalesce(n.join_mode, 'ALL') AS join_mode, n.status AS status, n.last_output AS last_output ORDER BY n.id"
-                    )]
-                    # Use a property parameter because older databases may not know this key yet.
-                    edges = [dict(r) for r in session.run(
-                        "MATCH (s:ServiceNode)-[:OUTFLOW]->(e:Hyperedge)-[:INFLOW]->(d:ServiceNode) "
-                        "RETURN e.id AS id, e.label AS label, e.status AS status, e.is_blocking AS is_blocking, "
-                        "e[$feedback_override_key] AS is_feedback, "
-                        "collect(DISTINCT s.id) AS sources, min(s.id) AS source, "
-                        "collect(DISTINCT d.id) AS destinations ORDER BY e.id",
-                        feedback_override_key="is_feedback_override",
-                    )]
-                for edge in edges:
-                    if edge.get("is_feedback") is None:
-                        edge.pop("is_feedback", None)
-                self._send_json(200, {"nodes": nodes, "edges": edges})
+                topology = get_topology_neo4j(driver)
+                if topology is None:
+                    self._send_json(503, {"error": "Workflow topology is temporarily unavailable. Please retry."})
+                else:
+                    self._send_json(200, topology)
             else:
                 self._send_json(404, {"error": "Not found"})
 

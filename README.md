@@ -132,7 +132,7 @@ Ararat/
 For step-by-step instructions on creating and running custom YAML workflows, see [docs/Tutorial.md](docs/Tutorial.md). For full YAML schema fields, programmatic Mojo APIs, and Northbound HTTP endpoints, see [docs/USER-GUIDE.md](docs/USER-GUIDE.md).
 
 ### Prerequisites and Setup
-Ararat uses **Pixi** (targeting `linux-64` for Mojo) and **Docker** for Neo4j (`docker-compose.yml`).
+Ararat uses **Pixi** (targeting `linux-64` and Apple Silicon `osx-arm64` for Mojo) and **Docker** for Neo4j (`docker-compose.yml`).
 
 ```bash
 bash setup.sh
@@ -163,6 +163,8 @@ bash setup.sh
    pixi run python scripts/generate_policy_plots.py
    pixi run python scripts/generate_fair_eo_plot.py
    ```
+
+Open `scripts/benchmark-explorer/index.html` from a local checkout in a browser and choose `scripts/benchmark_results.json` to compare protocols offline.
 
 ### Running Use Cases, CLI, and Tests
 

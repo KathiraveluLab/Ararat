@@ -8,10 +8,11 @@ import glob
 import os
 import sys
 import unittest
+from unittest.mock import MagicMock
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from scripts.northbound_api import build_rocrate_provenance  # noqa: E402
+from scripts.northbound_api import build_rocrate_provenance, get_provenance_neo4j  # noqa: E402
 
 try:
     import yaml  # noqa: F401
@@ -207,6 +208,33 @@ class TestRunProvenance(unittest.TestCase):
         self.assertEqual(runs[0]["endTime"], "2026-12-01T10:00:03+00:00")
         self.assertIn(runs[0]["@id"], ref_ids(self.graph["./"]["mentions"]))
 
+    def test_active_run_keeps_recorded_node_end_time(self):
+        crate = build_rocrate_provenance(
+            NODES, EDGES, RECORDS[:1], {"policy": "LATENCY_FIRST"}, run_is_active=True,
+        )
+        graph = by_id(crate)
+        for action in ("#run", "#organize"):
+            self.assertEqual(graph[action]["actionStatus"], "http://schema.org/ActiveActionStatus")
+            self.assertNotIn("endTime", graph[action])
+        self.assertEqual(graph["#exec-0-0"]["actionStatus"], "http://schema.org/CompletedActionStatus")
+        self.assertEqual(graph["#exec-0-0"]["endTime"], RECORDS[0]["timestamp_utc"])
+
+    def test_live_export_keeps_run_active_between_task_claims(self):
+        nodes = [
+            dict(NODES[0], status="COMPLETED", has_active_work=False),
+            dict(NODES[1], status="PENDING", has_active_work=True),
+        ]
+        driver = MagicMock()
+        session = driver.session.return_value.__enter__.return_value
+        policy = MagicMock()
+        policy.single.return_value = None
+        session.run.side_effect = [nodes, EDGES[:1], RECORDS[:1], policy]
+
+        graph = by_id(get_provenance_neo4j(driver))
+
+        self.assertEqual(graph["#run"]["actionStatus"], "http://schema.org/ActiveActionStatus")
+        self.assertNotIn("endTime", graph["#run"])
+
     def test_each_execution_is_an_action_of_its_node(self):
         # Process Run Crate: the action's instrument is the tool that ran, not the whole workflow.
         execs = self.executions()
@@ -272,6 +300,26 @@ class TestRunProvenance(unittest.TestCase):
         self.assertEqual(statuses["#run"], failed)
         self.assertEqual(statuses["#organize"], failed)
         self.assertEqual(statuses["#exec-0-0"], "http://schema.org/CompletedActionStatus")
+
+    def test_failed_execution_has_a_reason_and_no_output(self):
+        known = dict(_record(NODES[1], "FAILED", "2026-12-01T10:00:04+00:00"), failure_reason="worker_lost")
+        other = dict(_record(NODES[1], "FAILED", "2026-12-01T10:00:05+00:00"), failure_reason="out_of_memory")
+        # Records written before the reason was stored, with the digest of an empty output.
+        older = dict(_record(NODES[1], "FAILED", "2026-12-01T10:00:06+00:00"),
+                     output_sha256="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", output_bytes=0)
+        graph = by_id(crate_with_runs(RECORDS + [known, other, older]))
+
+        self.assertEqual(graph["#exec-3-1"]["ararat:failureReason"], "worker_lost")
+        self.assertIn("lost its claim", graph["#exec-3-1"]["error"])
+        self.assertEqual(graph["#exec-4-1"]["error"], "out_of_memory")
+        self.assertNotIn("error", graph["#exec-5-1"])
+        for idx in (3, 4, 5):
+            self.assertNotIn("result", graph[f"#exec-{idx}-1"])
+            self.assertNotIn(f"#output-{idx}-1", graph)
+        for idx, record in enumerate(RECORDS):
+            action = graph[f"#exec-{idx}-{record['node_id']}"]
+            self.assertIn(action["result"]["@id"], graph)
+            self.assertNotIn("error", action)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 from std.python import Python, PythonObject
 from std.collections import Dict, List
-from src.infra.launcher import ServiceLauncher
+from src.infra.launcher import ServiceLauncher, output_summary
 from src.controller.worker_lease import WorkerLease, lock_claim
 from src.infra.parser import WorkflowParser
 from src.core.workflow_node import WorkflowNode
@@ -181,6 +181,7 @@ struct Neo4jOrchestrator:
     var driver: PythonObject
     var launcher: ServiceLauncher
     var lease_ms: Int
+    var idle_message: String  # What the last pass without a ready node printed.
 
     def __init__(out self, uri: String, auth_user: String, auth_pass: String, lease_ms: Int = 30_000) raises:
         """
@@ -189,6 +190,7 @@ struct Neo4jOrchestrator:
         if lease_ms < 300 or lease_ms > 86_400_000:
             raise Error("Worker lease must be between 300 and 86400000 milliseconds")
         self.lease_ms = lease_ms
+        self.idle_message = ""
         var neo4j = Python.import_module("neo4j")
         var builtins = Python.import_module("builtins")
         var auth_list = builtins.list()
@@ -222,7 +224,8 @@ struct Neo4jOrchestrator:
 
     def initialize_workflow(self, nodes: List[WorkflowNode], edges: List[Hyperedge]) raises:
         """
-        Persists a DHG workflow (ServiceNodes and intermediate Hyperedge vertices) into Neo4j.
+        Replaces the saved DHG workflow (ServiceNodes and intermediate Hyperedge vertices) in Neo4j
+        in one transaction, so workers see either the old workflow or the complete new one.
         Initializes all ServiceNodes to PENDING, forward hyperedges to IDLE, and cycle-closing
         feedback hyperedges (see detect_feedback_edges) to ACTIVE (is_feedback=true) so closed-loop workflows
         bootstrap without deadlocking the entry node.
@@ -258,66 +261,75 @@ struct Neo4jOrchestrator:
         var feedback_ids = detect_feedback_edges(edges)
         self.ensure_indexes()
         var session = self.driver.session()
-        session.run("MATCH (n:ServiceNode) DETACH DELETE n")
-        session.run("MATCH (e:Hyperedge) DETACH DELETE e")
-        session.run("MATCH (r:ExecutionRecord) DETACH DELETE r")
+        try:
+            var tx = session.begin_transaction()
+            # Workers must never see a node without its hyperedges. Lock the old nodes
+            # in the same order as a hot-swap, so a busy worker finishes its write first.
+            tx.run(
+                "MATCH (n:ServiceNode) WITH n ORDER BY n.id "
+                "SET n._load_lock = true REMOVE n._load_lock"
+            ).consume()
+            tx.run("MATCH (n:ServiceNode) DETACH DELETE n")
+            tx.run("MATCH (e:Hyperedge) DETACH DELETE e")
+            tx.run("MATCH (r:ExecutionRecord) DETACH DELETE r")
 
-        var create_node_q = (
-            "CREATE (:ServiceNode {id: $id, name: $name, platform: $platform, "
-            "image: $image, join_mode: $join_mode, retry_on_worker_loss: $retry_on_worker_loss, status: 'PENDING', last_output: ''})"
-        )
-        for i in range(len(nodes)):
-            var node = nodes[i].copy()
-            var params = Python.dict()
-            params["id"] = node.id
-            params["name"] = node.name
-            params["platform"] = node.platform
-            params["image"] = node.image
-            params["join_mode"] = node.join_mode
-            params["retry_on_worker_loss"] = node.retry_on_worker_loss
-            session.run(create_node_q, params)
+            var create_node_q = (
+                "CREATE (:ServiceNode {id: $id, name: $name, platform: $platform, "
+                "image: $image, join_mode: $join_mode, retry_on_worker_loss: $retry_on_worker_loss, status: 'PENDING', last_output: ''})"
+            )
+            for i in range(len(nodes)):
+                var node = nodes[i].copy()
+                var params = Python.dict()
+                params["id"] = node.id
+                params["name"] = node.name
+                params["platform"] = node.platform
+                params["image"] = node.image
+                params["join_mode"] = node.join_mode
+                params["retry_on_worker_loss"] = node.retry_on_worker_loss
+                tx.run(create_node_q, params)
 
-        var create_edge_q = (
-            "CREATE (:Hyperedge {id: $id, label: $label, status: $status, "
-            "is_blocking: $is_blocking, is_feedback: $is_feedback, "
-            "is_feedback_override: $is_feedback_override, ack_status: 'NONE'})"
-        )
-        var link_out_q = (
-            "MATCH (src:ServiceNode {id: $src}), (e:Hyperedge {id: $eid}) "
-            "CREATE (src)-[:OUTFLOW]->(e)"
-        )
-        var link_in_q = (
-            "MATCH (e:Hyperedge {id: $eid}), (dst:ServiceNode {id: $dst}) "
-            "CREATE (e)-[:INFLOW]->(dst)"
-        )
-        for i in range(len(edges)):
-            var edge = edges[i].copy()
-            var is_fb = edge.id in feedback_ids
-            var init_status = String("ACTIVE") if is_fb else String("IDLE")
-            var eparams = Python.dict()
-            eparams["id"] = edge.id
-            eparams["label"] = edge.label
-            eparams["status"] = init_status
-            eparams["is_blocking"] = edge.is_blocking
-            eparams["is_feedback"] = is_fb
-            eparams["is_feedback_override"] = Python.none()
-            if edge.is_feedback is not None:
-                eparams["is_feedback_override"] = edge.is_feedback.value()
-            session.run(create_edge_q, eparams)
+            var create_edge_q = (
+                "CREATE (:Hyperedge {id: $id, label: $label, status: $status, "
+                "is_blocking: $is_blocking, is_feedback: $is_feedback, "
+                "is_feedback_override: $is_feedback_override, ack_status: 'NONE'})"
+            )
+            var link_out_q = (
+                "MATCH (src:ServiceNode {id: $src}), (e:Hyperedge {id: $eid}) "
+                "CREATE (src)-[:OUTFLOW]->(e)"
+            )
+            var link_in_q = (
+                "MATCH (e:Hyperedge {id: $eid}), (dst:ServiceNode {id: $dst}) "
+                "CREATE (e)-[:INFLOW]->(dst)"
+            )
+            for i in range(len(edges)):
+                var edge = edges[i].copy()
+                var is_fb = edge.id in feedback_ids
+                var init_status = String("ACTIVE") if is_fb else String("IDLE")
+                var eparams = Python.dict()
+                eparams["id"] = edge.id
+                eparams["label"] = edge.label
+                eparams["status"] = init_status
+                eparams["is_blocking"] = edge.is_blocking
+                eparams["is_feedback"] = is_fb
+                eparams["is_feedback_override"] = Python.none()
+                if edge.is_feedback is not None:
+                    eparams["is_feedback_override"] = edge.is_feedback.value()
+                tx.run(create_edge_q, eparams)
 
-            for si in range(len(edge.source_ids)):
-                var oparams = Python.dict()
-                oparams["src"] = edge.source_ids[si]
-                oparams["eid"] = edge.id
-                session.run(link_out_q, oparams)
+                for si in range(len(edge.source_ids)):
+                    var oparams = Python.dict()
+                    oparams["src"] = edge.source_ids[si]
+                    oparams["eid"] = edge.id
+                    tx.run(link_out_q, oparams)
 
-            for j in range(len(edge.destination_ids)):
-                var iparams = Python.dict()
-                iparams["eid"] = edge.id
-                iparams["dst"] = edge.destination_ids[j]
-                session.run(link_in_q, iparams)
-
-        session.close()
+                for j in range(len(edge.destination_ids)):
+                    var iparams = Python.dict()
+                    iparams["eid"] = edge.id
+                    iparams["dst"] = edge.destination_ids[j]
+                    tx.run(link_in_q, iparams)
+            tx.commit()
+        finally:
+            session.close()
         print("[Neo4j Orchestrator] Initialized workflow in Neo4j (" + String(len(nodes)) + " nodes, " + String(len(edges)) + " hyperedges).")
 
     def set_active_policy(self, policy: String) raises:
@@ -672,8 +684,12 @@ struct Neo4jOrchestrator:
             _ = self.recover_expired_claims(session)
             var record = self.claim_next_ready_node(session, worker_id, worker_slot)
             if record is None:
-                print("   [Control Plane] No pending ready nodes found. Workflow completed or blocked.")
+                var message = self._describe_idle(session)
+                if message != self.idle_message:  # Polling workers get here many times a second.
+                    print("   [Control Plane] " + message)
+                    self.idle_message = message^
                 return False
+            self.idle_message = ""
 
             var node_id = Int(py=record["id"])
             var name = String(record["name"])
@@ -686,9 +702,9 @@ struct Neo4jOrchestrator:
             var output = String("COMPLETED_LOCAL")
             if platform != "" and image != "":
                 var lease = WorkerLease(session, node_id, token, self.lease_ms)
-                var result = self.launcher.launch_monitored(platform, image, self.lease_ms // 3, lease)
+                var result = self.launcher.launch_monitored(platform, image, self.lease_ms, lease)
                 if not result[0]:
-                    _ = self._mark_node_failed(session, node_id, token)
+                    _ = self._mark_node_failed(session, node_id, token, result[1])
                     return False
                 output = result[1].copy()
 
@@ -698,6 +714,23 @@ struct Neo4jOrchestrator:
             return True
         finally:
             session.close()
+
+    def _describe_idle(self, session: PythonObject) raises -> String:
+        """Say why no node is ready: other workers still hold claims, or nothing is left to run."""
+        var claims = Python.import_module("builtins").list(session.run(
+            "MATCH (n:ServiceNode {status: 'RUNNING'}) "
+            "WHERE n.claim_token IS NOT NULL AND n.claim_expires_ms IS NOT NULL "
+            "RETURN n.id AS id, n.name AS name, n.claimed_by AS worker ORDER BY n.id"
+        ))
+        if len(claims) == 0:
+            return "No pending ready nodes found. Workflow completed or blocked."
+        var message = String("Waiting for ")
+        for i in range(len(claims)):
+            if i > 0:
+                message += ", "
+            var claim = claims[i]
+            message += "Node " + String(claim["id"]) + " (" + String(claim["name"]) + ", claimed by " + String(claim["worker"]) + ")"
+        return message + " to complete or its claim to expire."
 
     def report_failed_nodes(self) raises -> Bool:
         """Report terminal failures and claims that have no live owner."""
@@ -709,7 +742,8 @@ struct Neo4jOrchestrator:
                 "WHERE n.status = 'FAILED' OR (n.status = 'RUNNING' AND "
                 "(n.claim_token IS NULL OR n.claim_expires_ms IS NULL "
                 "OR n.claim_expires_ms <= datetime.realtime().epochMillis)) "
-                "RETURN n.id AS id, n.name AS name, n.status AS status, n.failure_reason AS reason ORDER BY n.id"
+                "RETURN n.id AS id, n.name AS name, n.status AS status, n.failure_reason AS reason, "
+                "coalesce(n.failure_detail, '') AS detail ORDER BY n.id"
             ))
             if len(records) == 0:
                 return True
@@ -722,6 +756,8 @@ struct Neo4jOrchestrator:
                     description = "has an abandoned or untracked worker claim"
                 elif record["reason"] is not None and String(record["reason"]) == "worker_lost":
                     description = "failed after losing its worker"
+                elif String(record.get("detail", "")) != "":
+                    description = "failed: " + String(record["detail"])
                 print("   -> Node " + String(record["id"]) + " (" + String(record["name"]) + ") " + description)
             print("="*40)
             return False
@@ -797,21 +833,26 @@ struct Neo4jOrchestrator:
         node_id: Int,
         worker_id: String,
         status: String,
-        output_summary: String,
+        output: String,
         failure_reason: String = "",
+        failure_detail: String = "",
     ) raises:
         """
-        Appends an immutable :ExecutionRecord provenance vertex with SHA-256 output digest,
-        UTC timestamp, worker identity, runtime image, and active placement policy.
+        Appends an immutable :ExecutionRecord provenance vertex with the size and SHA-256 digest
+        of the complete output, UTC timestamp, worker identity, runtime image, and active
+        placement policy. A failed attempt has no output, so its record has no digest or size.
         """
         var hashlib = Python.import_module("hashlib")
         var dt_mod = Python.import_module("datetime")
         var builtins = Python.import_module("builtins")
 
-        var raw_bytes = builtins.str(output_summary).encode("utf-8")
-        var sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+        var sha256_hex = Python.none()
+        var out_len = Python.none()
+        if status == "COMPLETED":
+            var raw_bytes = builtins.str(output).encode("utf-8")
+            sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+            out_len = builtins.len(raw_bytes)
         var ts_utc = dt_mod.datetime.now(dt_mod.timezone.utc).isoformat()
-        var out_len = builtins.len(raw_bytes)
 
         var prov_query = (
             "MATCH (n:ServiceNode {id: $node_id}) "
@@ -820,7 +861,8 @@ struct Neo4jOrchestrator:
             "node_id: n.id, node_name: n.name, worker_id: $worker_id, "
             "status: $status, timestamp_utc: $ts, output_sha256: $sha256, "
             "output_bytes: $out_bytes, platform: n.platform, image: n.image, "
-            "policy: coalesce(p.policy, 'LATENCY_FIRST'), failure_reason: $failure_reason})"
+            "policy: coalesce(p.policy, 'LATENCY_FIRST'), failure_reason: $failure_reason, "
+            "failure_detail: $failure_detail})"
         )
         var params = Python.dict()
         params["node_id"] = node_id
@@ -830,10 +872,11 @@ struct Neo4jOrchestrator:
         params["sha256"] = sha256_hex
         params["out_bytes"] = out_len
         params["failure_reason"] = failure_reason
+        params["failure_detail"] = failure_detail
         session.run(prov_query, params).consume()
 
     def _mark_node_completed(
-        self, session: PythonObject, node_id: Int, claim_token: String, output_summary: String = ""
+        self, session: PythonObject, node_id: Int, claim_token: String, output: String = ""
     ) raises -> Bool:
         """Finalize only the current attempt, together with its graph and provenance changes."""
         var tx = session.begin_transaction()
@@ -842,8 +885,8 @@ struct Neo4jOrchestrator:
             if claim is None:
                 return False
             var worker = String(claim["worker"])
-            var records = self._complete_and_activate(tx, node_id, output_summary)
-            self._record_execution_provenance(tx, node_id, worker, "COMPLETED", output_summary)
+            var records = self._complete_and_activate(tx, node_id, output_summary(output))
+            self._record_execution_provenance(tx, node_id, worker, "COMPLETED", output)
             tx.commit()
             print("   [Control Plane] Node " + String(node_id) + " marked COMPLETED.")
             for i in range(len(records)):
@@ -855,13 +898,13 @@ struct Neo4jOrchestrator:
             tx.close()
 
     def _complete_and_activate(
-        self, tx: PythonObject, node_id: Int, output_summary: String
+        self, tx: PythonObject, node_id: Int, summary: String
     ) raises -> PythonObject:
         """Activate ready outbound edges and reset feedback iterations in the caller's transaction."""
         var complete_query = (
             "MATCH (n:ServiceNode {id: $node_id}) "
             "SET n.status = 'COMPLETED', n.last_output = $output, n.crash_replays = 0 "
-            "REMOVE n.claim_token, n.claim_expires_ms, n.claimed_by, n.failure_reason "
+            "REMOVE n.claim_token, n.claim_expires_ms, n.claimed_by, n.failure_reason, n.failure_detail "
             "WITH n "
             "OPTIONAL MATCH (n)-[:OUTFLOW]->(edge:Hyperedge) "
             "FOREACH (_ IN CASE WHEN edge IS NOT NULL THEN [1] ELSE [] END | "
@@ -880,7 +923,7 @@ struct Neo4jOrchestrator:
         )
         var parameters = Python.dict()
         parameters["node_id"] = node_id
-        parameters["output"] = output_summary
+        parameters["output"] = summary
 
         var builtins = Python.import_module("builtins")
         var result = tx.run(complete_query, parameters)
@@ -915,29 +958,34 @@ struct Neo4jOrchestrator:
             tx.run(reset_loop_q, reset_params).consume()
         return records^
 
-    def _mark_node_failed(self, session: PythonObject, node_id: Int, claim_token: String) raises -> Bool:
-        """Fail only the current attempt."""
+    def _mark_node_failed(
+        self, session: PythonObject, node_id: Int, claim_token: String, detail: String = ""
+    ) raises -> Bool:
+        """Fail only the current attempt. The detail says what went wrong in the service."""
         var tx = session.begin_transaction()
         try:
             var claim = lock_claim(tx, node_id, claim_token, False)
             if claim is None:
                 return False
-            self._fail_claimed_node(tx, node_id, String(claim["worker"]), "service_failed")
+            self._fail_claimed_node(tx, node_id, String(claim["worker"]), "service_failed", detail)
             tx.commit()
             print("   [Control Plane] Node " + String(node_id) + " marked FAILED.")
             return True
         finally:
             tx.close()
 
-    def _fail_claimed_node(self, tx: PythonObject, node_id: Int, worker: String, reason: String) raises:
+    def _fail_claimed_node(
+        self, tx: PythonObject, node_id: Int, worker: String, reason: String, detail: String = ""
+    ) raises:
         var params = Python.dict()
         params["node_id"] = node_id
         params["reason"] = reason
+        params["detail"] = detail
         tx.run(
             "MATCH (n:ServiceNode {id: $node_id}) "
-            "SET n.status = 'FAILED', n.failure_reason = $reason "
+            "SET n.status = 'FAILED', n.failure_reason = $reason, n.failure_detail = $detail "
             "REMOVE n.claim_token, n.claim_expires_ms, n.claimed_by",
             params,
         ).consume()
-        self._record_execution_provenance(tx, node_id, worker, "FAILED", "", reason)
+        self._record_execution_provenance(tx, node_id, worker, "FAILED", "", reason, detail)
         self.prune_downstream(tx, node_id)

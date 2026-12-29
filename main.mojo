@@ -44,10 +44,12 @@ def run_workflow(
             else:
                 neo.initialize_workflow_from_yaml(yaml_path, place_topology)
 
+            # Provenance has to tell a worker that was lost from the one that took over.
+            var worker_id = "cli-worker-" + String(Python.import_module("uuid").uuid4().hex[:8])
             var clock = Python.import_module("time")
             var completed = 0
             while completed < iterations:
-                if neo.run_orchestration_loop("cli-worker"):
+                if neo.run_orchestration_loop(worker_id):
                     completed += 1
                 elif resume and neo.has_pending_worker_activity():
                     clock.sleep(0.1)
@@ -88,10 +90,14 @@ def main() raises:
 
     var idx = 2
     while idx < len(args):
-        if args[idx] == "--iterations" and idx + 1 < len(args):
+        if args[idx] == "--iterations":
+            if idx + 1 >= len(args) or args[idx + 1].startswith("--"):
+                raise Error("[Configuration Error] --iterations requires a number of iterations.")
             try:
                 iterations = atol(args[idx + 1])
             except:
+                if resume:
+                    raise Error("[Configuration Error] --iterations requires a number of iterations.")
                 print("[Warning] Invalid iteration count format. Defaulting to 5.")
             idx += 2
         elif args[idx] == "--backend" and idx + 1 < len(args):
@@ -110,6 +116,8 @@ def main() raises:
             except:
                 raise Error("[Configuration Error] --lease-ms requires an integer number of milliseconds.")
             idx += 2
+        elif args[idx] == "--resume" or (resume and not args[idx].startswith("--")):
+            raise Error("[Configuration Error] --resume continues the saved Neo4j workflow and cannot be combined with a workflow file.")
         else:
             idx += 1
 

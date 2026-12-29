@@ -19,6 +19,7 @@ import contextlib
 import io
 import urllib.error
 import urllib.request
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -548,8 +549,15 @@ class _FakeNeo4j:
             return _FakeResult([self.policy] if self.policy else [])
         if "ExecutionRecord" in query:
             return _FakeResult(self.records)
+        if " AS edge_elements" in query:
+            return _FakeResult([{"node_elements": [str(node["id"]) for node in self.nodes],
+                                 "edge_elements": [str(edge["id"]) for edge in self.edges]}])
         if "(e:Hyperedge)-[:INFLOW]" in query:
+            if "elementId(e) AS element_id" in query:
+                return _FakeResult([dict(edge, element_id=str(edge["id"])) for edge in self.edges])
             return _FakeResult(self.edges)
+        if "elementId(n) AS element_id" in query:
+            return _FakeResult([dict(node, element_id=str(node["id"])) for node in self.nodes])
         return _FakeResult(self.nodes)
 
 
@@ -602,6 +610,29 @@ class TestNorthboundEndpoints(_NorthboundServer):
         code, body = self._request("/topology")
         self.assertEqual(code, 200)
         self.assertEqual(body, {"nodes": self.driver.nodes, "edges": self.driver.edges})
+
+    def test_get_topology_returns_503_if_an_edge_has_missing_endpoints(self):
+        self.driver.edges = [{"id": 1, "sources": [10], "destinations": [11]}]
+        code, body = self._request("/topology")
+        self.assertEqual(code, 503)
+        self.assertIn("Please retry", body["error"])
+        self.assertEqual(self.driver.writes, [])
+
+    def test_get_topology_retries_deleted_entities_and_transient_reads(self):
+        from neo4j.exceptions import Neo4jError, TransientError
+
+        deleted = Neo4jError._hydrate_neo4j(code="Neo.ClientError.Statement.EntityNotFound", message="Deleted")
+        transient = TransientError("Try again")
+        with patch.object(self.driver, "begin_transaction", side_effect=[deleted, transient, self.driver]) as begin:
+            self.assertEqual(self._request("/topology"), (200, {"nodes": self.driver.nodes, "edges": []}))
+            self.assertEqual(begin.call_count, 3)
+
+        with patch.object(self.driver, "begin_transaction", side_effect=transient) as begin:
+            code, body = self._request("/topology")
+            self.assertEqual(code, 503)
+            self.assertIn("Please retry", body["error"])
+            self.assertEqual(begin.call_count, 3)
+        self.assertEqual(self.driver.writes, [])
 
     def test_get_policy(self):
         code, body = self._request("/policy")
@@ -668,6 +699,14 @@ class TestNorthboundEndpoints(_NorthboundServer):
         self.assertEqual((created[1]["is_blocking"], created[1]["is_feedback"]), (True, False))
         self.assertEqual((created[2]["is_blocking"], created[2]["is_feedback"]), (False, True))
 
+    def test_post_hotswap_empty_list_removes_all_edges(self):
+        code, body = self._request("/hotswap", {"edges": []})
+        self.assertEqual(code, 200)
+        self.assertEqual((body["status"], body["hyperedges"]), ("swapped", 0))
+        self.assertTrue(self.driver.committed)
+        self.assertIn(("MATCH (e:Hyperedge) DETACH DELETE e", {}), self.driver.writes)
+        self.assertEqual(self._created_edges(), {})
+
     def test_post_hotswap_validates_is_blocking(self):
         # "false" was stored as a blocking edge, because bool("false") is True.
         edge = {"id": 1, "label": "E", "source": 0, "destinations": [1]}
@@ -689,6 +728,37 @@ class TestNorthboundEndpoints(_NorthboundServer):
         self.assertEqual(code, 400)
         self.assertIn("integer 'id'", body["error"])
         self.assertEqual(self.driver.writes, [])
+
+    def test_post_hotswap_rejects_ids_outside_the_signed_64_bit_range(self):
+        # Neo4j's driver raised OverflowError on these, and the client got no reply.
+        edge = {"id": 1, "label": "E", "source": 0, "destinations": [1]}
+        for bad_id in (2 ** 63, -(2 ** 63) - 1, 10 ** 30):
+            with self.subTest(id=bad_id):
+                code, body = self._request("/hotswap", {"edges": [edge, dict(edge, id=bad_id)]})
+                self.assertEqual(code, 400)
+                self.assertIn("index 1", body["error"])
+                self.assertIn("signed 64-bit integer", body["error"])
+                self.assertEqual(self.driver.writes, [])
+        for good_id in (2 ** 63 - 1, -(2 ** 63)):
+            with self.subTest(id=good_id):
+                self.assertEqual(self._request("/hotswap", {"edges": [dict(edge, id=good_id)]})[0], 200)
+                self.assertIn(good_id, self._created_edges())
+
+    def test_post_hotswap_rejects_repeated_sources_or_destinations(self):
+        # [0, 0] was accepted and created two relationships between the same node and hyperedge.
+        edge = {"id": 1, "label": "E", "source": 0, "destinations": [1]}
+        for field, value, repeated in (("sources", [0, 0], 0), ("destinations", [1, 1], 1),
+                                       ("sources", [0, 1, 0], 0), ("destinations", [0, 1, 1], 1)):
+            with self.subTest(field=field, value=value):
+                bad = dict({"id": 2, "label": "E", "sources": [0], "destinations": [1]}, **{field: value})
+                code, body = self._request("/hotswap", {"edges": [edge, bad]})
+                self.assertEqual(code, 400)
+                self.assertIn("index 1", body["error"])
+                self.assertIn(f"'{field}' contains duplicate node ID: {repeated}", body["error"])
+                self.assertEqual(self.driver.writes, [])
+        # The same node may still be both a source and a destination (a self-loop).
+        loop = {"id": 3, "label": "SELF", "sources": [0, 1], "destinations": [1, 0]}
+        self.assertEqual(self._request("/hotswap", {"edges": [loop]})[0], 200)
 
     def test_post_hotswap_rejects_non_string_labels_before_writing(self):
         edge = {"id": 1, "label": "E", "source": 0, "destinations": [1]}
@@ -722,7 +792,9 @@ class TestNorthboundEndpoints(_NorthboundServer):
         edge = {"id": 1, "label": "E", "source": 0, "destinations": [1]}
         for payload in (
             [edge],
-            {"edges": []},
+            {},
+            {"edges": None},
+            {"edges": {}},
             {"edges": "E"},
             {"edges": [dict(edge, id="1")]},
             {"edges": [{k: v for k, v in edge.items() if k != "destinations"}]},
@@ -739,6 +811,7 @@ class TestNorthboundEndpoints(_NorthboundServer):
                 self.assertEqual(code, 400)
                 self.assertIn("error", body)
         self.assertEqual(self.driver.writes, [])
+        self.assertFalse(self.driver.committed)
 
     def test_post_rejects_invalid_content_length(self):
         # A negative length made the server read until the client hung up, blocking every other request.
@@ -782,6 +855,45 @@ class TestNorthboundBearerAuth(_NorthboundServer):
         for path in ("/topology", "/policy", "/provenance"):
             with self.subTest(path=path):
                 self.assertEqual(self._request(path)[0], 200)
+
+    def test_wrong_token_with_non_ascii_characters_gets_401(self):
+        # The comparison raised TypeError on non-ASCII text, and the client got no reply.
+        for name, wire in (("latin-1", "café"), ("utf-8", _utf8_on_the_wire("café")), ("utf-8", _utf8_on_the_wire("日本語"))):
+            with self.subTest(encoding=name, token=wire):
+                code, body = self._request("/policy", {"policy": "CARBON_AWARE"},
+                                           headers={"Authorization": "Bearer " + wire})
+                self.assertEqual(code, 401)
+                self.assertIn("Unauthorized", body["error"])
+        self.assertEqual(self.driver.writes, [])
+
+
+def _utf8_on_the_wire(token):
+    """urllib writes header values as latin-1, so this makes it send the token's UTF-8 bytes."""
+    return token.encode("utf-8").decode("latin-1")
+
+
+class TestNorthboundNonAsciiToken(_NorthboundServer):
+    # Ends in "à" (UTF-8 bytes C3 A0): str.strip() would remove the A0 byte as a no-break space.
+    api_token = "pässwordà"
+
+    def _post(self, auth):
+        return self._request("/policy", {"policy": "CARBON_AWARE"}, headers={"Authorization": auth} if auth else None)
+
+    def test_correct_token_is_accepted_in_either_encoding(self):
+        # With a non-ASCII server token, every request that sent a token got no reply, even the correct one.
+        for name, wire in (("utf-8", _utf8_on_the_wire(self.api_token)), ("latin-1", self.api_token)):
+            with self.subTest(encoding=name):
+                self.assertEqual(self._post("Bearer " + wire)[0], 200)
+                self.assertNotEqual(self.driver.writes, [])
+                self.driver.writes = []
+
+    def test_wrong_or_missing_token_gets_401(self):
+        for auth in (None, "Bearer wrong", "Bearer passworda", "Bearer pässword", "Bearer " + _utf8_on_the_wire("pässword")):
+            with self.subTest(auth=auth):
+                code, body = self._post(auth)
+                self.assertEqual(code, 401)
+                self.assertIn("Unauthorized", body["error"])
+        self.assertEqual(self.driver.writes, [])
 
 
 class TestDomainScriptsAndJsonPipeline(unittest.TestCase):
@@ -894,6 +1006,19 @@ class TestNorthboundAndBandwidth(unittest.TestCase):
         self.assertFalse(check_bearer_auth({"Authorization": "Basic abc"}, "secret-token"))
         self.assertFalse(check_bearer_auth({"Authorization": "Bearer wrong"}, "secret-token"))
         self.assertTrue(check_bearer_auth({"Authorization": "Bearer secret-token"}, "secret-token"))
+
+    def test_bearer_token_auth_with_non_ascii_tokens(self):
+        from scripts.northbound_api import check_bearer_auth
+        # A token outside latin-1 can only arrive as UTF-8 bytes, which http.server decodes as latin-1.
+        token = "日本語"
+        on_the_wire = token.encode("utf-8").decode("latin-1")
+        self.assertTrue(check_bearer_auth({"Authorization": "Bearer " + on_the_wire}, token))
+        self.assertTrue(check_bearer_auth({"Authorization": "Bearer " + token}, token))
+        for wrong in ("???", "日本", "wrong", on_the_wire + "x"):
+            with self.subTest(wrong=wrong):
+                self.assertFalse(check_bearer_auth({"Authorization": "Bearer " + wrong}, token))
+        # ASCII whitespace around the token is still ignored, as before.
+        self.assertTrue(check_bearer_auth({"Authorization": "Bearer  secret-token \t"}, "secret-token"))
 
     def test_rocrate_provenance_structure(self):
         from scripts.northbound_api import build_rocrate_provenance

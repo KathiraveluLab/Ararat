@@ -203,7 +203,7 @@ struct AraratOrchestrator:
                     print("   [Orchestrator] ERROR: Service execution failed for Node " + String(node.id) + ": " + String(err))
                     self.node_status[node.id] = "FAILED"
                     # node_status is overwritten by later passes, so keep a separate record
-                    self.failures.append("Node " + String(node.id) + " (" + node.name + ") failed in iteration " + String(self.pass_count))
+                    self.failures.append("Node " + String(node.id) + " (" + node.name + ") failed in iteration " + String(self.pass_count) + ": " + String(err))
                     execution_success = False
             else:
                 var dummy_input = Dict[String, Float64]()

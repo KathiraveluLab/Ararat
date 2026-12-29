@@ -398,7 +398,7 @@ def bench_concurrent_hotswap_and_http(driver, num_tasks=80, num_workers=8, num_s
                 {"id": 3, "label": "Closed_Loop", "source": 3, "destinations": [0], "is_blocking": True},
             ]
         }
-        invalid_payload = {"edges": []}
+        invalid_payload = {"edges": None}
 
         endpoints = {}
         for label, method, path, body_obj, expect in (
