@@ -189,6 +189,8 @@ When Neo4j is running, `scripts/northbound_api.py` exposes `GET /health`, `GET /
 
 `POST /hotswap` replaces the full hyperedge list. Send `{"edges": []}` to remove all hyperedges while keeping the service nodes.
 
+`GET /topology` includes `is_feedback` on an edge when its workflow or hot-swap supplied an explicit `true` or `false`. Clients can pass those values back to `POST /hotswap` to preserve the choices. An omitted or `null` value in the request lets Ararat determine whether the edge closes a loop. Workflows stored by older versions must be reloaded from their source to recover explicit choices.
+
 ### Connection and request limits
 
 | Option | Default | Effect |

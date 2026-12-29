@@ -20,6 +20,7 @@ import threading
 import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import cast
 
 
 @dataclass(frozen=True)
@@ -433,12 +434,14 @@ def apply_hotswap_neo4j(driver, edges):
             is_blocking = bool(edge.get("is_blocking", True))
             tx.run(
                 "CREATE (:Hyperedge {id: $id, label: $label, status: $status, "
-                "is_blocking: $is_blocking, is_feedback: $is_feedback, ack_status: 'NONE'})",
+                "is_blocking: $is_blocking, is_feedback: $is_feedback, "
+                "is_feedback_override: $is_feedback_override, ack_status: 'NONE'})",
                 id=int(edge["id"]),
                 label=str(edge["label"]),
                 status=init_status,
                 is_blocking=is_blocking,
                 is_feedback=is_fb,
+                is_feedback_override=edge.get("is_feedback"),
             )
             for src in sources:
                 tx.run(
@@ -761,7 +764,9 @@ def get_topology_neo4j(driver):
                         "WITH e, collect(DISTINCT s.id) AS sources, min(s.id) AS source, "
                         "collect(DISTINCT d.id) AS destinations "
                         "RETURN e.id AS id, e.label AS label, e.status AS status, e.is_blocking AS is_blocking, "
-                        "sources, source, destinations, elementId(e) AS element_id ORDER BY e.id"
+                        "e[$feedback_override_key] AS is_feedback, "
+                        "sources, source, destinations, elementId(e) AS element_id ORDER BY e.id",
+                        feedback_override_key="is_feedback_override",
                     )]
                     current = tx.run(
                         "MATCH (n:ServiceNode) WITH collect(elementId(n)) AS node_elements "
@@ -784,6 +789,9 @@ def get_topology_neo4j(driver):
                 continue
             node_ids = {node["id"] for node in nodes}
             if all(node_ids.issuperset(edge["sources"]) and node_ids.issuperset(edge["destinations"]) for edge in edges):
+                for edge in edges:
+                    if edge.get("is_feedback") is None:
+                        edge.pop("is_feedback", None)
                 return {"nodes": nodes, "edges": edges}
     return None
 
@@ -958,7 +966,7 @@ def main(argv=None):
     api_token = args.api_token.strip() or None
     with GraphDatabase.driver(uri, auth=(user, password)) as driver:
         with NorthboundServer((args.host, args.port), driver, api_token, limits=limits) as server:
-            host, port = server.server_address
+            host, port = cast(tuple[str, int], server.server_address)
             auth = "enabled" if api_token else "disabled"
             print(f"[Northbound API] Listening on http://{host}:{port} (Neo4j={uri}, auth={auth})", flush=True)
             try:
