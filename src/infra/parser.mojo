@@ -1,7 +1,8 @@
-from std.collections import List
+from std.collections import Dict, List
 from std.python import Python, PythonObject
 from src.core.hyperedge import Hyperedge
 from src.core.workflow_node import WorkflowNode
+from src.infra.json_exchange import json_type_names, max_json_bytes
 
 
 def _read_yaml(path: String) raises -> PythonObject:
@@ -105,6 +106,40 @@ def _read_feedback(entry: PythonObject, context: String, builtins: PythonObject)
     return Bool(value)
 
 
+def _read_json_input(entry: PythonObject, context: String, builtins: PythonObject) raises -> String:
+    """The optional starting input of a json_io node as JSON text, or an empty string."""
+    var value = entry.get("json_input")
+    if value is None:
+        return ""
+    if not builtins.isinstance(value, builtins.dict):
+        raise Error("[Parser Error] " + context + " field 'json_input' must be a mapping")
+    var text: PythonObject
+    var size: Int
+    try:
+        text = Python.import_module("json").dumps(value, allow_nan=False, ensure_ascii=False)
+        size = len(text.encode("utf-8"))
+    except error:
+        raise Error("[Parser Error] " + context + " field 'json_input' cannot be written as JSON: " + String(error))
+    if size > max_json_bytes():
+        raise Error("[Parser Error] " + context + " field 'json_input' is larger than " + String(max_json_bytes()) + " bytes")
+    return String(text)
+
+
+def _read_json_fields(entry: PythonObject, context: String, builtins: PythonObject) raises -> String:
+    """The optional fields a json_io node promises to write, as a JSON object of name -> type."""
+    var value = entry.get("json_fields")
+    if value is None:
+        return ""
+    if not builtins.isinstance(value, builtins.dict) or len(value) == 0:
+        raise Error("[Parser Error] " + context + " field 'json_fields' must map field names to types")
+    for name in value:
+        _ = _read_text(name, context + " field 'json_fields' key " + String(name), builtins)
+        var kind = _read_text(value[name], context + " type of JSON field '" + String(name) + "'", builtins)
+        if kind not in json_type_names():
+            raise Error("[Parser Error] " + context + " JSON field '" + String(name) + "' has unknown type '" + kind + "'")
+    return String(Python.import_module("json").dumps(value, ensure_ascii=False))
+
+
 def _check_edge_references(edges: List[Hyperedge], node_ids: List[Int]) raises:
     for i in range(len(edges)):
         var edge = edges[i].copy()
@@ -121,6 +156,37 @@ def _check_edge_references(edges: List[Hyperedge], node_ids: List[Int]) raises:
             var id = edge.destination_ids[j]
             if id not in node_ids:
                 raise Error(context + " references unknown destination node ID: " + String(id))
+
+
+def _report_data_flow(nodes: List[WorkflowNode], edges: List[Hyperedge]):
+    """
+    Print which nodes pass JSON to each other. Both ends of a hyperedge need json_io, and nothing fails
+    when only one has it, so warn about a node that asks for data but has no source that writes any.
+    """
+    var position = Dict[Int, Int]()
+    for i in range(len(nodes)):
+        position[nodes[i].id] = i
+    for i in range(len(nodes)):
+        if not nodes[i].json_io:
+            continue
+        var writers = String("")
+        var silent = String("")
+        for e in range(len(edges)):
+            if nodes[i].id not in edges[e].destination_ids:
+                continue
+            for j in range(len(edges[e].source_ids)):
+                var source = String(edges[e].source_ids[j])
+                if nodes[position.get(edges[e].source_ids[j], i)].json_io:
+                    writers += (", " if writers != "" else "") + source
+                else:
+                    silent += (", " if silent != "" else "") + source
+        if writers != "":
+            print("   -> Data: Node " + String(nodes[i].id) + " reads the JSON output of node(s) " + writers)
+        elif silent != "":
+            print(
+                "   [Parser Warning] Node " + String(nodes[i].id) + " sets 'json_io' but receives no data: node(s) "
+                + silent + " before it do not set it"
+            )
 
 
 struct WorkflowParser:
@@ -164,6 +230,16 @@ struct WorkflowParser:
             var replay = entry.get("retry_on_worker_loss", False)
             if not builtins.isinstance(replay, builtins.bool):
                 raise Error("[Parser Error] " + context + " field 'retry_on_worker_loss' must be true or false")
+            var json_io = entry.get("json_io", False)
+            if not builtins.isinstance(json_io, builtins.bool):
+                raise Error("[Parser Error] " + context + " field 'json_io' must be true or false")
+            if Bool(json_io) and (platform == "" or image == ""):
+                raise Error("[Parser Error] " + context + " sets 'json_io' but has no platform and image to run")
+            var json_input = _read_json_input(entry, context, builtins)
+            var json_fields = _read_json_fields(entry, context, builtins)
+            if (json_input != "" or json_fields != "") and not Bool(json_io):
+                var setting = String("json_input") if json_input != "" else String("json_fields")
+                raise Error("[Parser Error] " + context + " sets '" + setting + "' without 'json_io: true'")
 
             if join_mode != "ALL" and join_mode != "ANY":
                 raise Error("[Parser Error] Unsupported join_mode '" + join_mode + "' for node ID " + String(id))
@@ -172,7 +248,7 @@ struct WorkflowParser:
 
             self._validate_image_name(image)
             print("   -> Node " + String(id) + ": " + name + " [" + platform + "] " + image)
-            nodes.append(WorkflowNode(id, name, platform, image, join_mode, Bool(replay)))
+            nodes.append(WorkflowNode(id, name, platform, image, join_mode, Bool(replay), Bool(json_io), json_input, json_fields))
         return nodes^
 
     def _parse_edges(self, document: PythonObject, path: String, builtins: PythonObject) raises -> List[Hyperedge]:
@@ -249,6 +325,7 @@ struct WorkflowParser:
         var nodes = self._parse_nodes(document, yaml_path, builtins)
         var edges = self._parse_edges(document, yaml_path, builtins)
         self.validate_edge_references(nodes, edges)
+        _report_data_flow(nodes, edges)
         return (nodes^, edges^)
 
     def load_with_policy_from_yaml(mut self, yaml_path: String) raises -> Tuple[List[WorkflowNode], List[Hyperedge], String]:
@@ -259,5 +336,6 @@ struct WorkflowParser:
         var nodes = self._parse_nodes(document, yaml_path, builtins)
         var edges = self._parse_edges(document, yaml_path, builtins)
         self.validate_edge_references(nodes, edges)
+        _report_data_flow(nodes, edges)
         var policy = self._parse_policy(document, builtins)
         return (nodes^, edges^, policy^)

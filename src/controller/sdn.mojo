@@ -2,6 +2,7 @@ from std.collections import List, Dict
 from src.core.workflow_node import WorkflowNode
 from src.core.hyperedge import Hyperedge
 from src.infra.launcher import ServiceLauncher
+from src.infra.json_exchange import JsonExchange, JsonProducer, add_producer, combine_inputs, describe_inputs
 from src.controller.neo4j_orchestrator import detect_feedback_edges
 from src.controller.run_summary import NodeState, describe_blockers, find_blockers, print_run_summary
 
@@ -32,6 +33,7 @@ struct AraratOrchestrator:
     # Built once per topology, so a pass never rescans every hyperedge:
     var node_index: Dict[Int, Int]        # node id -> position in self.nodes
     var incoming: List[List[Int]]         # per node: hyperedges into it, feedback left out
+    var feedback_in: List[List[Int]]      # per node: feedback hyperedges into it
     var outgoing: List[List[Int]]         # per node: hyperedges it is a source of
     var outgoing_hits: List[List[Int]]    # how many times the node is listed in each of those
     var edge_dests: List[List[Int]]       # per hyperedge: destination node positions, once each
@@ -41,6 +43,7 @@ struct AraratOrchestrator:
     var active_in: List[Int]              # active incoming hyperedges per node
     var queued: List[Bool]
     var ready_heap: List[Int]             # ready nodes, smallest list position first
+    var json_outputs: Dict[Int, String]   # node id -> latest JSON output, kept from pass to pass
     
     def __init__(out self):
         self.nodes = List[WorkflowNode]()
@@ -56,6 +59,7 @@ struct AraratOrchestrator:
         self.feedback_ids = List[Int]()
         self.node_index = Dict[Int, Int]()
         self.incoming = List[List[Int]]()
+        self.feedback_in = List[List[Int]]()
         self.outgoing = List[List[Int]]()
         self.outgoing_hits = List[List[Int]]()
         self.edge_dests = List[List[Int]]()
@@ -64,6 +68,7 @@ struct AraratOrchestrator:
         self.active_in = List[Int]()
         self.queued = List[Bool]()
         self.ready_heap = List[Int]()
+        self.json_outputs = Dict[Int, String]()
         
     def _validate_edges_against_nodes(self, edges: List[Hyperedge]) raises:
         """
@@ -98,6 +103,7 @@ struct AraratOrchestrator:
         self.completed_runs.clear()
         self.blocked_runs.clear()
         self.blocked_reason.clear()
+        self.json_outputs.clear()
         self.pass_count = 0
         
         # Algorithm 1: serviceInit for all nodes
@@ -226,7 +232,7 @@ struct AraratOrchestrator:
             var execution_success = True
             if node.platform != "":
                 try:
-                    _ = self.launcher.launch_container(node.platform, node.image, "")
+                    self._run_service(i)
                     self.node_status[node.id] = "COMPLETED"
                 except err:
                     print("   [Orchestrator] ERROR: Service execution failed for Node " + String(node.id) + ": " + String(err))
@@ -270,6 +276,42 @@ struct AraratOrchestrator:
             self.blocked_reason[id] = describe_blockers(states, blockers[k])
             print("   [Fault Isolation] -> Blocked downstream Node " + states[k].name + " (ID: " + String(id) + ")")
 
+    def _run_service(mut self, k: Int) raises:
+        """Launch a node's service. A json_io node reads and writes JSON, see docs/USER-GUIDE.md."""
+        var node = self.nodes[k].copy()
+        if not node.json_io:
+            _ = self.launcher.launch_container(node.platform, node.image, "")
+            return
+        var producers = self._json_producers(k)
+        var exchange = JsonExchange(node.platform, combine_inputs(producers, node.json_input), node.json_fields)
+        try:
+            if exchange.input:
+                print("   [Data] Node " + String(node.id) + " reads " + describe_inputs(producers))
+            _ = self.launcher.launch_container(node.platform, node.image, "", exchange)
+            self.json_outputs[node.id] = exchange.output.value()
+        finally:
+            exchange.close()
+
+    def _json_producers(self, k: Int) raises -> List[JsonProducer]:
+        """
+        The json_io sources of a node's incoming hyperedges. A forward hyperedge delivers once it is
+        active in this pass. A feedback hyperedge delivers the latest output, usually of the last pass.
+        """
+        var producers = List[JsonProducer]()
+        for f in range(len(self.incoming[k]) + len(self.feedback_in[k])):
+            var forward = f < len(self.incoming[k])
+            var e = self.incoming[k][f] if forward else self.feedback_in[k][f - len(self.incoming[k])]
+            var delivers = not forward or self.edge_remaining[e] == 0
+            for j in range(len(self.hyperedges[e].source_ids)):
+                var source_id = self.hyperedges[e].source_ids[j]
+                if not self.nodes[self.node_index[source_id]].json_io:
+                    continue
+                var producer = JsonProducer(source_id)
+                if delivers and source_id in self.json_outputs:
+                    producer.output = self.json_outputs[source_id].copy()
+                add_producer(producers, producer)
+        return producers^
+
     def _build_index(mut self):
         """
         Indexes the hyperedges by node, so a pass only touches the hyperedges of the nodes it
@@ -277,11 +319,13 @@ struct AraratOrchestrator:
         """
         self.node_index = Dict[Int, Int]()
         self.incoming = List[List[Int]]()
+        self.feedback_in = List[List[Int]]()
         self.outgoing = List[List[Int]]()
         self.outgoing_hits = List[List[Int]]()
         for k in range(len(self.nodes)):
             self.node_index[self.nodes[k].id] = k
             self.incoming.append(List[Int]())
+            self.feedback_in.append(List[Int]())
             self.outgoing.append(List[Int]())
             self.outgoing_hits.append(List[Int]())
         self.edge_dests = List[List[Int]]()
@@ -294,7 +338,9 @@ struct AraratOrchestrator:
                 var d = self.node_index.get(self.hyperedges[e].destination_ids[j], -1)
                 if d >= 0 and not _contains(dests, d):
                     dests.append(d)
-                    if not is_feedback:
+                    if is_feedback:
+                        self.feedback_in[d].append(e)
+                    else:
                         self.incoming[d].append(e)
             self.edge_dests.append(dests^)
             for j in range(len(self.hyperedges[e].source_ids)):
