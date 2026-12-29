@@ -7,11 +7,12 @@ from src.infra.parser import WorkflowParser
 
 def run_workflow(
     yaml_path: String, iterations: Int = 5, backend: String = "memory", place_topology: Bool = False,
-    resume: Bool = False, lease_ms: Int = 30_000,
+    resume: Bool = False, lease_ms: Int = 30_000, stop_on_failure: Bool = False,
 ) raises -> Bool:
     """
     Utility function to load and execute a user-developed workflow safely.
     Supports both the in-memory orchestrator ('memory') and the Neo4j graph state machine ('neo4j').
+    A failed node only holds back the nodes that depend on it, unless stop_on_failure is set.
     Returns False if a node failed.
     """
     var os = Python.import_module("os")
@@ -48,14 +49,22 @@ def run_workflow(
             var worker_id = "cli-worker-" + String(Python.import_module("uuid").uuid4().hex[:8])
             var clock = Python.import_module("time")
             var completed = 0
+            # A resumed graph can already have failed nodes. Only a new one should stop this run.
+            var failed_before = neo.failed_node_count() if stop_on_failure else 0
+            var ended_because = "--iterations " + String(iterations) + " was reached"
             while completed < iterations:
                 if neo.run_orchestration_loop(worker_id):
                     completed += 1
-                elif resume and neo.has_pending_worker_activity():
+                elif stop_on_failure and neo.failed_node_count() > failed_before:
+                    ended_because = "stopped at the first failure (--stop-on-failure)"
+                    break
+                elif neo.has_pending_worker_activity():
+                    # Another node is ready, or a claim can still complete or expire.
                     clock.sleep(0.1)
                 else:
+                    ended_because = "it is waiting for a node that has not completed"
                     break
-            return neo.report_failed_nodes()
+            return neo.report_failed_nodes(ended_because)
         finally:
             neo.close()
 
@@ -64,7 +73,7 @@ def run_workflow(
 
     var graph = parser.load_from_yaml(yaml_path)
     orchestrator.initialize_workflow(graph[0], graph[1])
-    return orchestrator.run_simulation(iterations)
+    return orchestrator.run_simulation(iterations, stop_on_failure)
 
 
 def main() raises:
@@ -74,8 +83,8 @@ def main() raises:
         print(" Ararat Software-Defined Workflow Framework")
         print("====================================================")
         print("Usage:")
-        print("  pixi run mojo main.mojo <workflow_yaml_path> [--iterations <N>] [--backend memory|neo4j] [--place] [--lease-ms <milliseconds>]")
-        print("  pixi run mojo main.mojo --resume [--iterations <N>] [--lease-ms <milliseconds>]")
+        print("  pixi run mojo main.mojo <workflow_yaml_path> [--iterations <N>] [--backend memory|neo4j] [--place] [--lease-ms <milliseconds>] [--stop-on-failure]")
+        print("  pixi run mojo main.mojo --resume [--iterations <N>] [--lease-ms <milliseconds>] [--stop-on-failure]")
         print("\nExample:")
         print("  pixi run mojo main.mojo workflows/neuromodulation.yaml --iterations 5 --backend neo4j --place")
         print("====================================================")
@@ -87,6 +96,7 @@ def main() raises:
     var backend = String("neo4j") if resume else String("memory")
     var place_topology = False
     var lease_ms = 30_000
+    var stop_on_failure = False
 
     var idx = 2
     while idx < len(args):
@@ -108,6 +118,9 @@ def main() raises:
         elif args[idx] == "--place":
             place_topology = True
             idx += 1
+        elif args[idx] == "--stop-on-failure":
+            stop_on_failure = True
+            idx += 1
         elif args[idx] == "--lease-ms":
             if idx + 1 >= len(args):
                 raise Error("[Configuration Error] --lease-ms requires an integer number of milliseconds.")
@@ -121,5 +134,5 @@ def main() raises:
         else:
             idx += 1
 
-    if not run_workflow(yaml_path, iterations, backend, place_topology, resume, lease_ms):
+    if not run_workflow(yaml_path, iterations, backend, place_topology, resume, lease_ms, stop_on_failure):
         raise Error("[Ararat Framework] Workflow run failed: one or more nodes did not complete.")
