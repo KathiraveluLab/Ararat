@@ -1015,7 +1015,8 @@ struct Neo4jOrchestrator:
         return records^
 
     def _mark_node_failed(
-        self, session: PythonObject, node_id: Int, claim_token: String, reason: String, detail: String
+        self, session: PythonObject, node_id: Int, claim_token: String,
+        reason: String = "service_failed", detail: String = "",
     ) raises -> Bool:
         """Fail only the current attempt. The detail says what went wrong in the service."""
         var tx = session.begin_transaction()
