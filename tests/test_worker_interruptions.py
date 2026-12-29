@@ -168,6 +168,23 @@ class TestWorkerInterruptions(unittest.TestCase):
         self.assertEqual([row["status"] for row in self.executions(0)], ["COMPLETED"])
         self.assertEqual(self.starts("only"), 1)
 
+    def test_json_input_is_kept_when_the_reply_to_a_claim_is_lost(self):
+        copy = "import shutil, sys\nshutil.copy(sys.argv[sys.argv.index('--json-in') + 1], sys.argv[-1])"
+        self.seed(self.service("producer"), self.service("consumer", copy), chain=True)
+        self.query("MATCH (n:ServiceNode) SET n.json_io = true")
+        self.query("MATCH (n:ServiceNode {id: 0}) SET n.status = 'COMPLETED', n.json_output = '{\"rate\": 7}', "
+                   "n.json_execution_id = 'earlier'")
+        self.query("MATCH (e:Hyperedge) SET e.status = 'ACTIVE'")
+        proxy = self.proxy()
+        proxy.lose_reply_to = CLAIM
+        worker, log = self.worker("--resume", uri=proxy.uri)
+        self.assertEqual(worker.wait(timeout=40), 0, log.read_text())
+        self.assertEqual(proxy.replies_lost, 1)
+        consumer = self.query("MATCH (n:ServiceNode {id: 1}) RETURN n.json_output AS output, "
+                              "n.json_input_executions AS inputs")[0]
+        self.assertEqual(consumer, {"output": '{"rate": 7}', "inputs": ["earlier"]})
+        self.assertEqual(self.starts("consumer"), 1)
+
     def test_worker_exits_when_the_database_stays_away(self):
         self.seed(self.service("slow", waits=True))
         proxy = self.proxy()

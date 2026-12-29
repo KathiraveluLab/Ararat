@@ -61,6 +61,9 @@ Unlike DAG-restricted workflow engines, Ararat natively models cyclic feedback t
 ### Asynchronous "Thin Edges"
 Supports both **Synchronous (Blocking)** hyperedges (`CONFIRMED` ACK semantics) and **Asynchronous (Non-Blocking)** thin edges (`ASYNC_EMITTED`), preventing telemetry logging paths from stalling critical control loops.
 
+### Data Passing Between Services
+With `json_io: true`, a hyperedge carries the JSON output of its sources to its destinations, on both backends and on every platform. Feedback edges bring the previous round's output, so loops such as [workflows/neuromodulation_closed_loop.yaml](workflows/neuromodulation_closed_loop.yaml) compute on real data. Outputs can be checked against declared fields, survive `--resume` and lost workers, and can be traced back to their origin with [scripts/trace_data.py](scripts/trace_data.py). See [Passing data between services](docs/USER-GUIDE.md#passing-data-between-services).
+
 ### Container-First Execution
 `ServiceLauncher` ([src/infra/launcher.mojo](src/infra/launcher.mojo)) orchestrates:
 - **Docker** containers (`docker run --rm ...`)
@@ -86,7 +89,7 @@ Ararat/
 ├── src/
 │   ├── core/           # DHG & Network Primitives (WorkflowNode, Hyperedge, Node, Link, Service)
 │   ├── controller/     # Neo4jOrchestrator & in-memory AraratOrchestrator
-│   ├── infra/          # ServiceLauncher & YAML WorkflowParser
+│   ├── infra/          # ServiceLauncher, JSON exchange & YAML WorkflowParser
 │   ├── sim/            # Topology, QoE, and cost evaluation engines
 │   └── optimization/   # FineGrainedHeuristic, CoarseGrainedHeuristic, BandwidthAllocator
 ├── scripts/
@@ -101,6 +104,8 @@ Ararat/
 │   ├── bench_heuristic.mojo           # Compiled Mojo placement, spillover, & policy benchmark
 │   ├── bench_eo_placement.mojo        # Compiled Mojo multi-policy placement for 6-service EO DAG/DHG
 │   ├── northbound_api.py              # Northbound HTTP API (topology, hot-swap, policy, provenance)
+│   ├── trace_data.py                  # Traces a node's JSON output back through the executions it came from
+│   ├── agent_io.py                    # JSON input and output shared by the bundled agents
 │   ├── export_rocrate.py              # Offline / live FAIR Workflow Run RO-Crate JSON-LD exporter
 │   ├── mininet_topo.py                # Mininet 12-node network emulation (100 Mbps, 10 ms tc)
 │   ├── evaluation_metrics.csv         # Empirical benchmark metrics exported for plotting

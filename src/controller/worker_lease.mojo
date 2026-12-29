@@ -36,15 +36,47 @@ def result_was_saved(session: PythonObject, node_id: Int, token: String) raises 
     ).single() is not None
 
 
+def json_inputs() -> String:
+    """Cypher for what a json_io node `n` can read: each producer, with its output if a hyperedge delivers it."""
+    return (
+        "CASE WHEN n.json_io THEN "
+        "  [(n)<-[:INFLOW]-(e:Hyperedge)<-[:OUTFLOW]-(source:ServiceNode) WHERE source.json_io | "
+        "   {id: source.id, execution_id: source.json_execution_id, "
+        "    output: CASE WHEN e.status = 'ACTIVE' THEN source.json_output END}] "
+        "ELSE [] END "
+    )
+
+
+def note_json_inputs() -> String:
+    """Cypher for SET that keeps, for provenance, which executions the inputs came from."""
+    return (
+        "n.json_input_executions = CASE WHEN n.json_io THEN "
+        "  [p IN json_producers WHERE p.output IS NOT NULL | p.execution_id] END "
+    )
+
+
+def claim_columns() -> String:
+    """What a worker needs to know about the node it claimed."""
+    return (
+        "n.id AS id, n.name AS name, n.platform AS platform, n.image AS image, "
+        "n.claim_token AS claim_token, coalesce(n.json_io, false) AS json_io, "
+        "coalesce(n.json_input, '') AS json_input, coalesce(n.json_fields, '') AS json_fields, json_producers"
+    )
+
+
 def find_live_claim(session: PythonObject, token: String) raises -> PythonObject:
-    """The node held by this token, or None. Answers whether a claim was made when its reply was lost."""
+    """
+    The node held by this token, or None. Answers whether a claim was made when its reply was lost.
+    The JSON inputs were in that reply, so they are read and noted again.
+    """
     var parameters = Python.dict()
     parameters["claim_token"] = token
     return session.run(
         "MATCH (n:ServiceNode {status: 'RUNNING', claim_token: $claim_token}) "
         "WHERE n.claim_expires_ms > datetime.realtime().epochMillis "
-        "RETURN n.id AS id, n.name AS name, n.platform AS platform, n.image AS image, "
-        "n.claim_token AS claim_token",
+        "WITH n, " + json_inputs() + "AS json_producers "
+        "SET " + note_json_inputs() +
+        "RETURN " + claim_columns(),
         parameters,
     ).single()
 

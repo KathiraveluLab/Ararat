@@ -411,8 +411,8 @@ class TestNorthboundLiveNeo4j(NorthboundHTTPTestCase):
                 "CREATE (a:ServiceNode {id: $start, name: $name}), "
                 "(b:ServiceNode {id: $start + 1, name: $name}), "
                 "(a)-[:OUTFLOW]->(:Hyperedge {id: 7, label: $name, status: 'IDLE', "
-                "is_blocking: true})-[:INFLOW]->(b)",
-                start=start, name=name,
+                "is_blocking: true, is_feedback_override: $feedback_override})-[:INFLOW]->(b)",
+                start=start, name=name, feedback_override=False if name == "new" else None,
             ).consume()
 
         for start in (10, 0):
@@ -443,6 +443,7 @@ class TestNorthboundLiveNeo4j(NorthboundHTTPTestCase):
                                  [(start, "new"), (start + 1, "new")])
                 self.assertEqual(topology["edges"][0]["sources"], [start])
                 self.assertEqual(topology["edges"][0]["destinations"], [start + 1])
+                self.assertIs(topology["edges"][0]["is_feedback"], False)
 
     def test_topology_keeps_isolated_nodes_and_handles_an_empty_graph(self):
         status, _, topology = self.request("/topology")
@@ -481,6 +482,38 @@ class TestNorthboundLiveNeo4j(NorthboundHTTPTestCase):
         self.assertEqual((edge["id"], edge["label"], edge["source"]), (7, "second", 2))
         self.assertEqual(sorted(edge["sources"]), [2, 3])
         self.assertEqual(sorted(edge["destinations"]), [0, 1])
+
+    def test_topology_round_trip_preserves_only_explicit_feedback_settings(self):
+        headers = {"Authorization": f"Bearer {self.token}"}
+        forward = dict(EDGES[0], is_feedback=True)
+        back = {"id": 2, "label": "BACK", "source": 1, "destinations": [0], "is_feedback": False}
+
+        def save(edges):
+            status, _, response = self.request("/hotswap", payload={"edges": edges}, headers=headers)
+            self.assertEqual(status, 200, response)
+
+        def read_edges():
+            status, _, response = self.request("/topology")
+            self.assertEqual(status, 200, response)
+            return response["edges"]
+
+        save([forward, back])
+        edges = read_edges()
+        self.assertEqual([edge["is_feedback"] for edge in edges], [True, False])
+        self.assertEqual([edge["status"] for edge in edges], ["ACTIVE", "IDLE"])
+        save(edges)
+        self.assertEqual(read_edges(), edges)
+
+        # Clearing the forward override still lets detection pick it because the back edge is forbidden.
+        save([dict(edges[0], is_feedback=None), edges[1]])
+        detected, back = read_edges()
+        self.assertEqual(detected["status"], "ACTIVE")
+        self.assertNotIn("is_feedback", detected)
+        self.assertIs(back["is_feedback"], False)
+
+        # The auto-detected edge can be sent back after removing the loop.
+        save([detected])
+        self.assertEqual(read_edges(), [dict(detected, status="IDLE")])
 
     def test_concurrent_hot_swaps_and_policy_write_commit_complete_updates(self):
         routes = (

@@ -57,3 +57,9 @@ jobs:
         run: |
           pixi run python -m unittest discover -s tests -p test_neo4j_worker_recovery.py
           pixi run python -m unittest discover -s tests -p test_worker_interruptions.py
+
+      - name: Test JSON passing against Neo4j
+        env:
+          ARARAT_RECOVERY_TEST_URI: bolt://localhost:7687
+          ARARAT_RECOVERY_TEST_PASSWORD: ararat-ci-worker
+        run: pixi run python -m unittest discover -s tests -p test_json_data.py
