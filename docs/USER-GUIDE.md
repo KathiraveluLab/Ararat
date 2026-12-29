@@ -247,6 +247,56 @@ RETURN r.timestamp_utc, r.worker_id, r.failure_reason, r.failure_detail
 
 `failure_detail` holds the last line of stderr, up to 300 characters, so a service should not write secrets there. The provenance exports do not include it. Stderr of a service that succeeds is not shown.
 
+### What happens to the other nodes when a service fails
+
+A node that still fails after three attempts holds back the nodes that depend on it. Everything else keeps running, on both backends:
+
+- A node with `join_mode: ALL` is blocked once one of its hyperedges has a source that failed or is blocked.
+- A node with `join_mode: ANY` is blocked only when that is true for all its hyperedges, so a backup cohort can still take over.
+- Independent branches and loops run on.
+
+The command exits with an error if any node failed. The summary at the end says what happened to each node that did not get its turn:
+
+```
+========================================
+ WORKFLOW COMPLETED WITH FAILURES
+   -> Node 0 (Sensor) failed: exit code 1: ValueError: reading out of range
+   -> Node 1 (Filter) did not run: blocked by failed Node 0 (Sensor)
+   -> Node 4 (Report) did not run: --iterations 2 was reached
+   2 of 5 nodes completed at least once
+========================================
+```
+
+With `--backend memory`, `--iterations` counts passes through the whole workflow. A failed node is tried again in the next pass, so the summary lists each failure with its iteration, and says in how many iterations a node was blocked.
+
+With `--backend neo4j`, `--iterations` counts completed nodes, and a failed node stays failed. If the limit is reached before every node has run, the title is `WORKFLOW NOT FINISHED`. That is not an error: run `--resume` to go on.
+
+To stop at the first failure instead, add `--stop-on-failure`:
+
+```bash
+pixi run mojo main.mojo workflows/<your_workflow>.yaml --backend neo4j --stop-on-failure
+```
+
+Nodes that were already running on other workers still finish. After you have looked into the failure, `--resume` runs the nodes that were skipped. It does not repeat the failed one.
+
+In your own Mojo code, `run_orchestration_loop` returns `False` both when a node failed and when none was ready. Ask `has_pending_worker_activity()` whether to go on:
+
+```mojo
+from std.python import Python
+from src.controller.neo4j_orchestrator import Neo4jOrchestrator
+
+def drain(mut neo: Neo4jOrchestrator) raises -> Bool:
+    var clock = Python.import_module("time")
+    while True:
+        if not neo.run_orchestration_loop("worker-0"):
+            if not neo.has_pending_worker_activity():
+                break
+            clock.sleep(0.1)
+    return neo.report_failed_nodes()
+```
+
+This drains a workflow without loops. A loop always has a next round, so count the completed nodes and stop at your own limit.
+
 ### Recovering after a Neo4j worker exits
 
 Each claim has a unique token and a deadline stored in Neo4j. Workers renew the deadline while their service process runs. An expired token cannot renew a claim, save output, activate edges, or write a successful execution record after the attempt is recovered.

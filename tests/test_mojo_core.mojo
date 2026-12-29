@@ -10,6 +10,7 @@ from std.testing import (
 )
 
 from src.controller.neo4j_orchestrator import detect_feedback_edges
+from src.controller.run_summary import NodeState, describe_unfinished, find_blockers
 from src.controller.sdn import AraratOrchestrator
 from src.core.hyperedge import Hyperedge
 from src.core.link import Link
@@ -530,6 +531,82 @@ def test_parser_loads_repo_workflows() raises:
     assert_equal(len(multi_edges[1].destination_ids), 2)
     assert_equal(multi_policy, "LATENCY_FIRST")
     _assert_int_list_equal(detect_feedback_edges(multi_edges), List[Int]())
+
+
+def _states(statuses: List[String], join_mode: String = "ALL") -> List[NodeState]:
+    """Nodes n0, n1, ... The join mode is that of the last one."""
+    var nodes = List[NodeState]()
+    for i in range(len(statuses)):
+        var mode = join_mode if i == len(statuses) - 1 else String("ALL")
+        nodes.append(NodeState(i, "n" + String(i), mode, statuses[i], 1 if statuses[i] == "COMPLETED" else 0))
+    return nodes^
+
+
+def _no_feedback(edges: List[Hyperedge]) -> List[Bool]:
+    return List[Bool](length=len(edges), fill=False)
+
+
+def test_failure_blocks_only_what_depends_on_it() raises:
+    # n0 fails. n1 and n2 hang off it, n3 -> n4 is a separate branch.
+    var nodes = _states(["FAILED", "PENDING", "PENDING", "COMPLETED", "PENDING"])
+    var edges = List[Hyperedge]()
+    edges.append(Hyperedge(1, "A", 0, _ids1(1)))
+    edges.append(Hyperedge(2, "B", 1, _ids1(2)))
+    edges.append(Hyperedge(3, "C", 3, _ids1(4)))
+    var blockers = find_blockers(nodes, edges, _no_feedback(edges))
+    _assert_int_list_equal(blockers[1], _ids1(0))
+    _assert_int_list_equal(blockers[2], _ids1(0))
+    assert_equal(len(blockers[0]) + len(blockers[3]) + len(blockers[4]), 0)
+
+    var lines = describe_unfinished(nodes, edges, _no_feedback(edges), "the run ended first")
+    assert_equal(len(lines), 3)
+    assert_equal(lines[0], "Node 1 (n1) did not run: blocked by failed Node 0 (n0)")
+    assert_equal(lines[2], "Node 4 (n4) did not run: the run ended first")
+
+
+def test_any_join_is_blocked_only_when_every_cohort_is() raises:
+    var edges = List[Hyperedge]()
+    edges.append(Hyperedge(1, "PRIMARY", 0, _ids1(2)))
+    edges.append(Hyperedge(2, "BACKUP", 1, _ids1(2)))
+    var one_failed = find_blockers(_states(["FAILED", "PENDING", "PENDING"], "ANY"), edges, _no_feedback(edges))
+    assert_equal(len(one_failed[2]), 0)
+    var both_failed = find_blockers(_states(["FAILED", "FAILED", "PENDING"], "ANY"), edges, _no_feedback(edges))
+    _assert_int_list_equal(both_failed[2], _ids2(0, 1))
+
+
+def test_ready_node_is_not_blocked() raises:
+    # n0 failed, but feedback lets the ANY node n1 start, so neither n1 nor n2 is blocked.
+    var nodes = _states(["FAILED", "PENDING", "PENDING"])
+    nodes[1].join_mode = "ANY"
+    var edges = List[Hyperedge]()
+    edges.append(Hyperedge(1, "IN", 0, _ids1(1)))
+    edges.append(Hyperedge(2, "SELF", 1, _ids1(1)))
+    edges.append(Hyperedge(3, "OUT", 1, _ids1(2)))
+    var feedback = _no_feedback(edges)
+    feedback[1] = True
+    assert_equal(len(find_blockers(nodes, edges, feedback)[1]), 1)
+    nodes[1].ready = True
+    var blockers = find_blockers(nodes, edges, feedback)
+    assert_equal(len(blockers[1]) + len(blockers[2]), 0)
+
+
+def test_failure_inside_a_loop_blocks_the_rest_of_the_round() raises:
+    # n0 -> n1 -> n2 -> n0. n0 and n2 completed a round, then n1 failed in the next one.
+    var nodes = _states(["COMPLETED", "FAILED", "PENDING"])
+    nodes[2].runs = 2
+    var edges = List[Hyperedge]()
+    edges.append(Hyperedge(1, "A", 0, _ids1(1)))
+    edges.append(Hyperedge(2, "B", 1, _ids1(2)))
+    edges.append(Hyperedge(3, "LOOP", 2, _ids1(0)))
+    var feedback = _no_feedback(edges)
+    feedback[2] = True
+    var lines = describe_unfinished(nodes, edges, feedback, "unused")
+    assert_equal(len(lines), 1)
+    assert_equal(lines[0], "Node 2 (n2) ran 2x and then stopped: blocked by failed Node 1 (n1)")
+
+    # Without a failure, waiting for the next round is nothing to report.
+    nodes[1].status = "COMPLETED"
+    assert_equal(len(describe_unfinished(nodes, edges, feedback, "unused")), 0)
 
 
 def main() raises:
