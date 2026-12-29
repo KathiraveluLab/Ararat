@@ -3,6 +3,7 @@ from src.core.workflow_node import WorkflowNode
 from src.core.hyperedge import Hyperedge
 from src.infra.launcher import ServiceLauncher
 from src.controller.neo4j_orchestrator import detect_feedback_edges
+from src.controller.run_summary import NodeState, describe_blockers, find_blockers, print_run_summary
 
 
 def _contains(ids: List[Int], target: Int) -> Bool:
@@ -23,6 +24,9 @@ struct AraratOrchestrator:
     var node_status: Dict[Int, String]
     var ack_signals: Dict[Int, Bool]
     var failures: List[String]
+    var completed_runs: Dict[Int, Int]    # node id -> passes in which it completed
+    var blocked_runs: Dict[Int, Int]      # node id -> passes in which a failure held it back
+    var blocked_reason: Dict[Int, String] # node id -> what held it back last
     var pass_count: Int
     var feedback_ids: List[Int]
     # Built once per topology, so a pass never rescans every hyperedge:
@@ -45,6 +49,9 @@ struct AraratOrchestrator:
         self.node_status = Dict[Int, String]()
         self.ack_signals = Dict[Int, Bool]()
         self.failures = List[String]()
+        self.completed_runs = Dict[Int, Int]()
+        self.blocked_runs = Dict[Int, Int]()
+        self.blocked_reason = Dict[Int, String]()
         self.pass_count = 0
         self.feedback_ids = List[Int]()
         self.node_index = Dict[Int, Int]()
@@ -88,6 +95,9 @@ struct AraratOrchestrator:
         self.node_status.clear()
         self.ack_signals.clear()
         self.failures.clear()
+        self.completed_runs.clear()
+        self.blocked_runs.clear()
+        self.blocked_reason.clear()
         self.pass_count = 0
         
         # Algorithm 1: serviceInit for all nodes
@@ -129,9 +139,10 @@ struct AraratOrchestrator:
         for i in range(len(self.hyperedges)):
             print("   -> New Path Active: " + self.hyperedges[i].label)
 
-    def run_simulation(mut self, iterations: Int) -> Bool:
+    def run_simulation(mut self, iterations: Int, stop_on_failure: Bool = False) raises -> Bool:
         """
-        Executes the closed-loop workflow for N iterations as defined in Equation 2.
+        Executes the closed-loop workflow for N iterations as defined in Equation 2, or until
+        the first failure if stop_on_failure is set.
         Returns False if any node failed in any pass, True otherwise.
         """
         print("\n" + "="*40)
@@ -148,20 +159,37 @@ struct AraratOrchestrator:
                 # This would normally be triggered by a Northbound REST event
                 print("   [Trigger] Dynamic update event received from Northbound API...")
             
-            self.orchestrate_pass()
-            
+            self.orchestrate_pass(stop_on_failure)
+            if stop_on_failure and len(self.failures) > 0:
+                break
+
         var succeeded = len(self.failures) == 0
-        print("\n" + "="*40)
-        if succeeded:
-            print(" WORKFLOW COMPLETED SUCCESSFULLY")
-        else:
-            print(" WORKFLOW COMPLETED WITH FAILURES")
-            for i in range(len(self.failures)):
-                print("   -> " + self.failures[i])
-        print("="*40)
+        var title = String("WORKFLOW COMPLETED SUCCESSFULLY") if succeeded else String("WORKFLOW COMPLETED WITH FAILURES")
+        var lines = self.failures.copy()
+        var nodes = self._node_states()
+        for k in range(len(nodes)):
+            var missed = self.blocked_runs.get(nodes[k].id, 0)
+            if missed > 0:
+                lines.append(
+                    nodes[k].label() + " did not run in " + String(missed) + " of " + String(self.pass_count)
+                    + " iterations: " + self.blocked_reason[nodes[k].id]
+                )
+            elif nodes[k].status == "PENDING":
+                lines.append(nodes[k].label() + " did not run: stopped at the first failure (--stop-on-failure)")
+        print_run_summary(title, lines, nodes)
         return succeeded
 
-    def orchestrate_pass(mut self):
+    def _node_states(self) -> List[NodeState]:
+        var states = List[NodeState]()
+        for k in range(len(self.nodes)):
+            var id = self.nodes[k].id
+            states.append(NodeState(
+                id, self.nodes[k].name, self.nodes[k].join_mode,
+                self.node_status.get(id, "PENDING"), self.completed_runs.get(id, 0),
+            ))
+        return states^
+
+    def orchestrate_pass(mut self, stop_on_failure: Bool = False) raises:
         """
         Orchestrates Algorithm 2: Service Executions across the DHG.
         Supports both Synchronous (Blocking) and Asynchronous (Thin) hyperedges.
@@ -169,7 +197,8 @@ struct AraratOrchestrator:
         hyperedge activates once all its sources have completed, an ALL node waits for all
         its incoming hyperedges and an ANY node for one of them. Feedback hyperedges carry
         a pass into the next one, so they do not hold nodes back within a pass. Ready nodes
-        run in the order they are listed; nodes left waiting on a failure are blocked.
+        run in the order they are listed; nodes left waiting on a failure are blocked. With
+        stop_on_failure, the pass ends at the first failure and other nodes stay pending.
         """
         self.pass_count += 1
 
@@ -212,16 +241,34 @@ struct AraratOrchestrator:
             
             # 3. Propagate output through Hyperedges (Respecting Synchronicity)
             if execution_success:
+                self.completed_runs[node.id] = self.completed_runs.get(node.id, 0) + 1
                 var dummy_output = Dict[String, Float64]()
                 self._propagate_data(node.id, dummy_output)
             else:
                 print("   [Orchestrator] Step failed on Node " + String(node.id) + " — halting propagation down failed path.")
+                if stop_on_failure:
+                    break
+        self._block_waiting_nodes()
 
-        for k in range(len(self.nodes)):
-            var waiting = self.nodes[k].copy()
-            if self.node_status.get(waiting.id, "") == "PENDING":
-                self.node_status[waiting.id] = "BLOCKED"
-                print("   [Fault Isolation] -> Blocked downstream Node " + waiting.name + " (ID: " + String(waiting.id) + ")")
+    def _block_waiting_nodes(mut self) raises:
+        """
+        Marks the nodes that a failure in this pass kept from running, and remembers which one.
+        """
+        var states = self._node_states()
+        var any_waiting = False
+        for k in range(len(states)):
+            any_waiting = any_waiting or states[k].status == "PENDING"
+        if not any_waiting:
+            return
+        var blockers = find_blockers(states, self.hyperedges, self.edge_is_feedback)
+        for k in range(len(states)):
+            if states[k].status != "PENDING" or len(blockers[k]) == 0:
+                continue
+            var id = states[k].id
+            self.node_status[id] = "BLOCKED"
+            self.blocked_runs[id] = self.blocked_runs.get(id, 0) + 1
+            self.blocked_reason[id] = describe_blockers(states, blockers[k])
+            print("   [Fault Isolation] -> Blocked downstream Node " + states[k].name + " (ID: " + String(id) + ")")
 
     def _build_index(mut self):
         """
