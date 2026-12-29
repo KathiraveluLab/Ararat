@@ -787,13 +787,15 @@ struct Neo4jOrchestrator:
         var rows = Python.import_module("builtins").list(session.run(
             "MATCH (n:ServiceNode) RETURN n.id AS id, n.name AS name, n.status AS status, "
             "coalesce(n.join_mode, 'ALL') AS join_mode, "
+            "n.status = 'PENDING' AND " + self._ready_condition() + "AS ready, "
             "COUNT { (n)-[:EXECUTED]->(:ExecutionRecord {status: 'COMPLETED'}) } AS runs ORDER BY n.id"
         ))
         var nodes = List[NodeState]()
         for i in range(len(rows)):
             var row = rows[i]
             nodes.append(NodeState(
-                Int(py=row["id"]), String(row["name"]), String(row["join_mode"]), String(row["status"]), Int(py=row["runs"])
+                Int(py=row["id"]), String(row["name"]), String(row["join_mode"]), String(row["status"]), Int(py=row["runs"]),
+                Bool(row["ready"]),
             ))
         return nodes^
 

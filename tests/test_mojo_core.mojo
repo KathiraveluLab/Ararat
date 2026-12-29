@@ -574,6 +574,22 @@ def test_any_join_is_blocked_only_when_every_cohort_is() raises:
     _assert_int_list_equal(both_failed[2], _ids2(0, 1))
 
 
+def test_ready_node_is_not_blocked() raises:
+    # n0 failed, but feedback lets the ANY node n1 start, so neither n1 nor n2 is blocked.
+    var nodes = _states(["FAILED", "PENDING", "PENDING"])
+    nodes[1].join_mode = "ANY"
+    var edges = List[Hyperedge]()
+    edges.append(Hyperedge(1, "IN", 0, _ids1(1)))
+    edges.append(Hyperedge(2, "SELF", 1, _ids1(1)))
+    edges.append(Hyperedge(3, "OUT", 1, _ids1(2)))
+    var feedback = _no_feedback(edges)
+    feedback[1] = True
+    assert_equal(len(find_blockers(nodes, edges, feedback)[1]), 1)
+    nodes[1].ready = True
+    var blockers = find_blockers(nodes, edges, feedback)
+    assert_equal(len(blockers[1]) + len(blockers[2]), 0)
+
+
 def test_failure_inside_a_loop_blocks_the_rest_of_the_round() raises:
     # n0 -> n1 -> n2 -> n0. n0 and n2 completed a round, then n1 failed in the next one.
     var nodes = _states(["COMPLETED", "FAILED", "PENDING"])

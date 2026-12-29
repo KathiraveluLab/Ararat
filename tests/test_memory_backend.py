@@ -326,6 +326,21 @@ class TestNeo4jBackendAgrees(TestMemoryBackendFollowsTheGraph):
         self.assertNotEqual(rc, 0, msg=out)
         self.assertEqual([ran.count(name) for name in ("bad_sensor", "loop_a", "loop_b")], [1, 2, 2], msg=out)
 
+    def test_active_feedback_lets_an_any_node_run_after_a_failure(self):
+        # Feedback hyperedges start ACTIVE on neo4j, and one of those is enough for an ANY node.
+        nodes = [self.node(0, "bad_source"), self.node(1, "looper", "ANY"), self.node(2, "sink")]
+        edges = [
+            {"id": 1, "label": "IN", "source": 0, "destinations": [1]},
+            {"id": 2, "label": "SELF", "source": 1, "destinations": [1], "is_feedback": True},
+            {"id": 3, "label": "OUT", "source": 1, "destinations": [2]},
+        ]
+        rc, out, ran = TestMemoryBackendFollowsTheGraph.run_workflow(
+            self, nodes, edges, 6, backend="neo4j", env=self.neo4j_env)
+        self.assertNotEqual(rc, 0, msg=out)
+        self.assertEqual(ran[0], "bad_source", msg=out)
+        self.assertIn("looper", ran, msg=out)
+        self.assertEqual(self.pruned_nodes(out), set(), msg=out)
+
     def test_resume_runs_the_nodes_that_stop_on_failure_skipped(self):
         nodes = [
             self.node(0, "source"), self.node(1, "bad_step"), self.node(2, "after"),

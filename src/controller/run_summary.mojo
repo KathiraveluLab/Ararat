@@ -10,13 +10,17 @@ struct NodeState(Copyable, Movable):
     var join_mode: String
     var status: String  # PENDING, RUNNING, COMPLETED, FAILED or BLOCKED
     var runs: Int  # How often the node has completed.
+    var ready: Bool  # It can start now, whatever failed before it.
 
-    def __init__(out self, id: Int, name: String, join_mode: String, status: String, runs: Int = 0):
+    def __init__(
+        out self, id: Int, name: String, join_mode: String, status: String, runs: Int = 0, ready: Bool = False
+    ):
         self.id = id
         self.name = name
         self.join_mode = join_mode
         self.status = status
         self.runs = runs
+        self.ready = ready
 
     def label(self) -> String:
         return "Node " + String(self.id) + " (" + self.name + ")"
@@ -31,7 +35,8 @@ def find_blockers(nodes: List[NodeState], edges: List[Hyperedge], feedback: List
 
     An ALL node cannot run once one of its hyperedges is dead, an ANY node once all of them
     are. A hyperedge is dead if one of its sources failed or cannot run. Feedback hyperedges
-    never hold a node back, so they are left out.
+    never hold a node back, so they are left out. They can let an ANY node start, which the
+    backend reports as ready, and a ready node is never blocked.
     """
     var index = Dict[Int, Int]()
     for k in range(len(nodes)):
@@ -65,7 +70,7 @@ def find_blockers(nodes: List[NodeState], edges: List[Hyperedge], feedback: List
             for d in range(len(edges[e].destination_ids)):
                 var k = index[edges[e].destination_ids[d]]
                 alive_in[k] -= 1
-                if stuck[k] or not nodes[k].is_waiting():
+                if stuck[k] or nodes[k].ready or not nodes[k].is_waiting():
                     continue
                 if nodes[k].join_mode != "ANY" or alive_in[k] == 0:
                     stuck[k] = True
