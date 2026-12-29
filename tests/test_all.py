@@ -315,7 +315,7 @@ class _Session:
         if "SET n.status = 'RUNNING'" in query and not self.claimed:
             self.claimed = True
             return _Result([{"id": 0, "name": "Worker", "platform": "local", "image": IMAGE,
-                             "claim_token": "test-claim"}])
+                             "claim_token": "test-claim", "json_io": False}])
         if "SET n.claim_expires_ms = now + $lease_ms" in query:
             return _Result([{"id": 0}])
         if "RETURN n.claimed_by AS worker" in query:
@@ -855,6 +855,17 @@ class TestNorthboundBearerAuth(_NorthboundServer):
         for path in ("/topology", "/policy", "/provenance"):
             with self.subTest(path=path):
                 self.assertEqual(self._request(path)[0], 200)
+
+    def test_data_route_needs_the_token(self):
+        # It returns what the services exchange, so unlike the other GET routes it is protected.
+        self.driver.nodes = [{"json_io": True, "json_output": '{"a": 1.50}'}]
+        self.assertEqual(self._request("/data/0")[0], 401)
+        self.assertEqual(self._request("/data/0", headers={"Authorization": "Bearer s3cret"}), (200, {"a": 1.5}))
+        self.driver.nodes = []
+        for path in ("/data/0", "/data/9223372036854775808"):
+            code, body = self._request(path, headers={"Authorization": "Bearer s3cret"})
+            self.assertEqual(code, 404)
+            self.assertIn("There is no node", body["error"])
 
     def test_wrong_token_with_non_ascii_characters_gets_401(self):
         # The comparison raised TypeError on non-ASCII text, and the client got no reply.
