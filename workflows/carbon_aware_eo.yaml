@@ -75,3 +75,6 @@ edges:
     destinations:
       - 0
     is_blocking: 1
+    # The loop ends once the calibration has settled, whatever --iterations allows.
+    until: {field: feedback_status, equals: CALIBRATED}
+    max_rounds: 10

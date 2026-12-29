@@ -73,6 +73,7 @@ Ararat workflows are authored declaratively as **YAML 1.2** files stored under `
    - `join_mode` (optional on nodes, defaults to `ALL`): set `ALL` for strict AND-join across incoming hyperedges, or `ANY` for disjunctive OR-of-AND cohort activation across multi-source hyperedges.
    - `sources` vs. `source` on hyperedges: supply `source: <id>` for 1-to-many forward hyperedges or `sources: [<id1>, <id2>, ...]` for general many-to-many directed hyperedges ($H = (T, D)$, $|T| \ge 1, |D| \ge 1$).
    - `is_feedback` (optional on hyperedges): set `true` on the edge that closes a loop to choose where the loop starts. When omitted, it is detected from the graph, so node IDs can be in any order.
+   - `until` and `max_rounds` (optional on the edge that closes a loop): end the loop at a goal or after a number of rounds.
    - `placement_policy` (optional, defaults to `LATENCY_FIRST`) is persisted into Neo4j (`:ControlPolicy`) when initializing the workflow.
 
 3. **Run your custom workflow via the CLI:**
@@ -160,11 +161,13 @@ The log says what each node reads:
    [Data] Node 1 reads the JSON output of node(s) 0
 ```
 
-`carbon_aware_eo.yaml` shows a loop that settles. The simulated sensor reads 8% too low. The calibration node compares the cloud-free pixels with a ground reference and sends a gain back to the ingest node. It reports `ADJUSTING` in the first iteration and `CALIBRATED` from the second:
+`carbon_aware_eo.yaml` shows a loop that settles. The simulated sensor reads 8% too low. The calibration node compares the cloud-free pixels with a ground reference and sends a gain back to the ingest node. It reports `ADJUSTING` in the first iteration and `CALIBRATED` in the second. Its feedback hyperedge sets `until: {field: feedback_status, equals: CALIBRATED}`, so the run ends there, although `--iterations` allows more:
 
 ```bash
-pixi run mojo main.mojo workflows/carbon_aware_eo.yaml --iterations 3 --backend memory | grep eo_calibrate
+pixi run mojo main.mojo workflows/carbon_aware_eo.yaml --iterations 50 --backend memory | grep -E "eo_calibrate|Loop"
 ```
+
+See [Ending a loop](USER-GUIDE.md#ending-a-loop) for goals with numbers and for loops inside loops.
 
 `multisource_fusion.yaml` runs one script as four different sensors, each configured by its `json_input`. The fusion nodes weigh the readings of the sensors that have delivered.
 

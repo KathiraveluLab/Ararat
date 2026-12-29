@@ -63,6 +63,7 @@ edges:
 - `sources` / `source`: Use `source: <int>` for 1-to-many forward hyperedges or `sources: [<int>, ...]` for general many-to-many hyperedges requiring every tail node in `sources` to complete before activating all `destinations`.
 - `is_blocking` (optional) accepts `true` or `1` for a synchronous edge (`CONFIRMED` ACK semantics) and `false` or `0` for an asynchronous thin edge (`ASYNC_EMITTED`). Omission defaults to synchronous.
 - `is_feedback` (optional): `true` marks the edge that closes a loop (it is an error if the edge is not in a loop), `false` means another edge in the loop is used instead. When omitted, loop-closing edges are detected from the graph.
+- `until` and `max_rounds` (optional, on the edge that closes a loop): End the loop when it has reached its goal, or after a number of rounds. See [Ending a loop](#ending-a-loop).
 - `placement_policy` (optional): Selects `LATENCY_FIRST` (default), `ENERGY_AWARE`, `CARBON_AWARE`, `COST_AWARE`, or `BALANCED_GREEN`.
 
 Node and hyperedge entries must be mappings. Use text for names, labels, platforms, images, and join modes. IDs and endpoints must fit in the signed 64-bit integer range. Existing quoted integers such as `"7"` are accepted and refer to the same ID as `7`. Each source list and destination list must contain distinct node IDs.
@@ -226,6 +227,58 @@ Node 5: stored output matches Radiometric Calibration (node 5, run 2)
 | `--format json` or `dot` | Print the lineage for a program or for Graphviz. |
 | `--verify` | Compare the stored outputs with their records. The exit code is 1 if one differs. |
 
+### Ending a loop
+
+Without further settings a loop goes on until `--iterations` is used up. Set a goal on the hyperedge that closes it, and the loop ends by itself:
+
+```yaml
+nodes:
+  - id: 0
+    name: Solver
+    platform: local
+    image: scripts/solver.py
+    json_io: true
+    json_fields: {residual: number}
+  - {id: 1, name: Report, platform: local, image: scripts/report.py, json_io: true}
+edges:
+  - id: 1
+    label: REFINE
+    source: 0
+    destinations: [0]
+    until: {field: residual, at_most: 0.001}
+    max_rounds: 50
+  - {id: 2, label: RESULT, source: 0, destinations: [1]}
+```
+
+A round is over when all sources of the feedback hyperedge have completed. Ararat then looks at the JSON output of the source:
+
+| Key of `until` | Meaning |
+| --- | --- |
+| `field` | The output field to check. The node must declare it in `json_fields`, so that every output has it. |
+| `at_least`, `at_most` | Limits for a number. Give both for a range. |
+| `equals` | The value to wait for: a number, a string or a boolean. |
+| `node` | Which source to check. Needed only if the hyperedge has several. |
+
+`max_rounds` ends the loop after that many rounds, whether or not it has reached its goal. Use it with `until` as a safety limit, or by itself for a fixed number of rounds. A goal that could never be checked, such as one for a field that is not declared, is rejected when the workflow is loaded.
+
+The summary says how each loop ended:
+
+```
+ WORKFLOW COMPLETED SUCCESSFULLY
+   -> Loop REFINE: 7 round(s), reached its goal with residual = 0.0008
+```
+
+A loop that stops at `max_rounds` without reaching its goal is not an error, but the summary says so. `--iterations` still applies, so set it high enough. If it is used up first, the title is `WORKFLOW NOT FINISHED`.
+
+With `--backend neo4j`:
+
+- Nodes after the loop run once the loop has ended, with the output of its last round.
+- A loop inside another one starts counting again in each round of the outer loop.
+- The count is stored on the hyperedge, so `--resume` and further workers continue it. A hot-swap keeps it if the hyperedge keeps its ID.
+- A loop that has ended does not start again. Load the workflow again to run it once more.
+
+With `--backend memory` every iteration runs the whole workflow, including the nodes after the loop. The run ends after the first iteration in which every loop has reached its goal or limit. A loop without either never ends, so then `--iterations` decides.
+
 ### Finding out why a service failed
 
 Ararat runs a failing service up to three times. For each attempt it prints the exit code, or the signal that ended the service, with the last line the service wrote to stderr. After the last attempt it also prints up to 20 lines of stderr:
@@ -295,7 +348,7 @@ def drain(mut neo: Neo4jOrchestrator) raises -> Bool:
     return neo.report_failed_nodes()
 ```
 
-This drains a workflow without loops. A loop always has a next round, so count the completed nodes and stop at your own limit.
+This drains a workflow without loops, or one whose loops all [end by themselves](#ending-a-loop). Any other loop always has a next round, so count the completed nodes and stop at your own limit.
 
 ### Recovering after a Neo4j worker exits
 
@@ -406,6 +459,8 @@ When Neo4j is running, `scripts/northbound_api.py` exposes `GET /health`, `GET /
 `POST /hotswap` replaces the full hyperedge list. Send `{"edges": []}` to remove all hyperedges while keeping the service nodes.
 
 `GET /topology` includes `is_feedback` on an edge when its workflow or hot-swap supplied an explicit `true` or `false`. Clients can pass those values back to `POST /hotswap` to preserve the choices. An omitted or `null` value in the request lets Ararat determine whether the edge closes a loop. Workflows stored by older versions must be reloaded from their source to recover explicit choices.
+
+An edge that sets `until` or `max_rounds` has these too, in the form `POST /hotswap` accepts, and `loop` with the `rounds` so far and why the loop has `ended` (`null` while it goes on). `POST /hotswap` ignores `loop` and keeps the stored count.
 
 ### Connection and request limits
 
