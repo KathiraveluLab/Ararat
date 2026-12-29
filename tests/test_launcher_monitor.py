@@ -55,6 +55,21 @@ class TestLaunchMonitorRenewal(unittest.TestCase):
         renewals = [line.split()[1] for line in output.splitlines() if line.startswith("RENEW ")]
         self.assertEqual(renewals[:3], ["ok", "error", "ok"])
 
+    def test_service_starts_once_the_database_is_back(self):
+        output = self.run_probe(900, "error,error,ok", self.service(0))
+        self.assertEqual(output.count("Could not renew worker claim, retrying: database unavailable"), 2)
+        self.assertIn("RESULT True service output", output)
+
+    def test_service_does_not_start_without_a_confirmed_claim(self):
+        for replies, reason in (
+            ("error", "could not be renewed before it expired: database unavailable"),
+            ("lost", "expired before service launch"),
+        ):
+            with self.subTest(replies):
+                output = self.run_probe(900, replies, self.service(0))
+                self.assertIn("RAISED Worker claim " + reason, output)
+                self.assertFalse(self.pid_file.exists(), "the service was started")
+
     def test_service_is_stopped_before_the_lease_runs_out_when_renewal_keeps_failing(self):
         output = self.run_probe(900, "ok,error", self.service(20))
         self.assertIn("RAISED Worker claim could not be renewed before it expired: database unavailable", output)

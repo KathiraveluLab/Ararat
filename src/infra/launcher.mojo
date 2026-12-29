@@ -6,6 +6,11 @@ trait LaunchMonitor:
         ...
 
 
+def is_claim_lost(message: String) -> Bool:
+    """Whether launch_monitored gave up because the claim was gone, and not because of the service."""
+    return message.startswith("Worker claim ")
+
+
 def _kill_marked_processes(marker: String) raises:
     """
     Kill every process that inherited the marker variable. This reaches children the service left behind
@@ -138,6 +143,8 @@ struct ServiceLauncher:
         """
         Run the service with the usual retry limit while renewing its claim.
         Returns True and its complete stdout, or False and why the last attempt failed.
+        Raises an error that is_claim_lost recognizes if the claim is lost. The service is
+        stopped by then.
         """
         var command = self._command(platform, image, "")
         var cause = String("")
@@ -154,6 +161,31 @@ struct ServiceLauncher:
         print("   [Launcher] ERROR: All 3 attempts failed for " + image + ": " + cause)
         return (False, cause^)
 
+    def _confirm_claim[M: LaunchMonitor](self, lease_ms: Int, monitor: M) raises -> Int:
+        """
+        Renews the claim before a service starts. The database may be briefly unreachable, so
+        an error is retried while the claim can still be valid. Returns the time read before
+        the renewal that succeeded: the claim outlives it by the lease.
+        """
+        var clock = Python.import_module("time")
+        var lease_ns = lease_ms * 1_000_000
+        var retry_ns = lease_ns // 9
+        var started_ns = Int(py=clock.monotonic_ns())
+        while True:
+            var asked_ns = Int(py=clock.monotonic_ns())
+            var renewed: Bool
+            try:
+                renewed = monitor.renew()
+            except error:
+                if asked_ns + retry_ns >= started_ns + lease_ns:
+                    raise Error("Worker claim could not be renewed before it expired: " + String(error))
+                print("   [Launcher] Could not renew worker claim, retrying: " + String(error))
+                clock.sleep(Float64(retry_ns) / 1e9)
+                continue
+            if not renewed:
+                raise Error("Worker claim expired before service launch")
+            return asked_ns
+
     def _monitored_attempt[M: LaunchMonitor](
         self, command: PythonObject, lease_ms: Int, monitor: M
     ) raises -> Tuple[Bool, PythonObject, PythonObject]:
@@ -163,9 +195,7 @@ struct ServiceLauncher:
         var tempfile = Python.import_module("tempfile")
         # Time is read before each renewal, so the claim outlives confirmed_ns + lease_ns.
         var lease_ns = lease_ms * 1_000_000
-        var confirmed_ns = Int(py=clock.monotonic_ns())
-        if not monitor.renew():
-            raise Error("Worker claim expired before service launch")
+        var confirmed_ns = self._confirm_claim(lease_ms, monitor)
 
         # Files avoid blocking the subprocess if it writes more than a pipe can buffer.
         # newline="" keeps line endings as written: the output is hashed for provenance.
