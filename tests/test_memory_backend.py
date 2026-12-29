@@ -294,7 +294,7 @@ class TestNeo4jBackendAgrees(TestMemoryBackendFollowsTheGraph):
         user = os.getenv("ARARAT_ORCHESTRATOR_TEST_USER", "neo4j")
         password = os.environ["ARARAT_ORCHESTRATOR_TEST_PASSWORD"]
         cls.neo4j_env = {"NEO4J_URI": NEO4J_URI, "NEO4J_USER": user, "NEO4J_PASSWORD": password}
-        driver = GraphDatabase.driver(NEO4J_URI, auth=(user, password))
+        driver = cls.driver = GraphDatabase.driver(NEO4J_URI, auth=(user, password))
         cls.addClassCleanup(driver.close)
         with driver.session() as session:
             if session.run("MATCH (n) RETURN count(n) AS count").single()["count"] != 0:
@@ -328,18 +328,23 @@ class TestNeo4jBackendAgrees(TestMemoryBackendFollowsTheGraph):
 
     def test_active_feedback_lets_an_any_node_run_after_a_failure(self):
         # Feedback hyperedges start ACTIVE on neo4j, and one of those is enough for an ANY node.
-        nodes = [self.node(0, "bad_source"), self.node(1, "looper", "ANY"), self.node(2, "sink")]
+        nodes = [self.node(0, "source"), self.node(1, "looper", "ANY"), self.node(2, "sink")]
         edges = [
             {"id": 1, "label": "IN", "source": 0, "destinations": [1]},
             {"id": 2, "label": "SELF", "source": 1, "destinations": [1], "is_feedback": True},
             {"id": 3, "label": "OUT", "source": 1, "destinations": [2]},
         ]
-        rc, out, ran = TestMemoryBackendFollowsTheGraph.run_workflow(
-            self, nodes, edges, 6, backend="neo4j", env=self.neo4j_env)
-        self.assertNotEqual(rc, 0, msg=out)
-        self.assertEqual(ran[0], "bad_source", msg=out)
-        self.assertIn("looper", ran, msg=out)
-        self.assertEqual(self.pruned_nodes(out), set(), msg=out)
+        TestMemoryBackendFollowsTheGraph.run_workflow(self, nodes, edges, 0, backend="neo4j", env=self.neo4j_env)
+        # An expired claim fails the source before the next worker picks up any node.
+        with self.driver.session() as session:
+            session.run("MATCH (n:ServiceNode {id: 0}) SET n.status = 'RUNNING', n.claimed_by = 'lost', "
+                        "n.claim_token = 'lost', n.claim_expires_ms = 0").consume()
+        res = subprocess.run(
+            [self.mojo, "main.mojo", "--resume", "--iterations", "2"],
+            capture_output=True, text=True, cwd=REPO, env=dict(os.environ, RUNLOG=self.runlog, **self.neo4j_env))
+        self.assertIn("Node 0 (source) failed after losing its worker", res.stdout, msg=res.stderr)
+        self.assertEqual(self.pruned_nodes(res.stdout), set(), msg=res.stdout)
+        self.assertIn("Claimed Node 1 :: looper", res.stdout)
 
     def test_resume_runs_the_nodes_that_stop_on_failure_skipped(self):
         nodes = [
