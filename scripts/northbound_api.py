@@ -15,6 +15,7 @@ import hmac
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -505,6 +506,7 @@ WORKFLOW_LANGUAGE = {
 FAILURE_REASONS = {
     "service_failed": "The service could not be started or did not finish successfully.",
     "worker_lost": "The worker lost its claim before the service's result was saved.",
+    "invalid_json": "The service finished but did not write the expected JSON to its --json-out file.",
 }
 
 
@@ -535,6 +537,11 @@ def build_rocrate_provenance(
     executions = []
     controls = []
     outputs = []
+    # execution id -> the JSON output of that execution, which others may have read
+    json_ids = {
+        rec["execution_id"]: f"#json-{idx}-{rec.get('node_id', idx)}"
+        for idx, rec in enumerate(records) if rec.get("execution_id") and rec.get("json_sha256")
+    }
 
     for idx, rec in enumerate(records):
         node_id = rec.get("node_id", idx)
@@ -577,6 +584,10 @@ def build_rocrate_provenance(
             },
         }
         executions.append(execution)
+        used = set(rec.get("used_executions") or [])
+        inputs = [json_id for execution_id, json_id in json_ids.items() if execution_id in used]
+        if inputs:
+            execution["object"] = [{"@id": json_id} for json_id in inputs]
         if succeeded:
             execution["result"] = {"@id": out_id}
             outputs.append({
@@ -587,6 +598,17 @@ def build_rocrate_provenance(
                 "contentSize": rec.get("output_bytes", 0),
                 "encodingFormat": "application/json",
             })
+            if rec.get("json_sha256"):
+                json_id = f"#json-{idx}-{node_id}"
+                execution["result"] = [{"@id": out_id}, {"@id": json_id}]
+                outputs.append({
+                    "@id": json_id,
+                    "@type": "CreativeWork",
+                    "name": f"JSON output of {node_name} ({node_id})",
+                    "sha256": rec["json_sha256"],
+                    "contentSize": rec.get("json_bytes", 0),
+                    "encodingFormat": "application/json",
+                })
         else:
             # A failed attempt has no output. Older records still hold the digest of an empty one.
             reason = rec.get("failure_reason")
@@ -728,7 +750,9 @@ def get_provenance_neo4j(driver):
             "RETURN r.node_id AS node_id, r.node_name AS node_name, r.worker_id AS worker_id, "
             "r.status AS status, r.timestamp_utc AS timestamp_utc, r.output_sha256 AS output_sha256, "
             "r.output_bytes AS output_bytes, r.platform AS platform, r.image AS image, r.policy AS policy, "
-            "r.failure_reason AS failure_reason "
+            "r.failure_reason AS failure_reason, r.execution_id AS execution_id, "
+            "r.json_sha256 AS json_sha256, r.json_bytes AS json_bytes, "
+            "[(r)-[:USED]->(used:ExecutionRecord) | used.execution_id] AS used_executions "
             "ORDER BY r.timestamp_utc, r.node_id"
         )]
         pol_rec = session.run(
@@ -739,6 +763,28 @@ def get_provenance_neo4j(driver):
     crate = build_rocrate_provenance(nodes, edges, records, pol_info, run_is_active=run_is_active)
     crate["ararat:exportLatencyMs"] = latency_ms
     return crate
+
+
+def get_json_output_neo4j(driver, node_id):
+    """
+    Reads the latest JSON output of a json_io node. Returns (output, None), or (None, reason) if there is none.
+    The output is the text the service wrote, so its SHA-256 matches the one in GET /provenance.
+    """
+    if not -(2 ** 63) <= node_id < 2 ** 63:
+        return None, f"There is no node {node_id}."
+    with driver.session() as session:
+        row = session.run(
+            "MATCH (n:ServiceNode {id: $id}) "
+            "RETURN coalesce(n.json_io, false) AS json_io, n.json_output AS json_output",
+            id=node_id,
+        ).single()
+    if row is None:
+        return None, f"There is no node {node_id}."
+    if not row["json_io"]:
+        return None, f"Node {node_id} does not set json_io, so it has no JSON output."
+    if row["json_output"] is None:
+        return None, f"Node {node_id} has not written a JSON output yet."
+    return row["json_output"], None
 
 
 def get_topology_neo4j(driver):
@@ -754,7 +800,7 @@ def get_topology_neo4j(driver):
                     nodes = [dict(row) for row in tx.run(
                         "MATCH (n:ServiceNode) RETURN n.id AS id, n.name AS name, "
                         "coalesce(n.join_mode, 'ALL') AS join_mode, n.status AS status, "
-                        "n.last_output AS last_output, elementId(n) AS element_id ORDER BY n.id"
+                        "coalesce(n.json_io, false) AS json_io, n.last_output AS last_output, elementId(n) AS element_id ORDER BY n.id"
                     )]
                     edges = [dict(row) for row in tx.run(
                         "MATCH (s:ServiceNode)-[:OUTFLOW]->(e:Hyperedge)-[:INFLOW]->(d:ServiceNode) "
@@ -796,7 +842,9 @@ def make_handler(driver, api_token=None, *, max_body_bytes=DEFAULT_LIMITS.max_bo
 
     class NorthboundHandler(BaseHTTPRequestHandler):
         def _send_json(self, code, obj, content_type="application/json"):
-            body = json.dumps(obj).encode("utf-8")
+            self._send_body(code, json.dumps(obj).encode("utf-8"), content_type)
+
+        def _send_body(self, code, body, content_type):
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
@@ -853,8 +901,21 @@ def make_handler(driver, api_token=None, *, max_body_bytes=DEFAULT_LIMITS.max_bo
                     self._send_json(503, {"error": "Workflow topology is temporarily unavailable. Please retry."})
                 else:
                     self._send_json(200, topology)
+            elif data_path := re.fullmatch(r"/data/(-?[0-9]{1,19})", self.path):
+                self._handle_data(int(data_path[1]))
             else:
                 self._send_json(404, {"error": "Not found"})
+
+        def _handle_data(self, node_id):
+            # Unlike the other GET routes this returns what the services exchange, so it needs the token.
+            if not check_bearer_auth(self.headers, api_token):
+                self._send_json(401, {"error": "Unauthorized: valid Bearer token required."})
+                return
+            output, reason = get_json_output_neo4j(driver, node_id)
+            if output is None:
+                self._send_json(404, {"error": reason})
+            else:
+                self._send_body(200, output.encode("utf-8"), "application/json")
 
         def _read_post_body(self):
             if "Transfer-Encoding" in self.headers:
