@@ -59,6 +59,7 @@ edges:
 - `platform`: Target runtime (`local`, `docker`, or `singularity`).
 - `join_mode` (optional): `ALL` (default strict AND-join across all incoming hyperedges) or `ANY` (disjunctive OR-of-AND cohort trigger firing as soon as any incoming multi-source hyperedge activates).
 - `retry_on_worker_loss` (optional): Set to `true` only when the node can safely run twice. The Neo4j backend may replay it once after a lost worker. The default is `false`.
+- `timeout_seconds`, `max_attempts` and `retry_delay_seconds` (optional): Limit how long the service may run and how often it is tried. See [Timeouts and retries](#timeouts-and-retries).
 - `json_io`, `json_input` and `json_fields` (optional): Let the node read and write JSON. See [Passing data between services](#passing-data-between-services).
 - `sources` / `source`: Use `source: <int>` for 1-to-many forward hyperedges or `sources: [<int>, ...]` for general many-to-many hyperedges requiring every tail node in `sources` to complete before activating all `destinations`.
 - `is_blocking` (optional) accepts `true` or `1` for a synchronous edge (`CONFIRMED` ACK semantics) and `false` or `0` for an asynchronous thin edge (`ASYNC_EMITTED`). Omission defaults to synchronous.
@@ -228,7 +229,7 @@ Node 5: stored output matches Radiometric Calibration (node 5, run 2)
 
 ### Finding out why a service failed
 
-Ararat runs a failing service up to three times. For each attempt it prints the exit code, or the signal that ended the service, with the last line the service wrote to stderr. After the last attempt it also prints up to 20 lines of stderr:
+Ararat runs a failing service up to three times, or as often as its [`max_attempts`](#timeouts-and-retries) says. For each attempt it prints the exit code, the signal that ended the service, or that it timed out, with the last line the service wrote to stderr. After the last attempt it also prints up to 20 lines of stderr:
 
 ```
    [Launcher] Attempt 3/3 failed: exit code 1: ValueError: reading out of range
@@ -247,9 +248,55 @@ RETURN r.timestamp_utc, r.worker_id, r.failure_reason, r.failure_detail
 
 `failure_detail` holds the last line of stderr, up to 300 characters, so a service should not write secrets there. The provenance exports do not include it. Stderr of a service that succeeds is not shown.
 
+### Timeouts and retries
+
+A service that hangs would otherwise keep its node running forever, because the worker renews the claim for as long as the service runs. Three settings of a node limit that:
+
+```yaml
+nodes:
+  - id: 0
+    name: SatelliteDownload
+    platform: docker
+    image: eo/download:1.4
+    timeout_seconds: 120       # Stop an attempt after two minutes.
+    max_attempts: 5            # Try up to five times instead of three.
+    retry_delay_seconds: 10    # Wait 10 s before the second attempt, then 20 s, 40 s and 80 s.
+```
+
+| Setting | Default | |
+| --- | --- | --- |
+| `timeout_seconds` | no limit | The longest one attempt may take, from 0.001 to 2592000 (30 days). |
+| `max_attempts` | `3` | How often the service is started before the node fails, from 1 to 1000. Use `1` for a service that must not run twice. |
+| `retry_delay_seconds` | no delay | The wait before the second attempt. It doubles after each further failure, up to an hour. |
+
+They work the same on both backends and on every platform. When an attempt reaches its timeout, Ararat kills the service, the processes it started, and its Docker container, and then goes on with the next attempt:
+
+```
+   [Launcher] Attempt 1/5 failed: timed out after 120 s: Connecting to archive.example.org
+   [Launcher] Waiting 10 s before the next attempt
+```
+
+If the last attempt times out as well, the node fails with `failure_reason: timed_out`, and the nodes that do not depend on it run on.
+
+- The time to start a container counts, and so does pulling an image that is not there yet.
+- On Neo4j the worker keeps its claim while it waits, so no other worker runs the node in between. The worker does not run other nodes during that time. Start a second worker if they should not have to wait.
+- `max_attempts` counts attempts of one claim. `retry_on_worker_loss` is separate: a replay after a lost worker starts with the full number of attempts again.
+- A service runs until its timeout even if it has already failed inside. If it can notice this itself, let it exit with an error.
+
+From Mojo, pass a `RunPolicy` to the node. Its times are in milliseconds:
+
+```mojo
+from src.core.run_policy import RunPolicy
+
+nodes.append(WorkflowNode(
+    0, "SatelliteDownload", "docker", "eo/download:1.4",
+    run_policy=RunPolicy(timeout_ms=120_000, max_attempts=5, retry_delay_ms=10_000),
+))
+```
+
 ### What happens to the other nodes when a service fails
 
-A node that still fails after three attempts holds back the nodes that depend on it. Everything else keeps running, on both backends:
+A node that still fails after its last attempt holds back the nodes that depend on it. Everything else keeps running, on both backends:
 
 - A node with `join_mode: ALL` is blocked once one of its hyperedges has a source that failed or is blocked.
 - A node with `join_mode: ANY` is blocked only when that is true for all its hyperedges, so a backup cohort can still take over.
@@ -368,7 +415,7 @@ ARARAT_RECOVERY_TEST_PASSWORD=your-test-password \
 pixi run --locked python -m unittest discover -s tests -p test_neo4j_worker_recovery.py
 ```
 
-With the same variables, `-p test_worker_interruptions.py` runs the tests for lost claims and dropped connections.
+With the same variables, `-p test_worker_interruptions.py` runs the tests for lost claims and dropped connections, and `-p test_service_limits.py` those for timeouts and retries.
 
 ## 2. Programmatic Initialization (Mojo API)
 
@@ -450,7 +497,7 @@ Every attempt to run a node on Neo4j leaves an `:ExecutionRecord`, which `GET /p
 | | Record in Neo4j | In the exported crate |
 | --- | --- | --- |
 | Completed | `output_sha256` and `output_bytes` of everything the service wrote to stdout | the action's `result`, with `sha256` and `contentSize` |
-| Failed | `failure_reason`: `service_failed`, `invalid_json` or `worker_lost`; no digest or size | the action's `error` and `ararat:failureReason`; no `result` |
+| Failed | `failure_reason`: `service_failed`, `timed_out`, `invalid_json` or `worker_lost`; no digest or size | the action's `error` and `ararat:failureReason`; no `result` |
 
 The digest is of the exact bytes, so you can check a saved output against it:
 
