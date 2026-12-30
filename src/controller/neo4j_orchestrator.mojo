@@ -15,8 +15,7 @@ from src.core.feedback import detect_feedback_edges
 from src.core.loop_goal import check_loop_goals
 from src.controller.edge_store import check_endpoints, check_stored_goals, describe_loops, finish_round, reopen_ended_loops, replace_edges
 from src.sim.topology import EuropeanCoreTopology
-from src.optimization.heuristics import FineGrainedHeuristic, reserve_resources
-from src.optimization.bandwidth_allocation import BandwidthAllocator
+from src.optimization.placement import BANDWIDTH_SAFETY_FACTOR, place_services
 from src.core.service import Service
 from src.core.run_policy import RunPolicy
 
@@ -136,6 +135,12 @@ struct Neo4jOrchestrator:
             tx.run("MATCH (n:ServiceNode) DETACH DELETE n")
             tx.run("MATCH (e:Hyperedge) DETACH DELETE e")
             tx.run("MATCH (r:ExecutionRecord) DETACH DELETE r")
+            # The old workflow's services are gone, so nothing is reserved on their hosts any more.
+            tx.run(
+                "MATCH (h:NetworkNode) "
+                "SET h.available_cpu = h.cpu_capacity, h.available_memory = h.memory_capacity"
+            )
+            tx.run("MATCH (:NetworkNode)-[l:LINK]->() SET l.available_bandwidth = l.bandwidth")
 
             var create_node_q = (
                 "CREATE (:ServiceNode {id: $id, name: $name, platform: $platform, "
@@ -209,15 +214,18 @@ struct Neo4jOrchestrator:
 
     def place_workflow_on_topology(self, nodes: List[WorkflowNode], policy: String = "LATENCY_FIRST") raises:
         """
-        Materializes the physical EuropeanCoreTopology (:NetworkNode and :LINK) in Neo4j,
-        evaluates FineGrainedHeuristic under the active placement policy, reserves compute
-        and outgoing link bandwidth capacities, and persists :MAPPED_TO bindings.
+        Places the workflow on EuropeanCoreTopology under the active placement policy, using the
+        CPU, memory and bandwidth each node asks for. Saves the hosts (:NetworkNode) and links
+        (:LINK) with what is left of them, and a :MAPPED_TO binding per placed node with what it
+        reserved. Warns about each node that no host has room for.
         """
-        self.ensure_indexes()
         var topo = EuropeanCoreTopology()
-        var fg = FineGrainedHeuristic()
-        var bw_alloc = BandwidthAllocator()
+        var services = List[Service]()
+        for i in range(len(nodes)):
+            services.append(nodes[i].service())
+        var host_ids = place_services(topo.nodes, topo.links, services, policy)
 
+        self.ensure_indexes()
         var session = self.driver.session()
         session.run("MATCH (n:NetworkNode) DETACH DELETE n")
         var node_q = (
@@ -239,7 +247,7 @@ struct Neo4jOrchestrator:
 
         var link_q = (
             "MATCH (src:NetworkNode {id: $src}), (dst:NetworkNode {id: $dst}) "
-            "CREATE (src)-[:LINK {bandwidth: $bw, latency: $lat}]->(dst)"
+            "CREATE (src)-[:LINK {bandwidth: $bw, available_bandwidth: $bw_avail, latency: $lat}]->(dst)"
         )
         for i in range(len(topo.links)):
             var lnk = topo.links[i].copy()
@@ -247,32 +255,39 @@ struct Neo4jOrchestrator:
             lp["src"] = lnk.source_id
             lp["dst"] = lnk.dest_id
             lp["bw"] = lnk.bandwidth
+            lp["bw_avail"] = lnk.available_bandwidth
             lp["lat"] = lnk.latency
             session.run(link_q, lp)
 
         var mapped_cnt: Int = 0
-        for i in range(len(nodes)):
-            var wn = nodes[i].copy()
-            var svc = Service(wn.id, wn.name, 15.0, 128.0, 100.0)
-            var host_id = fg.allocate_service_by_policy(topo.nodes, topo.links, svc, policy)
-            if host_id != -1:
-                _ = reserve_resources(topo.nodes, host_id, svc)
-                var req_bw = bw_alloc.calculate_required_bandwidth(svc.bandwidth_required, 1.1)
-                for li in range(len(topo.links)):
-                    if topo.links[li].source_id == host_id:
-                        if bw_alloc.allocate_bandwidth(topo.links, host_id, topo.links[li].dest_id, req_bw):
-                            break
-                var mp = Python.dict()
-                mp["sid"] = wn.id
-                mp["nid"] = host_id
-                session.run(
-                    "MATCH (s:ServiceNode {id: $sid}), (n:NetworkNode {id: $nid}) CREATE (s)-[:MAPPED_TO]->(n)",
-                    mp,
+        for i in range(len(services)):
+            var bandwidth = services[i].bandwidth_required * BANDWIDTH_SAFETY_FACTOR
+            if host_ids[i] == -1:
+                print(
+                    "   [Placement Warning] Node " + String(services[i].id) + " (" + services[i].service_type
+                    + ") was not placed: no host has " + String(services[i].cpu_required) + " CPU, "
+                    + String(services[i].memory_required) + " MB memory and " + String(bandwidth)
+                    + " Mbps on one link free"
                 )
-                mapped_cnt += 1
+                continue
+            var mp = Python.dict()
+            mp["sid"] = services[i].id
+            mp["nid"] = host_ids[i]
+            mp["cpu"] = services[i].cpu_required
+            mp["memory"] = services[i].memory_required
+            mp["bandwidth"] = bandwidth
+            session.run(
+                "MATCH (s:ServiceNode {id: $sid}), (n:NetworkNode {id: $nid}) "
+                "CREATE (s)-[:MAPPED_TO {cpu: $cpu, memory: $memory, bandwidth: $bandwidth}]->(n)",
+                mp,
+            )
+            mapped_cnt += 1
 
         session.close()
-        print("[Neo4j Orchestrator] Placed " + String(mapped_cnt) + " ServiceNodes onto physical topology (policy=" + policy + ").")
+        print(
+            "[Neo4j Orchestrator] Placed " + String(mapped_cnt) + " of " + String(len(services))
+            + " ServiceNodes onto physical topology (policy=" + policy + ")."
+        )
 
     def initialize_workflow_from_yaml(
         self, yaml_path: String, place_topology: Bool = False, settings: Dict[String, String] = Dict[String, String]()

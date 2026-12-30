@@ -74,6 +74,7 @@ Ararat workflows are authored declaratively as **YAML 1.2** files stored under `
    - `sources` vs. `source` on hyperedges: supply `source: <id>` for 1-to-many forward hyperedges or `sources: [<id1>, <id2>, ...]` for general many-to-many directed hyperedges ($H = (T, D)$, $|T| \ge 1, |D| \ge 1$).
    - `is_feedback` (optional on hyperedges): set `true` on the edge that closes a loop to choose where the loop starts. When omitted, it is detected from the graph, so node IDs can be in any order.
    - `until` and `max_rounds` (optional on the edge that closes a loop): end the loop at a goal or after a number of rounds.
+   - `cpu`, `memory` and `bandwidth` (optional on nodes): what the node needs from its host with `--place`. See [Placing services on hosts](USER-GUIDE.md#placing-services-on-hosts).
    - `placement_policy` (optional, defaults to `LATENCY_FIRST`) is persisted into Neo4j (`:ControlPolicy`) when initializing the workflow.
 
 3. **Run your custom workflow via the CLI:**

@@ -60,6 +60,7 @@ edges:
 - `join_mode` (optional): `ALL` (default strict AND-join across all incoming hyperedges) or `ANY` (disjunctive OR-of-AND cohort trigger firing as soon as any incoming multi-source hyperedge activates).
 - `retry_on_worker_loss` (optional): Set to `true` only when the node can safely run twice. The Neo4j backend may replay it once after a lost worker. The default is `false`.
 - `timeout_seconds`, `max_attempts` and `retry_delay_seconds` (optional): Limit how long the service may run and how often it is tried. See [Timeouts and retries](#timeouts-and-retries).
+- `cpu`, `memory` (MB) and `bandwidth` (Mbps) (optional): What the node needs from its host when it is placed with `--place`. The defaults are `15`, `128` and `100`. See [Placing services on hosts](#placing-services-on-hosts).
 - `json_io`, `json_input` and `json_fields` (optional): Let the node read and write JSON. See [Passing data between services](#passing-data-between-services).
 - `arguments` (optional): A list of command line arguments for the service. See [Parameters and arguments](#parameters-and-arguments).
 - `reuse` (optional): Take an earlier result while the code, the settings and the input are the same. See [Reusing results that are still valid](#reusing-results-that-are-still-valid).
@@ -110,6 +111,34 @@ def run_neo4j() raises:
     neo.hot_swap_from_yaml("workflows/dynamic_update.yaml")
     neo.close()
 ```
+
+### Placing services on hosts
+
+With `--place`, the Neo4j backend also assigns each node to a host of the European Core topology, following `placement_policy`:
+
+```yaml
+nodes:
+  - id: 0
+    name: Filter
+    cpu: 30         # a host has 100
+    memory: 384     # MB, a host has 1024
+    bandwidth: 150  # Mbps, a link has 10000
+```
+
+```bash
+pixi run mojo main.mojo workflows/carbon_aware_eo.yaml --backend neo4j --place
+```
+
+Nodes are placed in the order they are listed, and each one sees what the earlier ones left. A host fits if it has the CPU and memory free, and the bandwidth plus a 10% margin on one outgoing link. If no host fits, a `[Placement Warning]` names the node. It gets no host, but it still runs.
+
+Neo4j keeps what each node reserved on its `:MAPPED_TO` relationship, and what is left on `:NetworkNode` (`available_cpu`, `available_memory`) and `:LINK` (`available_bandwidth`). To see the placement:
+
+```cypher
+MATCH (s:ServiceNode)-[m:MAPPED_TO]->(h:NetworkNode)
+RETURN s.name, h.name, m.cpu, m.memory, m.bandwidth, h.available_cpu, h.available_memory
+```
+
+Placement is a model of the network: it does not move the service to another machine, or limit what its process uses.
 
 ### Passing data between services
 

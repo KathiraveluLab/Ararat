@@ -83,6 +83,12 @@ jobs:
           ARARAT_RECOVERY_TEST_PASSWORD: ararat-ci-worker
         run: pixi run python -m unittest discover -s tests -p test_reuse.py -k TestNeo4jReuse
 
+      - name: Test placement against Neo4j
+        env:
+          ARARAT_RECOVERY_TEST_URI: bolt://localhost:7687
+          ARARAT_RECOVERY_TEST_PASSWORD: ararat-ci-worker
+        run: pixi run python -m unittest discover -s tests -p test_placement.py
+
       - name: Test the comparison of two versions
         env:
           ARARAT_RECOVERY_TEST_URI: bolt://localhost:7687

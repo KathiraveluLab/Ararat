@@ -1,3 +1,9 @@
+# What a workflow node needs from its host unless the YAML file says otherwise.
+comptime DEFAULT_CPU = 15.0
+comptime DEFAULT_MEMORY_MB = 128.0
+comptime DEFAULT_BANDWIDTH_MBPS = 100.0
+
+
 struct Service(Copyable, Movable):
     var id: Int
     var service_type: String # "TRANSCODING", "CACHING", "STREAMING"
