@@ -225,6 +225,35 @@ class TestCompare(OfflineTest):
         self.assertEqual((len(changes), changes[-1]), (11, "and 40 more"))
 
 
+class TestParametersAndReuse(OfflineTest):
+    def records(self, threshold):
+        return [{"node_id": 0, "node_name": "Sensor", "platform": "local", "image": "sensor.py", "status": "COMPLETED",
+                 "timestamp_utc": "2026-12-01T10:00:00+00:00", "execution_id": "e0", "output_sha256": digest("text"),
+                 "json_sha256": digest(threshold), "json_bytes": 3, "used_executions": [],
+                 "arguments": json.dumps(["--threshold", str(threshold)]), "parameters": json.dumps({"threshold": threshold})}]
+
+    def test_a_different_parameter_explains_a_different_result(self):
+        paths = []
+        for threshold in (0.1, 0.2):
+            crate = build_rocrate_provenance([self.definition()["nodes"][0]], [], self.records(threshold), {}, "Test")
+            paths.append(self.scratch / f"{threshold}.json")
+            paths[-1].write_text(json.dumps(crate), encoding="utf-8")
+        cause, = self.compare(*paths)["causes"]
+        self.assertEqual((cause["cause"], cause["explanation"]),
+                         ("settings", "The runs used different values of threshold (0.1 and 0.2)."))
+        self.assertEqual(bundles.replaced_parameters(crate, {"parameters": {"threshold": 0.1}}), ["--set threshold=0.2"])
+        self.assertEqual(bundles.replaced_parameters(crate, {"parameters": {"threshold": 0.2}}), [])
+
+    def test_listed_files_are_packed_and_missing_ones_are_named(self):
+        for path in ("filter.py", "sensor.py", "table.csv"):
+            (self.scratch / path).write_text("", encoding="utf-8")
+        definition = self.definition(reuse={"files": ["table.csv", "gone.csv"]})
+        files, _, notes = bundles.collect_sources(self.scratch, definition, [])
+        self.assertEqual(sorted(files), ["filter.py", "sensor.py", "table.csv"])
+        self.assertEqual(len(notes), 1)
+        self.assertIn("reads gone.csv, which is not a file below", notes[0])
+
+
 class TestVerify(OfflineTest):
     def rewrite(self, path, change):
         """Applies change to the list of (name, content) of a bundle."""
