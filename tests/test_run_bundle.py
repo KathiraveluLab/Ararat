@@ -101,8 +101,8 @@ class OfflineTest(BundleTest):
         bundles.write_bundle(path, bundles.build_bundle(crate, workflow, sources, needed, outputs, names))
         return path
 
-    def compare(self, first, second):
-        code, out, err = self.command("compare", first, second, "--format", "json")
+    def compare(self, first, second, *options):
+        code, out, err = self.command("compare", first, second, "--format", "json", *options)
         self.assertIn(code, (0, 1), err)
         report = json.loads(out)
         self.assertEqual(report["same"], code == 0)
@@ -169,7 +169,7 @@ class TestCompare(OfflineTest):
         exported = self.scratch / "provenance.json"
         exported.write_text(json.dumps(self.crate([ROUND[0], (1, {"y": 9}, [0])], self.definition())), encoding="utf-8")
         cause, = self.compare(self.bundle("a", ROUND), exported)["causes"]
-        self.assertEqual((cause["node_id"], cause["changes"]), (1, []))
+        self.assertEqual((cause["node_id"], cause["changes"]), (1, None))
 
     def test_other_software_versions_are_named(self):
         old, new = {"Python": "3.14.0", "numpy": "2.1"}, {"Python": "3.14.0", "numpy": "2.2", "scipy": "1.0"}
@@ -187,6 +187,29 @@ class TestCompare(OfflineTest):
         self.assertEqual([name for name in software if name.lower() == "pyyaml"], ["PyYAML"])
         self.assertEqual(len(software), 3)  # With Python and the system. json is a part of Python.
 
+    def test_tolerance_accepts_rounding_differences_only(self):
+        def steps(x, y, unit="mV"):
+            return [(0, {"x": x, "unit": unit}, []), (1, {"y": y}, [0])]
+
+        a, b = self.bundle("a", steps(1.0, 100)), self.bundle("b", steps(1.0 + 1e-12, 100.5))
+        self.assertEqual(self.compare(a, b)["causes"][0]["node_id"], 0)
+        # The input is close enough now, so the difference in the filter is its own.
+        report = self.compare(a, b, "--tolerance", "1e-9")
+        self.assertEqual((report["matching"], report["within_tolerance"]), (1, 1))
+        self.assertEqual((report["causes"][0]["node_id"], report["causes"][0]["changes"]), (1, ["y: 100 -> 100.5"]))
+        self.assertTrue(self.compare(a, b, "--tolerance", "0.01")["same"])
+        self.assertIn("2 result(s) are the same in both runs, 2 of them within the tolerance.",
+                      self.command("compare", a, b, "--tolerance", "0.01")[1])
+        text = self.compare(a, self.bundle("c", steps(1.0, 100, "V")), "--tolerance", "0.5")
+        self.assertEqual(text["causes"][0]["changes"], ['unit: "mV" -> "V"'])
+
+    def test_tolerance_does_not_hide_results_that_are_not_in_the_bundle(self):
+        # Neo4j keeps only the newest output, so the first round is known by its digest.
+        a = self.bundle("a", [(0, {"x": 1.0}, []), (0, {"x": 2.0}, [])])
+        b = self.bundle("b", [(0, {"x": 1.0 + 1e-12}, []), (0, {"x": 2.0}, [])])
+        code, out, _ = self.command("compare", a, b, "--tolerance", "1e-9")
+        self.assertEqual(code, 1)
+        self.assertIn("The tolerance does not apply to 1 other result(s)", out)
 
     def test_changes_inside_an_output(self):
         for first, second, lines in (

@@ -514,6 +514,7 @@ The explanation is one of these:
 - **It read from other services.** The runs were scheduled differently, which can happen with `join_mode: ANY`.
 - **The service gives varying results.** Everything Ararat knows of was the same. Look for a missing random seed or the current time. If a library has another version, the report says so above.
 
+On another machine the last digits of a number can differ although nothing is wrong. `--tolerance 1e-9` accepts numbers that differ by no more than that, relative to their size. It needs the values, so it cannot help with earlier rounds of a loop, which are only known by their digest.
 
 It compares the JSON output of `json_io` nodes, and what other nodes print. Failed attempts do not count, so a node that was replayed after a lost worker still matches. The exit code is 0 if all results are the same, 1 if not, and 2 if a bundle cannot be read. `--format json` prints the report for a program. Instead of a bundle you can also give a file saved from `GET /provenance`, which has no values to show.
 

@@ -463,7 +463,19 @@ def label(run, key):
     return f"{run.results[key]['name']} (node {key[0]}, result {key[1]})"
 
 
-def json_changes(first, second, path=""):
+def is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def is_close(first, second, tolerance):
+    """Whether two numbers differ by no more than the tolerance, relative to the larger one or, near zero, absolutely."""
+    try:
+        return math.isclose(first, second, rel_tol=tolerance, abs_tol=tolerance)
+    except OverflowError:  # An integer too large for a float.
+        return first == second
+
+
+def json_changes(first, second, path="", tolerance=0.0):
     """Yields a line for every value that differs, such as `scores[2]: 0.5 -> 0.6`."""
     if isinstance(first, dict) and isinstance(second, dict):
         for key in [*first, *(key for key in second if key not in first)]:
@@ -473,10 +485,12 @@ def json_changes(first, second, path=""):
             elif key not in first:
                 yield f"{where}: missing -> {shorten(second[key])}"
             else:
-                yield from json_changes(first[key], second[key], where)
+                yield from json_changes(first[key], second[key], where, tolerance)
     elif isinstance(first, list) and isinstance(second, list) and len(first) == len(second):
         for index, pair in enumerate(zip(first, second)):
-            yield from json_changes(*pair, f"{path}[{index}]")
+            yield from json_changes(*pair, f"{path}[{index}]", tolerance)
+    elif tolerance and is_number(first) and is_number(second) and is_close(first, second, tolerance):
+        return
     elif json.dumps(first) != json.dumps(second):  # Tells 1 from true and 1.0, which == does not.
         yield f"{path or 'value'}: {shorten(first)} -> {shorten(second)}"
 
@@ -486,15 +500,15 @@ def shorten(value):
     return text if len(text) <= 60 else text[:57] + "..."
 
 
-def list_changes(a, b, key):
-    """The values that differ in one output, if both bundles hold it."""
+def list_changes(a, b, key, tolerance=0.0):
+    """The values that differ in one output, or None if a bundle does not hold it."""
     data = [run.files.get(run.results[key]["output"]) for run in (a, b)]
     if None in data:
-        return []
-    lines = list(json_changes(json.loads(data[0]), json.loads(data[1])))
+        return None
+    lines = list(json_changes(json.loads(data[0]), json.loads(data[1]), tolerance=tolerance))
     if len(lines) > MAX_CHANGES:
         lines[MAX_CHANGES:] = [f"and {len(lines) - MAX_CHANGES} more"]
-    return lines or ["the same values, written differently"]
+    return lines
 
 
 def changed_settings(a, b, node_id):
@@ -523,13 +537,17 @@ def explain(a, b, key, differing):
     return "output", f"{reads}, so the service itself gives varying results."
 
 
-def compare(a, b):
+def compare(a, b, tolerance=0.0):
     """
-    Matches the results of two runs by node and number. `first` is the oldest result that differs
-    although everything it read was the same: whatever differs after it may only be a consequence.
+    Matches the results of two runs by node and number. A cause is a result that differs although
+    everything it read was the same. What differs after reading one of those may only be a consequence.
+    With a tolerance, an output counts as the same if its numbers are that close and all else is equal.
     """
     common = [key for key in a.results if key in b.results]
     differing = {key for key in common if a.results[key]["sha256"] != b.results[key]["sha256"]}
+    changes = {key: list_changes(a, b, key, tolerance) for key in differing}
+    close = {key for key in differing if tolerance and changes[key] == []}
+    differing -= close
     causes = []
     consequences = []
     for key in common:
@@ -541,7 +559,7 @@ def compare(a, b):
         else:
             causes.append({
                 "node_id": key[0], "result": key[1], "label": label(a, key), "cause": cause, "explanation": sentence,
-                "sha256": [run.results[key]["sha256"] for run in (a, b)], "changes": list_changes(a, b, key),
+                "sha256": [run.results[key]["sha256"] for run in (a, b)], "changes": changes[key],
             })
     counts = []
     for node_id in sorted({key[0] for key in a.results.keys() | b.results.keys()} | a.failures.keys() | b.failures.keys()):
@@ -562,6 +580,8 @@ def compare(a, b):
             if a.software.get(name) != b.software.get(name)
         } if a.software and b.software else {},
         "matching": len(common) - len(differing),
+        "within_tolerance": len(close),
+        "digest_only": sum(changes[key] is None for key in differing) if tolerance else 0,
         "causes": causes,
         "consequences": consequences,
         "counts": counts,
@@ -574,15 +594,19 @@ def format_report(report):
     lines.append("Workflow file: " + ("the same" if report["same_workflow"] else "different"))
     lines += [f"Different or missing in one bundle: {name}" for name in report["changed_files"]]
     lines += [f"{name}: {first or 'not used'} in A, {second or 'not used'} in B" for name, (first, second) in report["software"].items()]
-    lines.append(f"{report['matching']} result(s) are the same in both runs.")
+    close = f", {report['within_tolerance']} of them within the tolerance" if report["within_tolerance"] else ""
+    lines.append(f"{report['matching']} result(s) are the same in both runs{close}.")
+    if report["digest_only"]:
+        lines.append(f"The tolerance does not apply to {report['digest_only']} other result(s), which are only known by their digest.")
     if report["same"]:
         return "\n".join([*lines, "", "The runs gave the same results."])
     for index, cause in enumerate(report["causes"]):
         heading = "First difference" if index == 0 else "Also differs on its own"
         lines += ["", f"{heading}: {cause['label']}", f"   {cause['explanation']}"]
-        lines += [f"   {change}" for change in cause["changes"] or [
-            f"sha256 {cause['sha256'][0][:12]} -> {cause['sha256'][1][:12]}"
-        ]]
+        if cause["changes"] is None:
+            lines.append(f"   sha256 {cause['sha256'][0][:12]} -> {cause['sha256'][1][:12]}")
+        else:
+            lines += [f"   {change}" for change in cause["changes"] or ["the same values, written differently"]]
     if report["consequences"]:
         names = report["consequences"]
         shown = ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
@@ -631,9 +655,16 @@ def run_verify(args):
 
 
 def run_compare(args):
-    report = compare(Run(args.first), Run(args.second))
+    report = compare(Run(args.first), Run(args.second), args.tolerance)
     print(json.dumps(report, indent=2) if args.format == "json" else format_report(report))
     return 0 if report["same"] else 1
+
+
+def tolerance_value(text):
+    value = float(text)
+    if not 0 <= value < 1:
+        raise argparse.ArgumentTypeError("must be at least 0 and below 1")
+    return value
 
 
 def main(argv=None):
@@ -654,6 +685,8 @@ def main(argv=None):
     command.add_argument("first", help=f"a bundle, or a {METADATA} saved from GET /provenance")
     command.add_argument("second")
     command.add_argument("--format", choices=("text", "json"), default="text")
+    command.add_argument("--tolerance", type=tolerance_value, default=0.0, metavar="X",
+                         help="accept numbers that differ by no more than this, such as 1e-9 (relative, near zero absolute)")
     command.set_defaults(run=run_compare)
     args = parser.parse_args(argv)
     try:
