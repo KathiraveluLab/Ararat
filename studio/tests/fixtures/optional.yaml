@@ -1,0 +1,8 @@
+nodes:
+  - {id: 1, name: Source, json_io: false, retry_on_worker_loss: false}
+  - {id: 2, name: Sink, json_input: null, json_fields: null}
+edges:
+  - {id: 9, label: Missing, source: 1, destinations: [2]}
+  - {id: 5, label: "Null", sources: null, source: 1, destinations: [2], is_feedback: null}
+  - {id: 2, label: FalseFlag, source: 1, destinations: [2], is_feedback: false, is_blocking: false}
+placement_policy: null

@@ -1,0 +1,218 @@
+[
+  {
+    "token": "yes",
+    "initial": [
+      "str",
+      "yes"
+    ],
+    "serialized": "v: yes\n",
+    "final": [
+      "str",
+      "yes"
+    ]
+  },
+  {
+    "token": "no",
+    "initial": [
+      "str",
+      "no"
+    ],
+    "serialized": "v: no\n",
+    "final": [
+      "str",
+      "no"
+    ]
+  },
+  {
+    "token": "on",
+    "initial": [
+      "str",
+      "on"
+    ],
+    "serialized": "v: on\n",
+    "final": [
+      "str",
+      "on"
+    ]
+  },
+  {
+    "token": "Off",
+    "initial": [
+      "str",
+      "Off"
+    ],
+    "serialized": "v: Off\n",
+    "final": [
+      "str",
+      "Off"
+    ]
+  },
+  {
+    "token": "012",
+    "initial": [
+      "int",
+      "12"
+    ],
+    "serialized": "v: 12\n",
+    "final": [
+      "int",
+      "12"
+    ]
+  },
+  {
+    "token": "0o12",
+    "initial": [
+      "int",
+      "10"
+    ],
+    "serialized": "v: 0o12\n",
+    "final": [
+      "int",
+      "10"
+    ]
+  },
+  {
+    "token": "2026-12-29",
+    "initial": [
+      "str",
+      "2026-12-29"
+    ],
+    "serialized": "v: 2026-12-29\n",
+    "final": [
+      "str",
+      "2026-12-29"
+    ]
+  },
+  {
+    "token": "1e3",
+    "initial": [
+      "float",
+      "1000"
+    ],
+    "serialized": "v: 1e+3\n",
+    "final": [
+      "float",
+      "1000"
+    ]
+  },
+  {
+    "token": "-0.0",
+    "initial": [
+      "float",
+      "-0"
+    ],
+    "serialized": "v: -0\n",
+    "final": [
+      "int",
+      "0"
+    ]
+  },
+  {
+    "token": "1.0",
+    "initial": [
+      "float",
+      "1"
+    ],
+    "serialized": "v: 1.0\n",
+    "final": [
+      "float",
+      "1"
+    ]
+  },
+  {
+    "token": "1.5",
+    "initial": [
+      "float",
+      "1.5"
+    ],
+    "serialized": "v: 1.5\n",
+    "final": [
+      "float",
+      "1.5"
+    ]
+  },
+  {
+    "token": "true",
+    "initial": [
+      "bool",
+      true
+    ],
+    "serialized": "v: true\n",
+    "final": [
+      "bool",
+      true
+    ]
+  },
+  {
+    "token": "null",
+    "initial": [
+      "null",
+      null
+    ],
+    "serialized": "v: null\n",
+    "final": [
+      "null",
+      null
+    ]
+  },
+  {
+    "token": "\"yes\"",
+    "initial": [
+      "str",
+      "yes"
+    ],
+    "serialized": "v: \"yes\"\n",
+    "final": [
+      "str",
+      "yes"
+    ]
+  },
+  {
+    "token": "\"012\"",
+    "initial": [
+      "str",
+      "012"
+    ],
+    "serialized": "v: \"012\"\n",
+    "final": [
+      "str",
+      "012"
+    ]
+  },
+  {
+    "token": "\"2026-12-29\"",
+    "initial": [
+      "str",
+      "2026-12-29"
+    ],
+    "serialized": "v: \"2026-12-29\"\n",
+    "final": [
+      "str",
+      "2026-12-29"
+    ]
+  },
+  {
+    "token": "\"1e3\"",
+    "initial": [
+      "str",
+      "1e3"
+    ],
+    "serialized": "v: \"1e3\"\n",
+    "final": [
+      "str",
+      "1e3"
+    ]
+  },
+  {
+    "token": "9007199254740993",
+    "initial": [
+      "int",
+      "9007199254740993"
+    ],
+    "serialized": "v: 9007199254740993\n",
+    "final": [
+      "int",
+      "9007199254740993"
+    ]
+  }
+]

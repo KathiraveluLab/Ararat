@@ -1,0 +1,14 @@
+workflow_name: Settings and types
+placement_policy: BALANCED_GREEN
+nodes:
+  - id: 3
+    name: "on"
+    platform: apptainer
+    image: sample.sif
+    retry_on_worker_loss: true
+    json_io: true
+    json_input: {items: [1, 1.0, true, "1", null, "yes", "012", "2026-12-29", "1e3"], nested: {large: 9007199254740993, text: "café"}}
+    json_fields: {a: array, b: boolean, c: object, d: number, e: string}
+  - {id: 4, name: Read, platform: local, image: reader.py, json_io: true, json_input: {}, join_mode: any}
+edges:
+  - {id: 2, label: Signal, sources: [3], destinations: [4], is_blocking: 0}

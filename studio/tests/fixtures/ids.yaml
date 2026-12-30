@@ -1,0 +1,16 @@
+# Non-monotonic order, adjacent integers beyond Number.MAX_SAFE_INTEGER
+nodes:
+  - {id: 9223372036854775807, name: Max}
+  - {id: 9007199254740993, name: Large}
+  - {id: "-9223372036854775808", name: Min}
+  - {id: 9007199254740992, name: Adjacent}
+  - {id: "007", name: Quoted}
+edges:
+  - id: 9223372036854775807
+    label: First
+    sources: [9007199254740993, "-9223372036854775808"]
+    destinations: [9223372036854775807, 9007199254740992]
+  - id: "-9223372036854775808"
+    label: Second
+    source: "007"
+    destinations: ["9007199254740993", "9223372036854775807"]
