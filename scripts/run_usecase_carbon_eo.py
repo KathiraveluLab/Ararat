@@ -329,8 +329,8 @@ def main():
     prov_status, rocrate, rocrate_bytes, prov_ms = http_req("127.0.0.1", port, "GET", "/provenance")
     entities = {g["@id"]: g for g in rocrate.get("@graph", [])}
     actions = [g for g in entities.values() if "prov:Activity" in g.get("@type", [])]  # node executions
-    lat_acts = [a for a in actions if a.get("prov:used", {}).get("policy") == "LATENCY_FIRST"]
-    carb_acts = [a for a in actions if a.get("prov:used", {}).get("policy") == "CARBON_AWARE"]
+    lat_acts = [a for a in actions if a.get("ararat:policy") == "LATENCY_FIRST"]
+    carb_acts = [a for a in actions if a.get("ararat:policy") == "CARBON_AWARE"]
     all_sha_valid = all(len(entities[a["result"]["@id"]].get("sha256", "")) == 64 for a in actions)
 
     # Verify Fork-Join ordering (Node 4 starts only after BOTH Node 1 and Node 2 finish)
