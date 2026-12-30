@@ -1,4 +1,5 @@
 from std.collections import Dict, List
+from src.core.reuse_policy import ReusePolicy
 from src.core.run_policy import RunPolicy
 from src.core.service import DEFAULT_BANDWIDTH_MBPS, DEFAULT_CPU, DEFAULT_MEMORY_MB, Service
 
@@ -16,6 +17,9 @@ struct WorkflowNode(Copyable, Movable):
     var cpu: Float64        # What the service needs from its host, see service().
     var memory: Float64     # MB
     var bandwidth: Float64  # Mbps
+    var arguments: String  # JSON list of the arguments the service is started with, or "".
+    var parameters: String  # JSON object of the workflow parameters this node uses, or "".
+    var reuse: ReusePolicy
     var contextual_variables: Dict[String, Float64]
     
     def __init__(
@@ -33,6 +37,9 @@ struct WorkflowNode(Copyable, Movable):
         cpu: Float64 = DEFAULT_CPU,
         memory: Float64 = DEFAULT_MEMORY_MB,
         bandwidth: Float64 = DEFAULT_BANDWIDTH_MBPS,
+        arguments: String = "",
+        parameters: String = "",
+        reuse: ReusePolicy = ReusePolicy(),
     ):
         self.id = id
         self.name = name
@@ -47,6 +54,9 @@ struct WorkflowNode(Copyable, Movable):
         self.cpu = cpu
         self.memory = memory
         self.bandwidth = bandwidth
+        self.arguments = arguments
+        self.parameters = parameters
+        self.reuse = reuse.copy()
         self.contextual_variables = Dict[String, Float64]()
         
     def __copyinit__(out self, other: Self):
@@ -63,6 +73,9 @@ struct WorkflowNode(Copyable, Movable):
         self.cpu = other.cpu
         self.memory = other.memory
         self.bandwidth = other.bandwidth
+        self.arguments = other.arguments
+        self.parameters = other.parameters
+        self.reuse = other.reuse.copy()
         self.contextual_variables = other.contextual_variables.copy()
 
     def __moveinit__(out self, owned other: Self):
@@ -79,13 +92,16 @@ struct WorkflowNode(Copyable, Movable):
         self.cpu = other.cpu
         self.memory = other.memory
         self.bandwidth = other.bandwidth
+        self.arguments = other.arguments^
+        self.parameters = other.parameters^
+        self.reuse = other.reuse^
         self.contextual_variables = other.contextual_variables^
 
     def copy(self) -> Self:
         var res = WorkflowNode(
             self.id, self.name, self.platform, self.image, self.join_mode, self.retry_on_worker_loss,
             self.json_io, self.json_input, self.json_fields, self.run_policy,
-            self.cpu, self.memory, self.bandwidth,
+            self.cpu, self.memory, self.bandwidth, self.arguments, self.parameters, self.reuse,
         )
         res.contextual_variables = self.contextual_variables.copy()
         return res^

@@ -10,13 +10,13 @@ import os
 import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from agent_io import output_of, parse_exchange_arguments, unpack_values, write_output  # noqa: E402
+from agent_io import output_of, parse_exchange_arguments, parse_number, unpack_values, write_output  # noqa: E402
 
 HEALTHY_NDVI = 0.5
 RAW_TILE_BYTES = 64 * 64 * 4 * 2
 
 
-def fuse(data):
+def fuse(data, healthy_ndvi=HEALTHY_NDVI):
     """Statistics of the pixels that the cloud mask calls clear."""
     mask_output = output_of(data, "eo_cloud_mask", "The fusion agent")
     ndvi_output = output_of(data, "eo_ndvi", "The fusion agent")
@@ -34,7 +34,7 @@ def fuse(data):
         "agent": "eo_fusion",
         "clear_sky_ratio": round(len(clear) / len(mask), 4),
         "mean_ndvi": round(sum(clear_ndvi) / len(clear), 4),
-        "vegetation_health_idx": round(sum(value > HEALTHY_NDVI for value in clear_ndvi) / len(clear), 4),
+        "vegetation_health_idx": round(sum(value > healthy_ndvi for value in clear_ndvi) / len(clear), 4),
         "clear_sky_nir": round(sum(nir[i] for i in clear) / len(clear), 5),
         "gain_applied": ndvi_output["gain_applied"],
     }
@@ -45,9 +45,9 @@ def fuse(data):
 
 
 def main():
-    data, out_path, _ = parse_exchange_arguments("Multi-band fusion agent")
+    data, out_path, others = parse_exchange_arguments("Multi-band fusion agent")
     if out_path:
-        write_output(out_path, fuse(data))
+        write_output(out_path, fuse(data, parse_number(others, "--healthy-ndvi", HEALTHY_NDVI)))
         return
 
     raw_bytes = 32768

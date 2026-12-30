@@ -20,7 +20,7 @@ RECORDS_QUERY = (
     "MATCH (r:ExecutionRecord) WHERE r.execution_id IS NOT NULL "
     "RETURN r.execution_id AS id, r.node_id AS node_id, r.node_name AS node_name, r.status AS status, "
     "r.worker_id AS worker_id, r.timestamp_utc AS timestamp_utc, r.json_sha256 AS json_sha256, "
-    "r.json_bytes AS json_bytes, r.failure_reason AS failure_reason, "
+    "r.json_bytes AS json_bytes, r.failure_reason AS failure_reason, r[$reused_from] AS reused_from, "
     "[(r)-[:USED]->(used:ExecutionRecord) | used.execution_id] AS used "
     "ORDER BY r.timestamp_utc, r.node_id"
 )
@@ -92,7 +92,8 @@ class Lineage:
             return f"failed: {record['failure_reason'] or 'unknown reason'}"
         if not record["json_sha256"]:
             return "no JSON output"
-        return f"{record['json_bytes']} bytes, sha256 {record['json_sha256'][:12]}"
+        text = f"{record['json_bytes']} bytes, sha256 {record['json_sha256'][:12]}"
+        return text + (f", reused from execution {record['reused_from']}" if record.get("reused_from") else "")
 
 
 def format_text(lineage, start, depth):
@@ -124,6 +125,7 @@ def format_json(lineage, start, depth):
             "timestamp_utc": record["timestamp_utc"],
             "json_sha256": record["json_sha256"],
             "json_bytes": record["json_bytes"],
+            "reused_from": record.get("reused_from") or None,
             "used": lineage.inputs_of(execution_id),
             "inputs_left_out": state == "cut",
         }
@@ -198,7 +200,7 @@ def read_neo4j(password, with_outputs):
             # One transaction, so a node that finishes in between cannot make a valid output look changed.
             with session.begin_transaction() as tx:
                 outputs = [dict(row) for row in tx.run(OUTPUTS_QUERY)] if with_outputs else []
-                return [dict(row) for row in tx.run(RECORDS_QUERY)], outputs
+                return [dict(row) for row in tx.run(RECORDS_QUERY, reused_from="reused_from")], outputs
 
 
 def main(argv=None):

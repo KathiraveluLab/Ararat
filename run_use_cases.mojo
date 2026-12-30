@@ -8,7 +8,7 @@ from src.optimization.heuristics import FineGrainedHeuristic, CoarseGrainedHeuri
 from src.optimization.bandwidth_allocation import BandwidthAllocator
 from src.core.service import Service
 from std.python import Python
-from main import run_workflow
+from src.controller.runner import run_workflow
 
 
 def run_neuromodulation_sim() raises:
@@ -61,7 +61,7 @@ def run_neuromodulation_sim() raises:
 
 def run_yaml_driven_sim() raises:
     """
-    Loads a DHG from a YAML definition and orchestrates it via main.mojo's run_workflow.
+    Loads a DHG from a YAML definition and orchestrates it via run_workflow.
     """
     print("\n[Simulator] Initializing YAML-driven Workflow...")
     _ = run_workflow("workflows/neuromodulation.yaml", 5)

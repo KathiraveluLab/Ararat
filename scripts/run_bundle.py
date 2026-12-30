@@ -19,6 +19,7 @@ import math
 import os
 import platform
 import posixpath
+import shlex
 import subprocess
 import sys
 import zipfile
@@ -133,7 +134,8 @@ def imported_modules(source):
             module = item.module or ""
             names.add(module)
             names.update(f"{module}.{alias.name}".strip(".") for alias in item.names)
-    return names - {""}
+    # Importing a.b also runs a/__init__.py.
+    return {name.rsplit(".", cut)[0] for name in names - {""} for cut in range(name.count(".") + 1)}
 
 
 def collect_script(root, script):
@@ -180,12 +182,37 @@ def collect_sources(root, definition, include):
             notes.append(f"Node {node['id']} runs {image}, which is not a file below {root}. It is not part of the bundle.")
         files.update(script)
         needed[image] = sorted(script)
+        reuse = node.get("reuse")
+        for path in reuse["files"] if isinstance(reuse, dict) else ():
+            found = read_inside(root, path)
+            if found is None:
+                notes.append(f"Node {node['id']} reads {path}, which is not a file below {root}. It is not part of the bundle.")
+            else:
+                files[found[0]] = found[1]
     for path in include:
         found = read_inside(root, path)
         if found is None:
             raise BundleError(f"--include {path} is not a file below {root}.")
         files[found[0]] = found[1]
     return files, needed, notes
+
+
+def parameters_of(execution):
+    """The workflow parameters an execution used: name -> value as JSON text."""
+    return dict(text.split("=", 1) for text in as_list(execution.get("ararat:parameters")))
+
+
+def replaced_parameters(crate, definition):
+    """The options that set parameters to something else than the workflow file does. Without them a new run differs."""
+    declared = {name: json.dumps(value, ensure_ascii=False) for name, value in (definition.get("parameters") or {}).items()}
+    options = {}
+    for _, execution in executions_of(crate):
+        for name, value in parameters_of(execution).items():
+            if declared.get(name) != value:
+                value = json.loads(value)
+                text = value if isinstance(value, str) else json.dumps(value)
+                options[name] = "--set " + shlex.quote(f"{name}={text}")
+    return [options[name] for name in sorted(options)]
 
 
 def git_commit(root):
@@ -316,6 +343,9 @@ def pack(driver, workflow_path, output, root=".", include=()):
         raise BundleError("Neo4j holds no completed execution, so there is no run to pack.")
     with driver.session() as session:
         rows = [dict(row) for row in session.run(OUTPUTS_QUERY)]
+    replaced = replaced_parameters(crate, definition)
+    if replaced:
+        notes.append(f"The run did not use all parameters of {workflow_path}. To repeat it, add {' '.join(replaced)}")
     sources, needed, missing = collect_sources(root, definition, include)
     outputs, output_names = collect_outputs(crate, rows)
     inside = read_inside(root, workflow_path)
@@ -445,7 +475,7 @@ class Run:
             self.results[node_id, number] = {
                 "name": tool["name"], "scripts": ref_ids(tool.get("hasPart")),
                 "output": output_id, "sha256": entities[output_id]["sha256"],
-                "used": ref_ids(execution.get("object")),
+                "used": ref_ids(execution.get("object")), "parameters": parameters_of(execution),
             }
         for result in self.results.values():
             result["used"] = sorted(writers[output_id] for output_id in result["used"] if output_id in writers)
@@ -470,7 +500,7 @@ class Run:
                 "id": action["identifier"], "node_id": node_id, "node_name": entities[action["instrument"]["@id"]]["name"],
                 "status": "COMPLETED" if results else "FAILED", "worker_id": entities[action["agent"]["@id"]]["name"],
                 "timestamp_utc": action["endTime"], "json_sha256": output.get("sha256"), "json_bytes": output.get("contentSize"),
-                "failure_reason": action.get("ararat:failureReason"),
+                "failure_reason": action.get("ararat:failureReason"), "reused_from": action.get("ararat:reusedFrom"),
                 "used": [writers[output_id] for output_id in ref_ids(action.get("object"))],
             })
         return records
@@ -544,6 +574,10 @@ def explain(a, b, key, differing):
         def names(run, keys):
             return ", ".join(label(run, used) for used in keys) or "no other service"
         return "inputs", f"It read from {names(a, first['used'])} and from {names(b, second['used'])}."
+    old, new = first["parameters"], second["parameters"]
+    changed = [f"{name} ({old[name]} and {new[name]})" for name in sorted(old.keys() & new.keys()) if old[name] != new[name]]
+    if changed:
+        return "settings", f"The runs used different values of {', '.join(changed)}."
     settings = changed_settings(a, b, key[0])
     if settings:
         return "settings", f"The workflow files set {', '.join(settings)} of this node differently."

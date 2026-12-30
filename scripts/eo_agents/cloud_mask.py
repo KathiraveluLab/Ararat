@@ -11,7 +11,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from agent_io import output_of, pack_values, parse_exchange_arguments, write_output  # noqa: E402
+from agent_io import output_of, pack_values, parse_exchange_arguments, parse_number, write_output  # noqa: E402
 from tile import decode_tile  # noqa: E402
 
 # Vegetation and soil reflect little blue light, clouds reflect all bands alike.
@@ -19,13 +19,13 @@ MIN_CLOUD_BLUE = 0.12
 MIN_CLOUD_WHITENESS = 0.35
 
 
-def screen_clouds(data):
+def screen_clouds(data, min_blue=MIN_CLOUD_BLUE):
     """Marks each pixel of the tile as clear (1) or cloudy (0)."""
     bands = decode_tile(output_of(data, "eo_ingest", "The cloud mask agent"))
     mask = []
     for pixel in zip(*bands.values()):
         blue, brightest = pixel[0], max(pixel)
-        cloudy = blue > MIN_CLOUD_BLUE and min(pixel) / brightest > MIN_CLOUD_WHITENESS
+        cloudy = blue > min_blue and min(pixel) / brightest > MIN_CLOUD_WHITENESS
         mask.append(0 if cloudy else 1)
     clear_ratio = sum(mask) / len(mask)
     return {
@@ -38,9 +38,9 @@ def screen_clouds(data):
 
 
 def main():
-    data, out_path, _ = parse_exchange_arguments("Cloud mask screening agent")
+    data, out_path, others = parse_exchange_arguments("Cloud mask screening agent")
     if out_path:
-        write_output(out_path, screen_clouds(data), hidden=("clear_mask_b64",))
+        write_output(out_path, screen_clouds(data, parse_number(others, "--min-blue", MIN_CLOUD_BLUE)), hidden=("clear_mask_b64",))
         return
 
     n_px = 64 * 64

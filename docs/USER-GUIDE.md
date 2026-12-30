@@ -62,10 +62,13 @@ edges:
 - `timeout_seconds`, `max_attempts` and `retry_delay_seconds` (optional): Limit how long the service may run and how often it is tried. See [Timeouts and retries](#timeouts-and-retries).
 - `cpu`, `memory` (MB) and `bandwidth` (Mbps) (optional): What the node needs from its host when it is placed with `--place`. The defaults are `15`, `128` and `100`. See [Placing services on hosts](#placing-services-on-hosts).
 - `json_io`, `json_input` and `json_fields` (optional): Let the node read and write JSON. See [Passing data between services](#passing-data-between-services).
+- `arguments` (optional): A list of command line arguments for the service. See [Parameters and arguments](#parameters-and-arguments).
+- `reuse` (optional): Take an earlier result while the code, the settings and the input are the same. See [Reusing results that are still valid](#reusing-results-that-are-still-valid).
 - `sources` / `source`: Use `source: <int>` for 1-to-many forward hyperedges or `sources: [<int>, ...]` for general many-to-many hyperedges requiring every tail node in `sources` to complete before activating all `destinations`.
 - `is_blocking` (optional) accepts `true` or `1` for a synchronous edge (`CONFIRMED` ACK semantics) and `false` or `0` for an asynchronous thin edge (`ASYNC_EMITTED`). Omission defaults to synchronous.
 - `is_feedback` (optional): `true` marks the edge that closes a loop (it is an error if the edge is not in a loop), `false` means another edge in the loop is used instead. When omitted, loop-closing edges are detected from the graph.
 - `until` and `max_rounds` (optional, on the edge that closes a loop): End the loop when it has reached its goal, or after a number of rounds. See [Ending a loop](#ending-a-loop).
+- `parameters` (optional): Named values that `--set` and `--sweep` can replace. See [Parameters and arguments](#parameters-and-arguments).
 - `placement_policy` (optional): Selects `LATENCY_FIRST` (default), `ENERGY_AWARE`, `CARBON_AWARE`, `COST_AWARE`, or `BALANCED_GREEN`.
 
 Node and hyperedge entries must be mappings. Use text for names, labels, platforms, images, and join modes. IDs and endpoints must fit in the signed 64-bit integer range. Existing quoted integers such as `"7"` are accepted and refer to the same ID as `7`. Each source list and destination list must contain distinct node IDs.
@@ -309,6 +312,126 @@ With `--backend neo4j`:
 - A loop that has ended does not start again. Load the workflow again to run it once more.
 
 With `--backend memory` every iteration runs the whole workflow, including the nodes after the loop. The run ends after the first iteration in which every loop has reached its goal or limit. A loop without either never ends, so then `--iterations` decides.
+
+### Parameters and arguments
+
+`arguments` are passed to the service on its command line. A value that you want to try out goes under `parameters` at the top level, and `${name}` stands for it in the `arguments` and in the `json_input` of any node:
+
+```yaml
+workflow_name: Cloud Threshold Study
+parameters:
+  min_cloud_blue: 0.12
+nodes:
+  - id: 1
+    name: Cloud Masking Branch
+    platform: local
+    image: scripts/eo_agents/cloud_mask.py
+    arguments: [--min-blue, "${min_cloud_blue}"]
+    json_io: true
+```
+
+`--set` replaces a value for one run, without touching the file. Repeat it for several parameters:
+
+```bash
+pixi run mojo main.mojo workflows/cloud_threshold_sweep.yaml --iterations 1 --set min_cloud_blue=0.2
+```
+
+- A parameter is a number, a string or a boolean. `--set` has to give a value of the same type.
+- Inside a longer text, as in `"--level=${level}"`, the value is inserted. A `json_input` value that is only `"${level}"` keeps its type, so a number arrives as a number.
+- Each entry of `arguments` reaches the service as one argument, with its spaces and quotes. No shell reads it.
+- A name that is not declared and a parameter that no node uses are errors, so a typing mistake cannot go unnoticed. In a file without `parameters`, a `${...}` in a `json_input` stays as it is.
+- Do not put secrets there. The execution records and the provenance exports hold the arguments and parameters.
+
+### Reusing results that are still valid
+
+After a small change, most services of a workflow would compute the same thing again. With `reuse: true`, a node takes the result of an earlier execution as long as nothing it depends on has changed. This works on both backends:
+
+```yaml
+nodes:
+  - {id: 0, name: Ingest, platform: local, image: scripts/ingest.py, json_io: true, reuse: true}
+  - id: 1
+    name: Classify
+    platform: local
+    image: scripts/classify.py
+    json_io: true
+    reuse: {files: [data/model.bin, data/classes.csv]}
+```
+
+The node needs `json_io: true`, because its JSON output is what gets reused. Ararat compares:
+
+| | What has to be the same |
+| --- | --- |
+| Input | The exact JSON text the node reads, with its `json_input`. |
+| Settings | `platform`, `image`, `arguments` and `json_fields`. |
+| Code of a `local` service | The script, the modules it imports from its own folder or a folder above it, and the Python version. |
+| Code of a container | The ID of the Docker image, so a tag that was built again counts as a change. For Singularity, the image file. |
+| Files | Everything listed under `files`. Name each file that the service opens by itself. |
+
+A node whose input is the same again does not run, even if a service before it did. In this way a change that makes no difference stops there.
+
+**What Ararat cannot see** is up to you. Do not set `reuse` for a service whose result also depends on the time, on random numbers without a fixed seed, on the network, on environment variables, or on files that are not listed. Leave it out as well if the service is there for its effect, such as sending an alert or delivering a pulse. Installed packages are not compared either, so run once with `--no-reuse` after you have updated them.
+
+Some results are never saved: those of a failed service, and those of a service whose script or files changed while it ran. A Docker image that has to be pulled first is not known in advance, so its first result is not saved. If a saved result is damaged or cannot be read, the service simply runs again.
+
+#### Finding out what would run
+
+`--explain` says what a run would do, without starting anything:
+
+```
+$ pixi run mojo main.mojo workflows/cloud_threshold_sweep.yaml --set min_cloud_blue=0.2 --explain
+What a run would do:
+   reuse  Node 0 (Satellite Tile Ingest): the result of 2026-12-30 20:21:45 UTC
+   run    Node 1 (Cloud Masking Branch): arguments changed from '--min-blue 0.12' to '--min-blue 0.2'
+   reuse  Node 2 (Spectral NDVI Branch): the result of 2026-12-30 20:21:46 UTC
+   maybe  Node 3 (Multi-Band Fusion Join): only if node(s) 1 write the same output as before
+   2 reused, 1 run, 1 depend on the output of others
+```
+
+The reason names what differs from the most similar saved result. For a loop, the plan covers the first round.
+
+#### Where results are kept
+
+| Backend | Place |
+| --- | --- |
+| `memory` | One file per result in `.ararat/results`, or in the directory named by `ARARAT_RESULTS_DIR`. |
+| `neo4j` | One `:SavedResult` node per result. All workers share them, and loading another workflow keeps them. |
+
+Each backend keeps the 500 results that were used last. `--no-reuse` runs every service of one run and saves the new results. `--clear-results` removes all of them:
+
+```bash
+pixi run mojo main.mojo --clear-results --backend neo4j
+```
+
+Whoever can write to that directory or database decides what a run takes as a result, so share it only with people you trust to run the workflow for you.
+
+A reused result still gets an execution record on Neo4j, and its `reused_from` names the execution that computed it. See [What an execution record holds](#what-an-execution-record-holds).
+
+### Comparing settings with a sweep
+
+`--sweep` runs a workflow once for each value of a parameter. With several `--sweep` options it runs every combination, up to 1000, and prints one table at the end:
+
+```
+$ pixi run mojo main.mojo workflows/cloud_threshold_sweep.yaml --iterations 1 \
+    --sweep min_cloud_blue=0.12,0.2,0.3 --sweep healthy_ndvi=0.4,0.6
+[Sweep] 6 runs of workflows/cloud_threshold_sweep.yaml
+  min_cloud_blue  healthy_ndvi  3.clear_sky_ratio  3.mean_ndvi  3.vegetation_health_idx  reused  result
+  --------------  ------------  -----------------  -----------  -----------------------  ------  ------
+  0.12            0.4           0.8481             0.5597       1.0                      3 of 4  ok
+  0.12            0.6           0.8481             0.5597       0.1451                   3 of 4  ok
+  0.2             0.4           0.8481             0.5597       1.0                      3 of 4  ok
+  0.2             0.6           0.8481             0.5597       0.1451                   4 of 4  ok
+  0.3             0.4           0.8611             0.5539       0.985                    2 of 4  ok
+  0.3             0.6           0.8611             0.5539       0.1429                   3 of 4  ok
+```
+
+Together with `reuse: true`, a combination only starts the services that its values make a difference for. A sweep that was interrupted continues where it stopped if you start it again.
+
+- The columns are the numbers, booleans and short texts that the last nodes write, or their `json_fields` if they declare any. `--report <node ID>.<field>` chooses others and can be repeated.
+- `--csv <file>` also writes the table to a file.
+- The combinations run one after the other. If a node fails in one of them, the others still run, and the command exits with an error at the end.
+- Mistakes in the options are reported before the first service starts.
+- With `--backend memory`, `--iterations` applies to each combination, so use `1` for a workflow without loops. With `neo4j`, it has to be at least the number of nodes.
+- On Neo4j each combination loads the workflow again, so the database holds the records of the last one only.
 
 ### Finding out why a service failed
 
@@ -594,6 +717,9 @@ Every attempt to run a node on Neo4j leaves an `:ExecutionRecord`, which `GET /p
 | --- | --- | --- |
 | Completed | `output_sha256` and `output_bytes` of everything the service wrote to stdout | the action's `result`, with `sha256` and `contentSize` |
 | Failed | `failure_reason`: `service_failed`, `timed_out`, `invalid_json` or `worker_lost`; no digest or size | the action's `error` and `ararat:failureReason`; no `result` |
+| Reused | the digests and sizes of the first execution, with `reused_from`, `reused_worker` and `reused_time` to name it | the action is called `Reuse an earlier result of ...` and has `ararat:reusedFrom` |
+
+Every record also has the `arguments` of the service and the `parameters` it used, in the crate as `ararat:arguments` and `ararat:parameters`.
 
 The digest is of the exact bytes, so you can check a saved output against it:
 
@@ -622,7 +748,7 @@ Pack a run before you start the next one, because loading a workflow removes the
 | --- | --- |
 | `ro-crate-metadata.json` | Every execution with its result, the results it read, its worker, and the size and SHA-256 of all other files. Also the Git commit of Ararat, and the versions of Python, the system, and the packages that the services import. It follows the Provenance Run Crate 0.5 profile. |
 | the workflow file | Under the path it has in your checkout. |
-| the services | The script of every `platform: local` node and the modules it imports, if they are below the directory you run the command in. Add data they read with `--include`. |
+| the services | The script of every `platform: local` node and the modules it imports, if they are below the directory you run the command in. Files that a node lists under `reuse` are packed as well. Add other data they read with `--include`. |
 | `outputs/node-<id>-result-<n>.json` | The latest JSON output of each `json_io` node. Neo4j does not keep older ones, so for earlier rounds of a loop the crate has only the digest. |
 
 Containers are named but not packed. Use an image digest instead of a tag in the workflow if others should get the same one. The scripts are read when you pack, so do not change them between the run and that. The software versions are those of the machine you pack on. Look through a bundle before you publish it: it holds the inputs, scripts and outputs as they are.

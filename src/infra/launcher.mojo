@@ -67,6 +67,13 @@ def output_summary(output: String) raises -> String:
     return String(text[:256])
 
 
+def command_line(arguments: String) raises -> String:
+    """The JSON list of a node's arguments in the form the launcher takes them."""
+    if arguments == "":
+        return ""
+    return String(Python.import_module("shlex").join(Python.import_module("json").loads(arguments)))
+
+
 struct ServiceLauncher:
     """
     Infrastructure Layer: Handles the execution of external service instances.
@@ -143,7 +150,7 @@ struct ServiceLauncher:
 
     def launch_monitored[M: LaunchMonitor](
         self, platform: String, image: String, lease_ms: Int, monitor: M, mut exchange: JsonExchange,
-        policy: RunPolicy = RunPolicy(),
+        policy: RunPolicy = RunPolicy(), params: String = "",
     ) raises -> Tuple[Bool, String, String]:
         """
         Run the service while renewing its claim. An attempt of a json_io service without usable JSON
@@ -152,7 +159,7 @@ struct ServiceLauncher:
         Raises an error that is_claim_lost recognizes if the claim is lost. The service is
         stopped by then.
         """
-        return self._launch(platform, image, "", lease_ms, monitor, exchange, policy)
+        return self._launch(platform, image, params, lease_ms, monitor, exchange, policy)
 
     def _launch[M: LaunchMonitor](
         self, platform: String, image: String, params: String, lease_ms: Int, monitor: M,

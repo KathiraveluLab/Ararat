@@ -1,7 +1,10 @@
 from std.collections import List, Dict
+from std.python import Python
 from src.core.workflow_node import WorkflowNode
 from src.core.hyperedge import Hyperedge
-from src.infra.launcher import ServiceLauncher
+from src.infra.launcher import ServiceLauncher, Unclaimed, command_line
+from src.infra.fingerprint import Fingerprint, fingerprint_of
+from src.infra.saved_results import FileResults, try_find, try_save
 from src.infra.json_exchange import JsonExchange, JsonProducer, add_producer, combine_inputs, describe_inputs
 from src.core.feedback import detect_feedback_edges
 from src.core.loop_goal import LoopProgress, check_loop_goals, goal_node
@@ -46,8 +49,12 @@ struct AraratOrchestrator:
     var ready_heap: List[Int]             # ready nodes, smallest list position first
     var json_outputs: Dict[Int, String]   # node id -> latest JSON output, kept from pass to pass
     var loops: Dict[Int, LoopProgress]    # feedback hyperedge id -> rounds of its loop so far
+    var use_saved: Bool                   # Take saved results of nodes that set reuse.
+    var reused_runs: Dict[Int, Int]       # node id -> passes in which a saved result was used
     
-    def __init__(out self):
+    def __init__(out self, use_saved: Bool = True):
+        self.use_saved = use_saved
+        self.reused_runs = Dict[Int, Int]()
         self.nodes = List[WorkflowNode]()
         self.hyperedges = List[Hyperedge]()
         self.launcher = ServiceLauncher()
@@ -142,6 +149,7 @@ struct AraratOrchestrator:
         self.blocked_reason.clear()
         self.json_outputs.clear()
         self.loops.clear()
+        self.reused_runs.clear()
         self.pass_count = 0
         
         # Algorithm 1: serviceInit for all nodes
@@ -212,7 +220,7 @@ struct AraratOrchestrator:
         var succeeded = len(self.failures) == 0
         var title = String("WORKFLOW COMPLETED SUCCESSFULLY") if succeeded else String("WORKFLOW COMPLETED WITH FAILURES")
         var lines = self.failures.copy()
-        var nodes = self._node_states()
+        var nodes = self.node_states()
         for k in range(len(nodes)):
             var missed = self.blocked_runs.get(nodes[k].id, 0)
             if missed > 0:
@@ -231,13 +239,14 @@ struct AraratOrchestrator:
         print_run_summary(title, lines, nodes)
         return succeeded
 
-    def _node_states(self) -> List[NodeState]:
+    def node_states(self) -> List[NodeState]:
         var states = List[NodeState]()
         for k in range(len(self.nodes)):
             var id = self.nodes[k].id
             states.append(NodeState(
                 id, self.nodes[k].name, self.nodes[k].join_mode,
                 self.node_status.get(id, "PENDING"), self.completed_runs.get(id, 0),
+                reused=self.reused_runs.get(id, 0),
             ))
         return states^
 
@@ -306,7 +315,7 @@ struct AraratOrchestrator:
         """
         Marks the nodes that a failure in this pass kept from running, and remembers which one.
         """
-        var states = self._node_states()
+        var states = self.node_states()
         var any_waiting = False
         for k in range(len(states)):
             any_waiting = any_waiting or states[k].status == "PENDING"
@@ -327,17 +336,45 @@ struct AraratOrchestrator:
         var node = self.nodes[k].copy()
         if not node.json_io:
             var no_exchange = JsonExchange()
-            _ = self.launcher.launch_container(node.platform, node.image, "", no_exchange, node.run_policy)
+            _ = self._launch(node, no_exchange)
             return
         var producers = self._json_producers(k)
-        var exchange = JsonExchange(node.platform, combine_inputs(producers, node.json_input), node.json_fields)
+        var input = combine_inputs(producers, node.json_input)
+        var before = Fingerprint()
+        if node.reuse.enabled:
+            before = fingerprint_of(node, input)
+            if before.key == "":
+                print("   [Reuse] The result of Node " + String(node.id) + " will not be saved: " + before.problem)
+            elif self.use_saved:
+                var saved = try_find(FileResults(), before)
+                if saved:
+                    print("   [Reuse] Node " + String(node.id) + " takes the result of " + saved.value().when())
+                    self.json_outputs[node.id] = saved.value().output.copy()
+                    self.reused_runs[node.id] = self.reused_runs.get(node.id, 0) + 1
+                    return
+        var exchange = JsonExchange(node.platform, input, node.json_fields)
         try:
             if exchange.input:
                 print("   [Data] Node " + String(node.id) + " reads " + describe_inputs(producers))
-            _ = self.launcher.launch_container(node.platform, node.image, "", exchange, node.run_policy)
+            var stdout = self._launch(node, exchange)
             self.json_outputs[node.id] = exchange.output.value()
+            if before.key != "":
+                var id = String(Python.import_module("uuid").uuid4())
+                try_save(
+                    FileResults(), before, fingerprint_of(node, input), node.name, exchange.output.value(), stdout, id,
+                    "in-memory backend",
+                )
         finally:
             exchange.close()
+
+    def _launch(self, node: WorkflowNode, mut exchange: JsonExchange) raises -> String:
+        # The lease only sets how often Unclaimed is asked, which costs nothing.
+        var result = self.launcher.launch_monitored(
+            node.platform, node.image, 60_000, Unclaimed(), exchange, node.run_policy, command_line(node.arguments)
+        )
+        if not result[0]:
+            raise Error(result[1])
+        return result[1].copy()
 
     def _json_producers(self, k: Int) raises -> List[JsonProducer]:
         """

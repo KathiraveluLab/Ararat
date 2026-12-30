@@ -26,6 +26,13 @@ def parse_exchange_arguments(description, argv=None):
     return data, args.json_out, others
 
 
+def parse_number(others, option, default):
+    """The value of one numeric option among the other arguments of an agent. Raises an error for any argument left over."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument(option, type=float, default=default, dest="value")
+    return parser.parse_args(others).value
+
+
 def write_output(path, output, hidden=()):
     """Writes the whole output for the next service and prints it without the bulky `hidden` fields."""
     with open(path, "w", encoding="utf-8") as f:

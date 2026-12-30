@@ -1,80 +1,8 @@
 from std import sys
-from std.python import Python
-from src.controller.sdn import AraratOrchestrator
-from src.controller.neo4j_orchestrator import Neo4jOrchestrator
-from src.infra.parser import WorkflowParser
-
-
-def run_workflow(
-    yaml_path: String, iterations: Int = 5, backend: String = "memory", place_topology: Bool = False,
-    resume: Bool = False, lease_ms: Int = 30_000, stop_on_failure: Bool = False, reconnect_ms: Int = 60_000,
-) raises -> Bool:
-    """
-    Utility function to load and execute a user-developed workflow safely.
-    Supports both the in-memory orchestrator ('memory') and the Neo4j graph state machine ('neo4j').
-    A failed node only holds back the nodes that depend on it, unless stop_on_failure is set.
-    Returns False if a node failed.
-    """
-    var os = Python.import_module("os")
-
-    if resume:
-        if backend != "neo4j" or place_topology:
-            raise Error("[Configuration Error] --resume requires the Neo4j backend and cannot be combined with --place.")
-    else:
-        if not (yaml_path.endswith(".yaml") or yaml_path.endswith(".yml")):
-            raise Error("[Security Error] Workflow file must have a .yaml or .yml extension: " + yaml_path)
-        if not os.path.exists(yaml_path):
-            raise Error("[Error] Specified workflow file does not exist: " + yaml_path)
-
-    if backend != "memory" and backend != "neo4j":
-        raise Error("[Configuration Error] Backend must be 'memory' or 'neo4j'.")
-
-    print("[Ararat Framework] Initializing workflow execution (backend=" + backend + ")...")
-
-    if backend == "neo4j":
-        var uri = String(os.getenv("NEO4J_URI", "bolt://localhost:7687"))
-        var user = String(os.getenv("NEO4J_USER", "neo4j"))
-        var password = String(os.getenv("NEO4J_PASSWORD", ""))
-        if password == "":
-            raise Error("[Configuration Error] NEO4J_PASSWORD environment variable must be set for neo4j backend.")
-        var neo = Neo4jOrchestrator(uri, user, password, lease_ms, reconnect_ms)
-        try:
-            if resume:
-                if not neo.has_workflow():
-                    raise Error("[Configuration Error] There is no saved Neo4j workflow to resume.")
-            else:
-                neo.initialize_workflow_from_yaml(yaml_path, place_topology)
-
-            # Provenance has to tell a worker that was lost from the one that took over.
-            var worker_id = "cli-worker-" + String(Python.import_module("uuid").uuid4().hex[:8])
-            var clock = Python.import_module("time")
-            var completed = 0
-            # A resumed graph can already have failed nodes. Only a new one should stop this run.
-            var failed_before = neo.failed_node_count() if stop_on_failure else 0
-            var ended_because = "--iterations " + String(iterations) + " was reached"
-            while completed < iterations:
-                if neo.run_orchestration_loop(worker_id):
-                    completed += 1
-                elif stop_on_failure and neo.failed_node_count() > failed_before:
-                    ended_because = "stopped at the first failure (--stop-on-failure)"
-                    break
-                elif neo.has_pending_worker_activity():
-                    # Another node is ready, or a claim can still complete or expire.
-                    clock.sleep(0.1)
-                else:
-                    ended_because = "it is waiting for a node that has not completed"
-                    break
-            neo.wait_for_database()
-            return neo.report_failed_nodes(ended_because)
-        finally:
-            neo.close()
-
-    var parser = WorkflowParser()
-    var orchestrator = AraratOrchestrator()
-
-    var graph = parser.load_from_yaml(yaml_path)
-    orchestrator.initialize_workflow(graph[0], graph[1])
-    return orchestrator.run_simulation(iterations, stop_on_failure)
+from std.collections import List
+from std.python import Python, PythonObject
+from src.controller.runner import RunOptions, clear_results, explain, run
+from src.controller.sweep import ReportField, SweepAxis, run_sweep
 
 
 def _milliseconds(option: String, value: String) raises -> Int:
@@ -84,62 +12,113 @@ def _milliseconds(option: String, value: String) raises -> Int:
         raise Error("[Configuration Error] " + option + " requires an integer number of milliseconds.")
 
 
+def _print_usage():
+    print("====================================================")
+    print(" Ararat Software-Defined Workflow Framework")
+    print("====================================================")
+    print("Usage:")
+    print("  pixi run mojo main.mojo <workflow_yaml_path> [options]     Run a workflow")
+    print("  pixi run mojo main.mojo --resume [options]                 Continue the workflow saved in Neo4j")
+    print("  pixi run mojo main.mojo --clear-results [--backend <name>]  Remove all saved results")
+    print("\nOptions of a run:")
+    print("  --iterations <N>              Iterations (memory) or service executions (neo4j), 5 by default")
+    print("  --backend memory|neo4j        Where the state of the run is kept")
+    print("  --place                       Place the services on the bundled topology (neo4j)")
+    print("  --stop-on-failure             Stop at the first failed node")
+    print("  --lease-ms <milliseconds>     How long a worker's claim lasts without renewal (neo4j)")
+    print("  --reconnect-ms <milliseconds> How long to wait for a database that went away (neo4j)")
+    print("\nTrying out settings:")
+    print("  --set <parameter>=<value>     Replace the value of a workflow parameter. Can be repeated")
+    print("  --explain                     Only say which services would run, and why")
+    print("  --no-reuse                    Run every service, also those with a saved result")
+    print("  --sweep <parameter>=<a>,<b>   Run once for each value. Repeat it for all combinations")
+    print("  --report <node ID>.<field>    A column for the table of a sweep. Can be repeated")
+    print("  --csv <file>                  Also write the table of a sweep to a file")
+    print("\nExample:")
+    print("  pixi run mojo main.mojo workflows/neuromodulation.yaml --iterations 5 --backend neo4j --place")
+    print("====================================================")
+
+
 def main() raises:
     var args = sys.argv()
     if len(args) < 2:
-        print("====================================================")
-        print(" Ararat Software-Defined Workflow Framework")
-        print("====================================================")
-        print("Usage:")
-        print("  pixi run mojo main.mojo <workflow_yaml_path> [--iterations <N>] [--backend memory|neo4j] [--place] [--lease-ms <milliseconds>] [--reconnect-ms <milliseconds>] [--stop-on-failure]")
-        print("  pixi run mojo main.mojo --resume [--iterations <N>] [--lease-ms <milliseconds>] [--reconnect-ms <milliseconds>] [--stop-on-failure]")
-        print("\nExample:")
-        print("  pixi run mojo main.mojo workflows/neuromodulation.yaml --iterations 5 --backend neo4j --place")
-        print("====================================================")
+        _print_usage()
         return
 
-    var yaml_path = args[1]
-    var resume = yaml_path == "--resume"
-    var iterations = 5
-    var backend = String("neo4j") if resume else String("memory")
-    var place_topology = False
-    var lease_ms = 30_000
-    var reconnect_ms = 60_000
-    var stop_on_failure = False
+    var yaml_path = String(args[1])
+    var clear = yaml_path == "--clear-results"
+    var options = RunOptions()
+    options.resume = yaml_path == "--resume"
+    if options.resume:
+        options.backend = "neo4j"
+    var explain_only = False
+    var axes = List[SweepAxis]()
+    var report = List[ReportField]()
+    var csv_path = String("")
 
     var idx = 2
     while idx < len(args):
-        if args[idx] == "--iterations":
-            if idx + 1 >= len(args) or args[idx + 1].startswith("--"):
+        var option = String(args[idx])
+        var value = String(args[idx + 1]) if idx + 1 < len(args) else String("")
+        idx += 1
+        if option in ("--place", "--stop-on-failure", "--explain", "--no-reuse"):
+            options.place_topology = options.place_topology or option == "--place"
+            options.stop_on_failure = options.stop_on_failure or option == "--stop-on-failure"
+            options.use_saved = options.use_saved and option != "--no-reuse"
+            explain_only = explain_only or option == "--explain"
+            continue
+        if option == "--resume" or (options.resume and not option.startswith("--")):
+            raise Error("[Configuration Error] --resume continues the saved Neo4j workflow and cannot be combined with a workflow file.")
+        if option not in ("--iterations", "--backend", "--lease-ms", "--reconnect-ms", "--set", "--sweep", "--report", "--csv"):
+            raise Error("[Configuration Error] Unknown option '" + option + "'. Run main.mojo without arguments to list them.")
+        idx += 1
+        if option == "--iterations":
+            if value == "" or value.startswith("--"):
                 raise Error("[Configuration Error] --iterations requires a number of iterations.")
             try:
-                iterations = atol(args[idx + 1])
+                options.iterations = atol(value)
             except:
-                if resume:
+                if options.resume:
                     raise Error("[Configuration Error] --iterations requires a number of iterations.")
                 print("[Warning] Invalid iteration count format. Defaulting to 5.")
-            idx += 2
-        elif args[idx] == "--backend" and idx + 1 < len(args):
-            backend = args[idx + 1]
-            idx += 2
-        elif args[idx] == "--backend":
-            raise Error("[Configuration Error] Backend must be 'memory' or 'neo4j'.")
-        elif args[idx] == "--place":
-            place_topology = True
-            idx += 1
-        elif args[idx] == "--stop-on-failure":
-            stop_on_failure = True
-            idx += 1
-        elif args[idx] == "--lease-ms":
-            lease_ms = _milliseconds(args[idx], args[idx + 1] if idx + 1 < len(args) else "")
-            idx += 2
-        elif args[idx] == "--reconnect-ms":
-            reconnect_ms = _milliseconds(args[idx], args[idx + 1] if idx + 1 < len(args) else "")
-            idx += 2
-        elif args[idx] == "--resume" or (resume and not args[idx].startswith("--")):
-            raise Error("[Configuration Error] --resume continues the saved Neo4j workflow and cannot be combined with a workflow file.")
+        elif option == "--backend":
+            if value == "":
+                raise Error("[Configuration Error] Backend must be 'memory' or 'neo4j'.")
+            options.backend = value
+        elif option == "--lease-ms":
+            options.lease_ms = _milliseconds(option, value)
+        elif option == "--reconnect-ms":
+            options.reconnect_ms = _milliseconds(option, value)
+        elif option == "--set":
+            var parts = PythonObject(value).partition("=")
+            if String(parts[0]) == "" or String(parts[1]) == "":
+                raise Error("[Configuration Error] --set requires <parameter>=<value>.")
+            options.settings[String(parts[0])] = String(parts[2])
+        elif option == "--sweep":
+            axes.append(SweepAxis(value))
+        elif option == "--report":
+            report.append(ReportField(value))
+        elif value == "" or value.startswith("--"):
+            raise Error("[Configuration Error] --csv requires the name of a file.")
         else:
-            idx += 1
+            csv_path = value
 
-    if not run_workflow(yaml_path, iterations, backend, place_topology, resume, lease_ms, stop_on_failure, reconnect_ms):
+    if len(axes) == 0 and (len(report) > 0 or csv_path != ""):
+        raise Error("[Configuration Error] --report and --csv need --sweep.")
+    if (options.resume or explain_only) and len(axes) > 0:
+        raise Error("[Configuration Error] --sweep cannot be combined with --resume or --explain.")
+    if options.resume and explain_only:
+        raise Error("[Configuration Error] --explain needs a workflow file and cannot be combined with --resume.")
+
+    if clear:
+        clear_results(options)
+        return
+    if explain_only:
+        explain(yaml_path, options)
+        return
+    if len(axes) > 0:
+        if not run_sweep(yaml_path, options, axes, report, csv_path):
+            raise Error("[Ararat Framework] Workflow run failed for at least one combination of the sweep.")
+        return
+    if not run(yaml_path, options).succeeded:
         raise Error("[Ararat Framework] Workflow run failed: one or more nodes did not complete.")

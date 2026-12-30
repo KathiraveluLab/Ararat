@@ -698,6 +698,20 @@ def build_rocrate_provenance(
         }
         if rec.get("execution_id"):
             execution["identifier"] = rec["execution_id"]
+        if rec.get("arguments"):
+            execution["ararat:arguments"] = json.loads(rec["arguments"])
+        if rec.get("parameters"):
+            execution["ararat:parameters"] = [
+                f"{name}={json.dumps(value, ensure_ascii=False)}" for name, value in json.loads(rec["parameters"]).items()
+            ]
+        if rec.get("reused_from"):
+            # The action stands for the node's turn in this run. Nobody may take it for a run of the service.
+            execution["name"] = f"Reuse an earlier result of {node_name} ({node_id})"
+            execution["description"] = (
+                "The service was not started, because its code, settings and input had not changed. This is the result of "
+                f"execution {rec['reused_from']}, which {rec['reused_worker']} finished at {rec['reused_time']}."
+            )
+            execution["ararat:reusedFrom"] = rec["reused_from"]
         executions.append(execution)
         used = set(rec.get("used_executions") or [])
         inputs = [json_id for execution_id, json_id in json_ids.items() if execution_id in used]
@@ -876,8 +890,11 @@ def get_provenance_neo4j(driver, workflow_name="Ararat Workflow", workflow_sha25
             "r.output_bytes AS output_bytes, r.platform AS platform, r.image AS image, r.policy AS policy, "
             "r.failure_reason AS failure_reason, r.execution_id AS execution_id, "
             "r.json_sha256 AS json_sha256, r.json_bytes AS json_bytes, "
+            "r[$names[0]] AS arguments, r[$names[1]] AS parameters, "
+            "r[$names[2]] AS reused_from, r[$names[3]] AS reused_worker, r[$names[4]] AS reused_time, "
             "[(r)-[:USED]->(used:ExecutionRecord) | used.execution_id] AS used_executions "
-            "ORDER BY r.timestamp_utc, r.node_id"
+            "ORDER BY r.timestamp_utc, r.node_id",
+            names=["arguments", "parameters", "reused_from", "reused_worker", "reused_time"],
         )]
         pol_rec = session.run(
             "MATCH (p:ControlPolicy {id: 'active'}) RETURN p.policy AS policy"
