@@ -27,6 +27,17 @@ def _json_kind(value: PythonObject) raises -> String:
     return ""
 
 
+def _compares(left: PythonObject, operation: String, right: PythonObject) raises -> Bool:
+    """
+    Compare as Python does. `left <= right` would call int.__le__ directly, which leaves the comparison
+    of a whole number with a decimal undecided, and Bool() of that ends the program.
+    """
+    var operator = Python.import_module("operator")
+    if operation == "<=":
+        return Bool(py=operator.le(left, right))
+    return Bool(py=operator.eq(left, right))
+
+
 def goal_problem(goal: PythonObject) raises -> String:
     """What is wrong with an `until` mapping by itself, or an empty string."""
     var builtins = Python.import_module("builtins")
@@ -50,7 +61,7 @@ def goal_problem(goal: PythonObject) raises -> String:
     for key in Python.list("at_least", "at_most"):
         if key in goal and _json_kind(goal[key]) != "number":
             return "'until' must give '" + String(key) + "' as a number"
-    if "at_least" in goal and "at_most" in goal and Bool(goal["at_least"] > goal["at_most"]):
+    if "at_least" in goal and "at_most" in goal and not _compares(goal["at_least"], "<=", goal["at_most"]):
         return "'until' can never be met: 'at_least' is above 'at_most'"
     return ""
 
@@ -106,9 +117,9 @@ def goal_met(until: String, output: String) raises -> Bool:
     var goal = json.loads(until)
     var value = json.loads(output)[goal["field"]]
     if "equals" in goal:
-        return _json_kind(value) == _json_kind(goal["equals"]) and Bool(value == goal["equals"])
-    return ("at_least" not in goal or Bool(value >= goal["at_least"])) and (
-        "at_most" not in goal or Bool(value <= goal["at_most"])
+        return _json_kind(value) == _json_kind(goal["equals"]) and _compares(value, "==", goal["equals"])
+    return ("at_least" not in goal or _compares(goal["at_least"], "<=", value)) and (
+        "at_most" not in goal or _compares(value, "<=", goal["at_most"])
     )
 
 

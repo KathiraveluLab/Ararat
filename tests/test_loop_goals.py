@@ -65,6 +65,7 @@ class TestGoalRules(LoopGoalTest):
         accepted = (
             {"until": {"field": "error", "at_most": 0.01}},
             {"until": {"field": "error", "at_least": -1, "at_most": 1}, "max_rounds": 3},
+            {"until": {"field": "error", "at_least": 0, "at_most": 0.5}},
             {"until": {"field": "error", "equals": 0}},
             {"until": {"field": "state", "equals": "DONE"}},
             {"until": {"field": "done", "equals": True}},
@@ -130,6 +131,13 @@ class TestGoalRules(LoopGoalTest):
             "Loop L: 2 round(s), not done yet",
             "Loop L: 3 round(s), reached its goal with x = 1",
         ])
+        for goal in ({"at_least": 0.5, "at_most": 1}, {"at_least": 1, "at_most": 1.5}, {"equals": 1.0}):
+            with self.subTest(goal=goal):  # A service may write a whole number for a decimal limit.
+                until = json.dumps({"field": "x", **goal})
+                self.assertEqual(self.probe("rounds", until, 9, '{"x": 2}', '{"x": 1}'), [
+                    "Loop L: 1 round(s), not done yet",
+                    "Loop L: 2 round(s), reached its goal with x = 1",
+                ])
         flag = json.dumps({"field": "x", "equals": True})
         self.assertEqual(self.probe("rounds", flag, 2, '{"x": false}', '{"x": false}'), [
             "Loop L: 1 round(s), not done yet",
