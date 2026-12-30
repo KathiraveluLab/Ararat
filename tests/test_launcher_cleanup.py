@@ -1,4 +1,4 @@
-"""Tests for what the launcher stops when a worker loses its claim while a service runs."""
+"""Tests for what the launcher stops when a worker loses its claim or a service runs into its timeout."""
 
 import json
 import os
@@ -52,7 +52,7 @@ container.wait()
 
 
 @unittest.skipUnless(MOJO and sys.platform == "linux", "requires Mojo on Linux")
-class TestStopAfterLostClaim(unittest.TestCase):
+class TestStoppedServices(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -71,10 +71,10 @@ class TestStopAfterLostClaim(unittest.TestCase):
                 pass
         time.sleep(0.1)
 
-    def start(self, platform, image, **options):
+    def start(self, platform, image, *policy, backend="neo4j", **options):
         worker = subprocess.Popen(
-            [MOJO, "-I", str(ROOT), str(ROOT / "tests" / "launcher_cleanup_probe.mojo"),
-             platform, str(image), str(self.lost)],
+            [MOJO, "-I", str(ROOT), str(ROOT / "tests" / "launcher_probe.mojo"),
+             backend, platform, str(image), "300", f"file:{self.lost}", *map(str, policy)],
             cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **options,
         )
         self.addCleanup(worker.communicate)
@@ -135,6 +135,31 @@ class TestStopAfterLostClaim(unittest.TestCase):
         self.assertFalse(self.is_running("child"))
         self.assertFalse(self.is_running("detached"))
         self.assertTrue(self.is_running("bystander"), "a process of another program was stopped")
+
+    def test_every_process_is_stopped_after_a_timeout(self):
+        for backend in ("memory", "neo4j"):
+            with self.subTest(backend):
+                self.stop_beats()
+                for name in ("child", "detached"):
+                    (self.scratch / name).unlink(missing_ok=True)
+                service = self.service("print('reading sensor', file=sys.stderr, flush=True)\ntime.sleep(30)")
+                output = self.output(self.start("local", service, 3_000, 1, 0, backend=backend))
+                self.assertIn("RESULT False timed out after 3 s: reading sensor", output)
+                self.assertFalse(self.is_running("child"))
+                self.assertFalse(self.is_running("detached"))
+
+    def test_container_is_removed_after_each_timeout(self):
+        environment = self.install_docker()
+        for backend in ("memory", "neo4j"):
+            with self.subTest(backend):
+                (self.scratch / "calls").unlink(missing_ok=True)
+                worker = self.start("docker", "sensor-image", 1_500, 2, 0, backend=backend, env=environment)
+                self.assertIn("RESULT False timed out after 1.5 s", self.output(worker))
+                self.assertFalse(self.is_running("container"))
+                calls = self.docker_calls()
+                self.assertEqual([call[0] for call in calls], ["run", "rm", "run", "rm"])
+                for run, remove in (calls[:2], calls[2:]):
+                    self.assertEqual(remove, ["rm", "--force", run[1].removeprefix("--name=")])
 
     def test_background_process_of_a_completed_service_is_left_alone(self):
         worker = self.start("local", self.service("print('service output')"), start_new_session=True)

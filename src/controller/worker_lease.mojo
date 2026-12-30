@@ -60,7 +60,9 @@ def claim_columns() -> String:
     return (
         "n.id AS id, n.name AS name, n.platform AS platform, n.image AS image, "
         "n.claim_token AS claim_token, coalesce(n.json_io, false) AS json_io, "
-        "coalesce(n.json_input, '') AS json_input, coalesce(n.json_fields, '') AS json_fields, json_producers"
+        "coalesce(n.json_input, '') AS json_input, coalesce(n.json_fields, '') AS json_fields, json_producers, "
+        "coalesce(n.timeout_ms, 0) AS timeout_ms, coalesce(n.max_attempts, 3) AS max_attempts, "
+        "coalesce(n.retry_delay_ms, 0) AS retry_delay_ms"
     )
 
 

@@ -519,6 +519,7 @@ WORKFLOW_LANGUAGE = {
 # What each failure_reason of an :ExecutionRecord means, for the crate's readers.
 FAILURE_REASONS = {
     "service_failed": "The service could not be started or did not finish successfully.",
+    "timed_out": "The service was stopped because it reached its timeout_seconds.",
     "worker_lost": "The worker lost its claim before the service's result was saved.",
     "invalid_json": "The service finished but did not write the expected JSON to its --json-out file.",
 }

@@ -12,6 +12,7 @@ from src.sim.topology import EuropeanCoreTopology
 from src.optimization.heuristics import FineGrainedHeuristic, reserve_resources
 from src.optimization.bandwidth_allocation import BandwidthAllocator
 from src.core.service import Service
+from src.core.run_policy import RunPolicy
 
 
 def _check_true_flags(edges: List[Hyperedge]) raises:
@@ -301,7 +302,8 @@ struct Neo4jOrchestrator:
             var create_node_q = (
                 "CREATE (:ServiceNode {id: $id, name: $name, platform: $platform, "
                 "image: $image, join_mode: $join_mode, retry_on_worker_loss: $retry_on_worker_loss, "
-                "json_io: $json_io, json_input: $json_input, json_fields: $json_fields, status: 'PENDING', last_output: ''})"
+                "json_io: $json_io, json_input: $json_input, json_fields: $json_fields, status: 'PENDING', last_output: '', "
+                "timeout_ms: $timeout_ms, max_attempts: $max_attempts, retry_delay_ms: $retry_delay_ms})"
             )
             for i in range(len(nodes)):
                 var node = nodes[i].copy()
@@ -311,6 +313,9 @@ struct Neo4jOrchestrator:
                 params["platform"] = node.platform
                 params["image"] = node.image
                 params["join_mode"] = node.join_mode
+                params["timeout_ms"] = node.run_policy.timeout_ms
+                params["max_attempts"] = node.run_policy.max_attempts
+                params["retry_delay_ms"] = node.run_policy.retry_delay_ms
                 params["retry_on_worker_loss"] = node.retry_on_worker_loss
                 params["json_io"] = node.json_io
                 params["json_input"] = node.json_input
@@ -839,11 +844,14 @@ struct Neo4jOrchestrator:
                     if Bool(record["json_io"]):
                         exchange = self._open_exchange(node_id, platform, record)
                     var lease = WorkerLease(session, node_id, token, self.lease_ms)
-                    var result = self.launcher.launch_monitored(platform, image, self.lease_ms, lease, exchange)
+                    var policy = RunPolicy(
+                        Int(py=record["timeout_ms"]), Int(py=record["max_attempts"]), Int(py=record["retry_delay_ms"])
+                    )
+                    var result = self.launcher.launch_monitored(platform, image, self.lease_ms, lease, exchange, policy)
                     succeeded = result[0]
                     output = result[1].copy()
-                    if exchange.rejected:
-                        reason = "invalid_json"
+                    if not succeeded:
+                        reason = result[2].copy()
                 except error:
                     if is_claim_lost(String(error)):
                         self._give_up(node_id, name, String(error))
