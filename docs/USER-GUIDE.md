@@ -269,7 +269,16 @@ nodes:
 | `max_attempts` | `3` | How often the service is started before the node fails, from 1 to 1000. Use `1` for a service that must not run twice. |
 | `retry_delay_seconds` | no delay | The wait before the second attempt. It doubles after each further failure, up to an hour. |
 
-They work the same on both backends and on every platform. When an attempt reaches its timeout, Ararat kills the service, the processes it started, and its Docker container, and then goes on with the next attempt:
+To set limits for every service of a workflow, put them under `service_defaults` at the top level. A node can still set its own, and `null` lifts a default:
+
+```yaml
+service_defaults: {timeout_seconds: 300, max_attempts: 5, retry_delay_seconds: 10}
+nodes:
+  - {id: 0, name: Ingest, platform: local, image: scripts/ingest.py}
+  - {id: 1, name: Training, platform: local, image: scripts/train.py, timeout_seconds: null}
+```
+
+The settings work the same on both backends and on every platform. When an attempt reaches its timeout, Ararat kills the service, the processes it started, and its Docker container, and then goes on with the next attempt:
 
 ```
    [Launcher] Attempt 1/5 failed: timed out after 120 s: Connecting to archive.example.org

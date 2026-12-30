@@ -158,23 +158,45 @@ def _read_seconds(entry: PythonObject, field: String, context: String, builtins:
     )
 
 
-def _read_run_policy(entry: PythonObject, context: String, builtins: PythonObject) raises -> RunPolicy:
-    var policy = RunPolicy()
-    policy.timeout_ms = _read_seconds(entry, "timeout_seconds", context, builtins)
-    policy.retry_delay_ms = _read_seconds(entry, "retry_delay_seconds", context, builtins)
-    var attempts = entry.get("max_attempts")
-    if attempts is not None:
-        if (
+def _read_run_policy(
+    entry: PythonObject, context: String, builtins: PythonObject, defaults: RunPolicy = RunPolicy()
+) raises -> RunPolicy:
+    """The limits of a node. One that it leaves out comes from the defaults, and null lifts the default."""
+    var policy = defaults.copy()
+    if "timeout_seconds" in entry:
+        policy.timeout_ms = _read_seconds(entry, "timeout_seconds", context, builtins)
+    if "retry_delay_seconds" in entry:
+        policy.retry_delay_ms = _read_seconds(entry, "retry_delay_seconds", context, builtins)
+    if "max_attempts" in entry:
+        var attempts = entry["max_attempts"]
+        if attempts is None:
+            policy.max_attempts = RunPolicy().max_attempts
+        elif (
             builtins.isinstance(attempts, builtins.bool)
             or not builtins.isinstance(attempts, builtins.int)
             or not Bool(attempts >= 1)
             or not Bool(attempts <= 1000)
         ):
             raise Error("[Parser Error] " + context + " field 'max_attempts' must be an integer from 1 to 1000")
-        policy.max_attempts = Int(py=attempts)
+        else:
+            policy.max_attempts = Int(py=attempts)
     if policy.max_attempts == 1 and policy.retry_delay_ms > 0:
-        raise Error("[Parser Error] " + context + " sets 'retry_delay_seconds', but 'max_attempts: 1' allows no retry")
+        if entry.get("retry_delay_seconds") is not None:
+            raise Error("[Parser Error] " + context + " sets 'retry_delay_seconds', but 'max_attempts: 1' allows no retry")
+        policy.retry_delay_ms = 0  # The delay is a default that this node has no use for.
     return policy^
+
+
+def _read_service_defaults(document: PythonObject, builtins: PythonObject) raises -> RunPolicy:
+    """The limits that apply to every service of the workflow unless its node sets its own."""
+    var defaults = document.get("service_defaults")
+    if defaults is None:
+        return RunPolicy()
+    _require_mapping(defaults, "Field 'service_defaults'", builtins)
+    for key in defaults:
+        if String(key) not in ("timeout_seconds", "max_attempts", "retry_delay_seconds"):
+            raise Error("[Parser Error] Field 'service_defaults' has an unknown key '" + String(key) + "'")
+    return _read_run_policy(defaults, "Field 'service_defaults'", builtins)
 
 
 def _check_edge_references(edges: List[Hyperedge], node_ids: List[Int]) raises:
@@ -256,6 +278,7 @@ struct WorkflowParser:
         var entries = _read_section(document, "nodes", path, builtins)
         var nodes = List[WorkflowNode]()
         var seen_ids = List[Int]()
+        var defaults = _read_service_defaults(document, builtins)
         for i in range(len(entries)):
             var entry = entries[i]
             var context = "Node at index " + String(i)
@@ -274,7 +297,7 @@ struct WorkflowParser:
                 raise Error("[Parser Error] " + context + " sets 'json_io' but has no platform and image to run")
             var json_input = _read_json_input(entry, context, builtins)
             var json_fields = _read_json_fields(entry, context, builtins)
-            var run_policy = _read_run_policy(entry, context, builtins)
+            var run_policy = _read_run_policy(entry, context, builtins, defaults)
             for setting in Python.list("timeout_seconds", "max_attempts", "retry_delay_seconds"):
                 if entry.get(setting) is not None and (platform == "" or image == ""):
                     raise Error("[Parser Error] " + context + " sets '" + String(setting) + "' but has no platform and image to run")
