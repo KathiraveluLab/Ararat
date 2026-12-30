@@ -1,5 +1,6 @@
 from std.collections import Dict, List
 from src.core.hyperedge import Hyperedge
+from src.core.loops import Loops, find_loops
 
 
 def _check_true_flags(edges: List[Hyperedge]) raises:
@@ -7,36 +8,15 @@ def _check_true_flags(edges: List[Hyperedge]) raises:
     Raises an error if an edge marked is_feedback=True is not part of a loop, i.e. none of its
     destinations leads back to one of its sources.
     """
-    var neighbours = Dict[Int, List[Int]]()
-    for i in range(len(edges)):
-        for s in range(len(edges[i].source_ids)):
-            var src = edges[i].source_ids[s]
-            if src not in neighbours:
-                neighbours[src] = List[Int]()
-            for d in range(len(edges[i].destination_ids)):
-                neighbours[src].append(edges[i].destination_ids[d])
+    var loops = Loops()
+    var searched = False
     for i in range(len(edges)):
         if edges[i].is_feedback is None or not edges[i].is_feedback.value():
             continue
-        var reached = Dict[Int, Bool]()
-        var to_visit = List[Int]()
-        for d in range(len(edges[i].destination_ids)):
-            reached[edges[i].destination_ids[d]] = True
-            to_visit.append(edges[i].destination_ids[d])
-        while len(to_visit) > 0:
-            var node = to_visit.pop()
-            if node not in neighbours:
-                continue
-            for k in range(len(neighbours[node])):
-                var nxt = neighbours[node][k]
-                if nxt not in reached:
-                    reached[nxt] = True
-                    to_visit.append(nxt)
-        var in_loop = False
-        for s in range(len(edges[i].source_ids)):
-            if edges[i].source_ids[s] in reached:
-                in_loop = True
-        if not in_loop:
+        if not searched:
+            loops = find_loops(edges)
+            searched = True
+        if loops.closed_by(edges[i]) == -1:
             raise Error(
                 "Hyperedge " + String(edges[i].id) + " has 'is_feedback' set to true but is not part of a loop."
             )
