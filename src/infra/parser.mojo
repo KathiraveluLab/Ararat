@@ -2,6 +2,7 @@ from std.collections import Dict, List
 from std.python import Python, PythonObject
 from src.core.hyperedge import Hyperedge
 from src.core.loop_goal import goal_problem
+from src.core.service import DEFAULT_BANDWIDTH_MBPS, DEFAULT_CPU, DEFAULT_MEMORY_MB
 from src.core.workflow_node import WorkflowNode
 from src.core.run_policy import RunPolicy
 from src.infra.json_exchange import json_type_names, max_json_bytes
@@ -129,6 +130,24 @@ def _read_max_rounds(entry: PythonObject, context: String, builtins: PythonObjec
     if builtins.isinstance(value, builtins.bool) or not builtins.isinstance(value, builtins.int) or Bool(value < 1):
         raise Error("[Parser Error] " + context + " field 'max_rounds' must be an integer of at least 1")
     return _read_id(value, context + " field 'max_rounds'", builtins)
+
+
+def _read_amount(
+    entry: PythonObject, field: String, default: Float64, context: String, builtins: PythonObject
+) raises -> Float64:
+    """An optional amount of a host resource that the node needs."""
+    if field not in entry:
+        return default
+    var value = entry[field]
+    var is_number = builtins.isinstance(value, builtins.int) or builtins.isinstance(value, builtins.float)
+    if is_number and not builtins.isinstance(value, builtins.bool):
+        try:
+            var amount = Float64(py=builtins.float(value))  # Raises for an integer too large for a float.
+            if amount >= 0.0 and Bool(Python.import_module("math").isfinite(amount)):
+                return amount
+        except:
+            pass
+    raise Error("[Parser Error] " + context + " field '" + field + "' must be a non-negative, finite number")
 
 
 def _read_json_input(entry: PythonObject, context: String, builtins: PythonObject) raises -> String:
@@ -329,6 +348,10 @@ struct WorkflowParser:
                 var setting = String("json_input") if json_input != "" else String("json_fields")
                 raise Error("[Parser Error] " + context + " sets '" + setting + "' without 'json_io: true'")
 
+            var cpu = _read_amount(entry, "cpu", DEFAULT_CPU, context, builtins)
+            var memory = _read_amount(entry, "memory", DEFAULT_MEMORY_MB, context, builtins)
+            var bandwidth = _read_amount(entry, "bandwidth", DEFAULT_BANDWIDTH_MBPS, context, builtins)
+
             if join_mode != "ALL" and join_mode != "ANY":
                 raise Error("[Parser Error] Unsupported join_mode '" + join_mode + "' for node ID " + String(id))
             if platform not in ("", "local", "docker", "singularity", "apptainer"):
@@ -338,6 +361,7 @@ struct WorkflowParser:
             print("   -> Node " + String(id) + ": " + name + " [" + platform + "] " + image)
             nodes.append(WorkflowNode(
                 id, name, platform, image, join_mode, Bool(replay), Bool(json_io), json_input, json_fields, run_policy,
+                cpu, memory, bandwidth,
             ))
         return nodes^
 

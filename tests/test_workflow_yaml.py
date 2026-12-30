@@ -322,6 +322,19 @@ class TestWorkflowYAML(unittest.TestCase):
             "POLICY|CARBON_AWARE",
         )
 
+    def test_resource_needs_are_read_and_default_when_omitted(self):
+        definition = workflow()
+        definition["nodes"][0].update(cpu=2.5, memory=512, bandwidth=0)
+        self.assert_loaded(self.load(definition), "NEEDS|0|2.5|512.0|0.0", "NEEDS|1|15.0|128.0|100.0")
+        for field in ("cpu", "memory", "bandwidth"):
+            for value in (-1, True, "4", None, [1], float("nan"), float("inf"), 10 ** 400):
+                with self.subTest(field=field, value=str(value)[:10]):
+                    definition = workflow()
+                    definition["nodes"][1][field] = value
+                    self.assert_rejected(
+                        self.load(definition), f"Node at index 1 field '{field}' must be a non-negative, finite number",
+                    )
+
     def test_policy_loader_accepts_only_supported_names_and_preserves_defaults(self):
         for mode in ("policy", "workflow"):
             self.assert_loaded(self.load(workflow(), mode), "POLICY|LATENCY_FIRST")

@@ -26,6 +26,7 @@ from src.optimization.heuristics import (
     FineGrainedHeuristic,
     reserve_resources,
 )
+from src.optimization.placement import place_services
 from src.sim.evaluation import EvaluationEngine
 from src.sim.topology import EuropeanCoreTopology
 
@@ -291,6 +292,42 @@ def test_reserve_resources_and_coarse_heuristic() raises:
     assert_almost_equal(nodes[3].available_cpu, 75.0, atol=1e-6)
     assert_false(reserve_resources(nodes, 999, svc))
     assert_equal(coarse.allocate_service(nodes, too_large), -1)
+
+
+def test_placement_uses_what_each_service_needs() raises:
+    var nodes = List[Node]()
+    nodes.append(Node(0, "EDGE", 100.0, 1024.0))
+    nodes.append(Node(1, "EDGE", 50.0, 512.0))
+    var links = List[Link]()
+    links.append(Link(0, 1, 1000.0, 10.0))
+    links.append(Link(0, 1, 1000.0, 10.0))
+    links.append(Link(1, 0, 100.0, 10.0))
+
+    var services = List[Service]()
+    services.append(Service(0, "LARGE", 90.0, 900.0, 800.0))  # Only host 0 is large enough.
+    services.append(Service(1, "SMALL", 20.0, 100.0, 50.0))  # Host 0 has too little CPU left.
+    services.append(Service(2, "STREAM", 1.0, 1.0, 500.0))  # Fits on the other link of host 0.
+    services.append(Service(3, "UPLINK", 1.0, 1.0, 2000.0))  # CPU and memory fit, bandwidth never does.
+    services.append(Service(4, "HUGE", 500.0, 1.0, 0.0))
+    _assert_int_list_equal(place_services(nodes, links, services, "LATENCY_FIRST"), [0, 1, 0, -1, -1])
+
+    assert_almost_equal(nodes[0].available_cpu, 9.0, atol=1e-6)
+    assert_almost_equal(nodes[0].available_memory, 123.0, atol=1e-6)
+    assert_almost_equal(nodes[1].available_cpu, 30.0, atol=1e-6)
+    # 10% is reserved on top of what a service asks for.
+    assert_almost_equal(links[0].available_bandwidth, 120.0, atol=1e-6)
+    assert_almost_equal(links[1].available_bandwidth, 450.0, atol=1e-6)
+    assert_almost_equal(links[2].available_bandwidth, 45.0, atol=1e-6)
+
+
+def test_service_without_bandwidth_needs_no_link() raises:
+    var nodes = List[Node]()
+    nodes.append(Node(0, "EDGE", 100.0, 1024.0))
+    var links = List[Link]()
+    var services = List[Service]()
+    services.append(Service(0, "OFFLINE", 1.0, 1.0, 0.0))
+    services.append(Service(1, "ONLINE", 1.0, 1.0, 1.0))
+    _assert_int_list_equal(place_services(nodes, links, services, "LATENCY_FIRST"), [0, -1])
 
 
 def test_bandwidth_allocator() raises:

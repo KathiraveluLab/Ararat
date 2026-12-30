@@ -11,6 +11,7 @@ def print_nodes(nodes: List[WorkflowNode], emit: PythonObject) raises:
         emit("NODE", node.id, node.name, node.platform, node.image, node.join_mode, sep="|")
         ref policy = node.run_policy
         emit("LIMITS", node.id, policy.timeout_ms, policy.max_attempts, policy.retry_delay_ms, sep="|")
+        emit("NEEDS", node.id, node.cpu, node.memory, node.bandwidth, sep="|")
 
 
 def print_edges(edges: List[Hyperedge], emit: PythonObject) raises:
