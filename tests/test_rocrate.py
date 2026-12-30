@@ -351,7 +351,7 @@ class FakeDriver:
     def __exit__(self, *exc):
         return False
 
-    def run(self, query):
+    def run(self, query, **parameters):
         if not query.startswith("MATCH (n:ServiceNode)"):
             return FakeResult()
         # Like Neo4j, return only the fields the query asks for.

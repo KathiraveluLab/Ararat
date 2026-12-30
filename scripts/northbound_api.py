@@ -219,6 +219,78 @@ def set_policy_neo4j(driver, policy, weights=None):
 INT64_MIN, INT64_MAX = -(2 ** 63), 2 ** 63 - 1
 
 
+def _json_kind(value):
+    """The json_fields type of a value that a loop goal can compare, or None."""
+    if isinstance(value, bool):  # Before number, because a Python bool is also an int.
+        return "boolean"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, (int, float)):
+        try:
+            return "number" if math.isfinite(value) else None
+        except OverflowError:
+            pass  # An integer too large for a float.
+    return None
+
+
+def goal_problem(goal):
+    """
+    What is wrong with an `until` object by itself, or None.
+    Must stay consistent with goal_problem in src/core/loop_goal.mojo.
+    """
+    if not isinstance(goal, dict):
+        return "'until' must be a mapping such as {field: error, at_most: 0.01}"
+    for key in goal:
+        if key not in ("node", "field", "at_least", "at_most", "equals", "settles_within"):
+            return f"'until' has an unknown key '{key}'"
+    if not isinstance(goal.get("field"), str) or not goal["field"]:
+        return "'until' must name the output field to check in 'field'"
+    if "node" in goal and type(goal["node"]) is not int:
+        return "'until' must give 'node' as an integer node ID"
+    if bool(goal.keys() & {"at_least", "at_most", "settles_within"}) == ("equals" in goal):
+        return "'until' needs either 'equals' or at least one of 'at_least', 'at_most' and 'settles_within'"
+    if "equals" in goal:
+        return None if _json_kind(goal["equals"]) else "'until' must give 'equals' as a number, string or boolean"
+    for key in ("at_least", "at_most", "settles_within"):
+        if key in goal and _json_kind(goal[key]) != "number":
+            return f"'until' must give '{key}' as a number"
+    if "at_least" in goal and "at_most" in goal and goal["at_least"] > goal["at_most"]:
+        return "'until' can never be met: 'at_least' is above 'at_most'"
+    if goal.get("settles_within", 0) < 0:
+        return "'until' can never be met: 'settles_within' is below 0"
+    return None
+
+
+def check_loop_goals(edges, feedback_ids, json_fields):
+    """
+    Raises ValueError for a goal that could never be checked. `json_fields` maps each node ID to the
+    fields the node declares. Must stay consistent with check_loop_goals in src/core/loop_goal.mojo.
+    """
+    for edge in edges:
+        goal = edge.get("until")
+        if goal is None and edge.get("max_rounds") is None:
+            continue
+        context = f"Hyperedge '{edge['label']}' (ID {edge['id']})"
+        if edge["id"] not in feedback_ids:
+            raise ValueError(
+                f"{context} sets 'until' or 'max_rounds' but does not close a loop. Set them on the feedback hyperedge."
+            )
+        if goal is None:
+            continue
+        sources = _edge_sources(edge)
+        if "node" not in goal and len(sources) > 1:
+            raise ValueError(f"{context} has several sources, so 'until' must say which one to check in 'node'")
+        node, field = goal.get("node", sources[0]), goal["field"]
+        if node not in sources:
+            raise ValueError(f"{context}: 'until' checks node {node}, which is not a source of this hyperedge")
+        kind = json_fields.get(node, {}).get(field)
+        if kind is None:
+            raise ValueError(f"{context}: 'until' checks '{field}', which node {node} does not declare in 'json_fields'")
+        expected = _json_kind(goal["equals"]) if "equals" in goal else "number"
+        if kind != expected:
+            raise ValueError(f"{context}: 'until' compares '{field}' with a {expected}, but its type is {kind}")
+
+
 def validate_hotswap_payload(payload, valid_node_ids=None):
     """
     Validates a Northbound POST /hotswap JSON payload.
@@ -266,6 +338,13 @@ def validate_hotswap_payload(payload, valid_node_ids=None):
             # bool() would turn any other value, even "false", into a blocking or non-blocking edge.
             if not (isinstance(blk, bool) or (type(blk) is int and blk in (0, 1))):
                 return False, f"Edge at index {idx} must have 'is_blocking' set to true/false or 1/0 when provided."
+        if edge.get("until") is not None:
+            problem = goal_problem(edge["until"])
+            if problem:
+                return False, f"Edge at index {idx}: {problem}."
+        rounds = edge.get("max_rounds")
+        if rounds is not None and (type(rounds) is not int or not 1 <= rounds <= INT64_MAX):
+            return False, f"Edge at index {idx} must have 'max_rounds' set to an integer of at least 1 when provided."
         dests = edge["destinations"]
         if not isinstance(dests, list) or len(dests) == 0 or not all(isinstance(d, int) and not isinstance(d, bool) for d in dests):
             return False, f"Edge at index {idx} must have a non-empty list of integer 'destinations'."
@@ -383,7 +462,7 @@ def detect_feedback_edges(edges):
     An explicit 'is_feedback' value is respected; otherwise back-edges are found with DFS,
     starting from nodes with no incoming edges, then from the lowest unvisited node id.
     Raises ValueError if an edge marked true is not in a loop, or a loop has only false edges.
-    Must stay consistent with detect_feedback_edges in src/controller/neo4j_orchestrator.mojo.
+    Must stay consistent with detect_feedback_edges in src/core/feedback.mojo.
     """
     _check_true_flags(edges)
     feedback = {e["id"] for e in edges if e.get("is_feedback") is True}
@@ -396,7 +475,8 @@ def detect_feedback_edges(edges):
 
 def apply_hotswap_neo4j(driver, edges):
     """
-    Atomically replaces the hyperedges and restores readiness from completed sources.
+    Atomically replaces the hyperedges and restores readiness from completed sources. A loop that
+    keeps the ID of its feedback hyperedge keeps its round count.
     """
     feedback_ids = detect_feedback_edges(edges)
     t0 = time.perf_counter_ns()
@@ -416,6 +496,11 @@ def apply_hotswap_neo4j(driver, edges):
             tx.rollback()
             raise ValueError("The workflow changed during the hot-swap. Refresh the topology and retry.")
         existing_ids = {int(node_id) for node_id in locked_nodes}
+        json_fields = {
+            int(row["id"]): json.loads(row.get("json_fields") or "{}")
+            for row in tx.run("MATCH (n:ServiceNode) WHERE n.id IS NOT NULL "
+                              "RETURN n.id AS id, coalesce(n.json_fields, '') AS json_fields")
+        }
         for idx, edge in enumerate(edges):
             if "sources" in edge and edge["sources"] is not None:
                 sources = [int(s) for s in edge["sources"]]
@@ -430,10 +515,15 @@ def apply_hotswap_neo4j(driver, edges):
                 if d not in existing_ids:
                     tx.rollback()
                     raise ValueError(f"Edge at index {idx} references unknown destination node ID: {d}.")
+        check_loop_goals(edges, feedback_ids, json_fields)
         if not existing_ids:
             # An empty swap on an empty graph must not touch a concurrent first load.
             tx.commit()
             return round((time.perf_counter_ns() - t0) / 1e6, 3)
+        progress = {row["id"]: (row["rounds"], row["ended"]) for row in tx.run(
+            "MATCH (e:Hyperedge) WHERE coalesce(e.rounds, 0) > 0 "
+            "RETURN e.id AS id, e.rounds AS rounds, coalesce(e.loop_ended, '') AS ended"
+        )}
         tx.run("MATCH (e:Hyperedge) DETACH DELETE e")
         for edge in edges:
             if "sources" in edge and edge["sources"] is not None:
@@ -444,16 +534,22 @@ def apply_hotswap_neo4j(driver, edges):
             is_fb = edge["id"] in feedback_ids
             init_status = "ACTIVE" if is_fb else "IDLE"
             is_blocking = bool(edge.get("is_blocking", True))
+            rounds, ended = progress.get(edge["id"], (0, "")) if is_fb else (0, "")
             tx.run(
                 "CREATE (:Hyperedge {id: $id, label: $label, status: $status, "
                 "is_blocking: $is_blocking, is_feedback: $is_feedback, "
-                "is_feedback_override: $is_feedback_override, ack_status: 'NONE'})",
+                "is_feedback_override: $is_feedback_override, ack_status: 'NONE', until: $until, "
+                "max_rounds: $max_rounds, rounds: $rounds, loop_ended: $loop_ended, last_value: ''})",
                 id=int(edge["id"]),
                 label=str(edge["label"]),
                 status=init_status,
                 is_blocking=is_blocking,
                 is_feedback=is_fb,
                 is_feedback_override=edge.get("is_feedback"),
+                until="" if edge.get("until") is None else json.dumps(edge["until"], ensure_ascii=False),
+                max_rounds=edge.get("max_rounds") or 0,
+                rounds=rounds,
+                loop_ended=ended,
             )
             for src in sources:
                 tx.run(
@@ -764,8 +860,15 @@ def get_provenance_neo4j(driver, workflow_name="Ararat Workflow", workflow_sha25
             "MATCH (s:ServiceNode)-[:OUTFLOW]->(e:Hyperedge)-[:INFLOW]->(d:ServiceNode) "
             "RETURN e.id AS id, e.label AS label, e.is_blocking AS is_blocking, "
             "collect(DISTINCT s.id) AS sources, min(s.id) AS source, "
-            "collect(DISTINCT d.id) AS destinations ORDER BY e.id"
+            "collect(DISTINCT d.id) AS destinations, "
+            "e[$until] AS until, e[$max_rounds] AS max_rounds ORDER BY e.id",
+            until="until", max_rounds="max_rounds",
         )]
+        for edge in edges:
+            # Leave the digest of a workflow without goals as it was.
+            for key in ("until", "max_rounds"):
+                if not edge.get(key):
+                    edge.pop(key, None)
         records = [dict(r) for r in session.run(
             "MATCH (r:ExecutionRecord) "
             "RETURN r.node_id AS node_id, r.node_name AS node_name, r.worker_id AS worker_id, "
@@ -810,6 +913,19 @@ def get_json_output_neo4j(driver, node_id):
     return row["json_output"], None
 
 
+def _show_loop(edge):
+    """Keeps the loop settings and progress only on an edge that sets them, in the form POST /hotswap accepts."""
+    until, max_rounds = edge.pop("until", None), edge.pop("max_rounds", None)
+    rounds, ended = edge.pop("rounds", None), edge.pop("loop_ended", None)
+    if not until and not max_rounds:
+        return
+    if until:
+        edge["until"] = json.loads(until)
+    if max_rounds:
+        edge["max_rounds"] = max_rounds
+    edge["loop"] = {"rounds": rounds or 0, "ended": ended or None}
+
+
 def get_topology_neo4j(driver):
     """Read the nodes and edges, retrying if a topology replacement overlaps the read."""
     from neo4j.exceptions import ClientError, TransientError
@@ -830,9 +946,12 @@ def get_topology_neo4j(driver):
                         "WITH e, collect(DISTINCT s.id) AS sources, min(s.id) AS source, "
                         "collect(DISTINCT d.id) AS destinations "
                         "RETURN e.id AS id, e.label AS label, e.status AS status, e.is_blocking AS is_blocking, "
-                        "e[$feedback_override_key] AS is_feedback, "
+                        "e[$feedback_override_key] AS is_feedback, e[$loop_keys[0]] AS until, "
+                        "e[$loop_keys[1]] AS max_rounds, e[$loop_keys[2]] AS rounds, e[$loop_keys[3]] AS loop_ended, "
                         "sources, source, destinations, elementId(e) AS element_id ORDER BY e.id",
+                        # Edges stored by older versions lack these keys, which Neo4j would warn about.
                         feedback_override_key="is_feedback_override",
+                        loop_keys=["until", "max_rounds", "rounds", "loop_ended"],
                     )]
                     current = tx.run(
                         "MATCH (n:ServiceNode) WITH collect(elementId(n)) AS node_elements "
@@ -858,6 +977,7 @@ def get_topology_neo4j(driver):
                 for edge in edges:
                     if edge.get("is_feedback") is None:
                         edge.pop("is_feedback", None)
+                    _show_loop(edge)
                 return {"nodes": nodes, "edges": edges}
     return None
 

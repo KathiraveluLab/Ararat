@@ -202,7 +202,7 @@ class TestMemoryBackend(JsonDataTest):
     def test_bundled_calibration_loop_settles(self):
         code, output = self.run_mojo("main.mojo", "workflows/carbon_aware_eo.yaml", "--iterations", 2)
         self.assertEqual(code, 0, output)
-        self.assertEqual([word for word in ("ADJUSTING", "CALIBRATED") if output.count(word) == 1],
+        self.assertEqual([word for word in ("ADJUSTING", "CALIBRATED") if output.count(f'"feedback_status": "{word}"') == 1],
                          ["ADJUSTING", "CALIBRATED"])
         self.assertLess(output.index("ADJUSTING"), output.index("CALIBRATED"))
 

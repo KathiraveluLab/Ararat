@@ -371,13 +371,18 @@ class TestLiveRuns(BundleTest):
         return path, out
 
     def test_changed_sensor_is_traced_through_the_fusion_workflow(self):
-        workflow = ROOT / "workflows" / "multisource_fusion.yaml"
+        # Neo4j may start the sensors in any order. Without the hyperedge of the backup sensors, the fusion nodes
+        # always read the primary ones.
+        text = (ROOT / "workflows" / "multisource_fusion.yaml").read_text(encoding="utf-8")
+        text, backup, _ = text.partition("  - id: 2\n    label: BACKUP_COHORT_FUSION\n")
+        self.assertTrue(backup)
+        workflow = self.scratch / "fusion.yaml"
+        workflow.write_text(text, encoding="utf-8")
         first, _ = self.run_and_pack("first", workflow)
         self.assertEqual(self.command("verify", first)[0], 0)
         self.assertEqual(self.command("pack", workflow, "--output", first)[0], 2, "replaced a bundle without --force")
 
         changed = self.scratch / "changed.yaml"
-        text = workflow.read_text(encoding="utf-8")
         self.assertIn("anomaly: 1.4", text)
         changed.write_text(text.replace("anomaly: 1.4", "anomaly: 1.9"), encoding="utf-8")
         second, _ = self.run_and_pack("second", changed)

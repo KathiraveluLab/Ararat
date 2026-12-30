@@ -56,7 +56,7 @@ Ararat decouples the **Control Plane** (graph-native orchestration state and rou
 ## Key Features
 
 ### Closed-Loop Support (Dicycles)
-Unlike DAG-restricted workflow engines, Ararat natively models cyclic feedback topologies and detects loop structures directly in Neo4j via bounded path queries.
+Unlike DAG-restricted workflow engines, Ararat natively models cyclic feedback topologies and detects loop structures directly in Neo4j via bounded path queries. A loop can end by itself: `until: {field: residual, at_most: 0.001}` checks the output of every round, and `max_rounds` limits how many there are. See [Ending a loop](docs/USER-GUIDE.md#ending-a-loop).
 
 ### Asynchronous "Thin Edges"
 Supports both **Synchronous (Blocking)** hyperedges (`CONFIRMED` ACK semantics) and **Asynchronous (Non-Blocking)** thin edges (`ASYNC_EMITTED`), preventing telemetry logging paths from stalling critical control loops.

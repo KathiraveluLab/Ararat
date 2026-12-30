@@ -1,6 +1,7 @@
 from std.collections import Dict, List
 from std.python import Python, PythonObject
 from src.core.hyperedge import Hyperedge
+from src.core.loop_goal import goal_problem
 from src.core.service import DEFAULT_BANDWIDTH_MBPS, DEFAULT_CPU, DEFAULT_MEMORY_MB
 from src.core.workflow_node import WorkflowNode
 from src.core.run_policy import RunPolicy
@@ -106,6 +107,29 @@ def _read_feedback(entry: PythonObject, context: String, builtins: PythonObject)
     if not builtins.isinstance(value, builtins.bool):
         raise Error("[Parser Error] " + context + " field 'is_feedback' must be true or false")
     return Bool(value)
+
+
+def _read_goal(entry: PythonObject, context: String, builtins: PythonObject) raises -> String:
+    """The optional goal that ends the loop of a feedback hyperedge as JSON text, or an empty string."""
+    var value = entry.get("until")
+    if value is None:
+        return ""
+    if builtins.isinstance(value, builtins.dict) and "node" in value:
+        value = builtins.dict(value)
+        value["node"] = _read_id(value["node"], context + " field 'until' key 'node'", builtins)
+    var problem = goal_problem(value)
+    if problem != "":
+        raise Error("[Parser Error] " + context + ": " + problem)
+    return String(Python.import_module("json").dumps(value, ensure_ascii=False))
+
+
+def _read_max_rounds(entry: PythonObject, context: String, builtins: PythonObject) raises -> Int:
+    var value = entry.get("max_rounds")
+    if value is None:
+        return 0
+    if builtins.isinstance(value, builtins.bool) or not builtins.isinstance(value, builtins.int) or Bool(value < 1):
+        raise Error("[Parser Error] " + context + " field 'max_rounds' must be an integer of at least 1")
+    return _read_id(value, context + " field 'max_rounds'", builtins)
 
 
 def _read_amount(
@@ -365,7 +389,10 @@ struct WorkflowParser:
             var blocking = _read_blocking(entry, context, builtins)
             var feedback = _read_feedback(entry, context, builtins)
             print("   -> Hyperedge [" + label + "]: " + String(len(sources)) + " source(s) -> " + String(len(destinations)) + " destination(s)")
-            edges.append(Hyperedge(id, label, sources, destinations, blocking, feedback))
+            edges.append(Hyperedge(
+                id, label, sources, destinations, blocking, feedback,
+                _read_goal(entry, context, builtins), _read_max_rounds(entry, context, builtins),
+            ))
         return edges^
 
     def _parse_policy(self, document: PythonObject, builtins: PythonObject) raises -> String:

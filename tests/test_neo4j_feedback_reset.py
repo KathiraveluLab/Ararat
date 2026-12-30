@@ -159,6 +159,15 @@ class TestNeo4jFeedbackReset(unittest.TestCase):
             10: ACTIVE, 11: IDLE, 12: ACTIVE, 13: IDLE, 14: ACTIVE, 15: ASYNC, 16: IDLE, 17: ACTIVE,
         })
 
+    def test_inner_loop_does_not_restart_the_loop_around_it(self):
+        self.seed({0: "COMPLETED", 1: "COMPLETED", 2: "RUNNING", 3: "COMPLETED", 4: "COMPLETED"}, [
+            edge(10, [0], [1], state=ACTIVE), edge(11, [1], [2], state=ACTIVE), edge(12, [2], [1], feedback=True),
+            edge(13, [2], [3], state=ACTIVE), edge(14, [3], [0], feedback=True), edge(15, [3], [4], state=ACTIVE),
+        ])
+        self.drive(("finish", 2))
+        self.assertEqual(self.states(), {0: "COMPLETED", **dict.fromkeys(range(1, 5), "PENDING")})
+        self.assertEqual((self.edges()[10], self.edges()[11]), (ACTIVE, IDLE))
+
     def test_simultaneous_feedback_resets_both_disjoint_regions(self):
         self.seed({0: "RUNNING", **dict.fromkeys(range(1, 5), "COMPLETED")}, [
             edge(10, [0, 1], [1, 2], feedback=True),

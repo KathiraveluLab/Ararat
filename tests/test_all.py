@@ -483,6 +483,7 @@ class _FakeNeo4j:
         self.edges = []
         self.records = []
         self.policy = None
+        self.loops = []  # rounds that stored hyperedges have counted
         self.writes = []
         self.committed = False
 
@@ -518,6 +519,8 @@ class _FakeNeo4j:
         ):
             self.writes.append((query, params))
             return _FakeResult([])
+        if "coalesce(e.rounds, 0) > 0" in query:
+            return _FakeResult(self.loops)
         if "ControlPolicy" in query:
             return _FakeResult([self.policy] if self.policy else [])
         if "ExecutionRecord" in query:
@@ -671,6 +674,50 @@ class TestNorthboundEndpoints(_NorthboundServer):
         self.assertEqual(sorted(created), [1, 2])
         self.assertEqual((created[1]["is_blocking"], created[1]["is_feedback"]), (True, False))
         self.assertEqual((created[2]["is_blocking"], created[2]["is_feedback"]), (False, True))
+
+    def test_post_hotswap_stores_loop_goals_and_keeps_the_count(self):
+        self.driver.nodes[1]["json_fields"] = '{"error": "number"}'
+        self.driver.loops = [{"id": 2, "rounds": 4, "ended": ""}]
+        goal = {"field": "error", "at_most": 0.5}
+        forward, back = self.LOOP
+        code, body = self._request("/hotswap", {"edges": [forward, {**back, "until": goal, "max_rounds": 9}]})
+        self.assertEqual(code, 200, body)
+        stored = self._created_edges()
+        self.assertEqual((json.loads(stored[2]["until"]), stored[2]["max_rounds"], stored[2]["rounds"]), (goal, 9, 4))
+        self.assertEqual((stored[1]["until"], stored[1]["max_rounds"], stored[1]["rounds"]), ("", 0, 0))
+
+    def test_post_hotswap_rejects_a_loop_goal_that_cannot_be_checked(self):
+        forward, back = self.LOOP
+        for edges, message in (
+            ([forward, {**back, "until": {"field": "error"}}], "Edge at index 1: 'until' needs"),
+            ([forward, {**back, "max_rounds": 0}], "'max_rounds'"),
+            ([forward, {**back, "until": {"field": "error", "at_most": 1}}], "does not declare in 'json_fields'"),
+            ([{**forward, "max_rounds": 2}, back], "does not close a loop"),
+        ):
+            with self.subTest(message=message):
+                code, body = self._request("/hotswap", {"edges": edges})
+                self.assertEqual(code, 400)
+                self.assertIn(message, body["error"])
+        self.assertFalse(self.driver.committed)
+        for query, _ in self.driver.writes:
+            self.assertIn("SET n._hotswap_lock", query)
+
+    def test_get_topology_shows_loop_goals_in_the_form_hotswap_accepts(self):
+        edge = {"id": 1, "label": "E", "status": "ACTIVE", "is_blocking": True, "is_feedback": None,
+                "sources": [0], "source": 0, "destinations": [0]}
+        self.driver.edges = [
+            {**edge, "until": '{"field": "x", "equals": 1}', "max_rounds": 0, "rounds": 3, "loop_ended": ""},
+            {**edge, "id": 2, "until": "", "max_rounds": 5, "rounds": 5, "loop_ended": "stopped at the limit of 5"},
+            {**edge, "id": 3, "until": None, "max_rounds": None, "rounds": None, "loop_ended": None},
+        ]
+        _, body = self._request("/topology")
+        shown = [{key: e[key] for key in ("until", "max_rounds", "loop") if key in e} for e in body["edges"]]
+        self.assertEqual(shown, [
+            {"until": {"field": "x", "equals": 1}, "loop": {"rounds": 3, "ended": None}},
+            {"max_rounds": 5, "loop": {"rounds": 5, "ended": "stopped at the limit of 5"}},
+            {},
+        ])
+        self.assertFalse({"rounds", "loop_ended"} & set(body["edges"][0]))
 
     def test_post_hotswap_empty_list_removes_all_edges(self):
         code, body = self._request("/hotswap", {"edges": []})
@@ -1291,7 +1338,7 @@ class TestFeedbackEdgeDetection(unittest.TestCase):
         lines = [
             "from std.collections import List",
             "from src.core.hyperedge import Hyperedge",
-            "from src.controller.neo4j_orchestrator import detect_feedback_edges",
+            "from src.core.feedback import detect_feedback_edges",
             "",
             "def main() raises:",
         ]
