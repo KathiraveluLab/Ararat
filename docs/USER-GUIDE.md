@@ -278,6 +278,8 @@ nodes:
   - {id: 1, name: Training, platform: local, image: scripts/train.py, timeout_seconds: null}
 ```
 
+`workflows/multisource_fusion.yaml` uses this to fail over: a sensor that crashes or hangs is stopped after 60 seconds, and after two attempts the backup cohort takes over.
+
 The settings work the same on both backends and on every platform. When an attempt reaches its timeout, Ararat kills the service, the processes it started, and its Docker container, and then goes on with the next attempt:
 
 ```

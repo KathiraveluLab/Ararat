@@ -44,6 +44,27 @@ class ServiceTest(unittest.TestCase):
         starts = self.starts(name)
         return [after - before for before, after in zip(starts, starts[1:])]
 
+    def fusion_with_a_sensor_that_hangs(self):
+        """The bundled sensor workflow, in which one of the two primary sensors never answers."""
+        import yaml
+
+        data = yaml.safe_load((ROOT / "workflows" / "multisource_fusion.yaml").read_text(encoding="utf-8"))
+        self.assertLessEqual(data["service_defaults"]["timeout_seconds"], 120, "the bundled sensors have no time limit")
+        data["service_defaults"]["timeout_seconds"] = 3  # Enough for the sensors that work.
+        data["nodes"][1]["image"] = self.service("radar", HANG)
+        path = self.scratch / "fusion.yaml"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    def assert_backup_took_over(self, output):
+        self.assertIn("Node 1 (Primary Radar Sensor) failed", output)
+        self.assertEqual(len(self.starts("radar")), 2)
+        alerts = [json.loads(line) for line in output.splitlines() if line.startswith('{"agent": "multisource_fusion_alert"')]
+        self.assertEqual(len(alerts), 2, output)  # The fusion engine and the broadcaster.
+        for alert in alerts:
+            self.assertLessEqual({"thermal", "acoustic"}, set(alert["sensors"]))
+            self.assertNotIn("radar", alert["sensors"])
+
     def workflow(self, nodes, edges=()):
         nodes = [{"id": i, "name": f"N{i}", "platform": "local", **node} for i, node in enumerate(nodes)]
         path = self.scratch / "workflow.yaml"  # JSON is YAML as well.
@@ -138,6 +159,10 @@ class TestMemoryWorkflow(ServiceTest):
         counts = {name: len(self.starts(name)) for name in ("hangs", "after", "slow", "fails")}
         self.assertEqual(counts, {"hangs": 2, "after": 0, "slow": 1, "fails": 3})
 
+    def test_backup_cohort_takes_over_from_a_sensor_that_hangs(self):
+        _, output = self.run_mojo("main.mojo", self.fusion_with_a_sensor_that_hangs(), "--iterations", 1)
+        self.assert_backup_took_over(output)
+
     def test_timeout_covers_a_service_that_exchanges_json(self):
         body = f"if attempt == 1:\n    {HANG}\nopen(sys.argv[sys.argv.index('--json-out') + 1], 'w').write('1')"
         workflow = self.workflow([{"image": self.service("json", body), "json_io": True, "timeout_seconds": 1}])
@@ -191,6 +216,11 @@ class TestNeo4jWorkflow(ServiceTest):
         failed = [item for item in crate["@graph"] if item.get("ararat:failureReason")]
         self.assertEqual([item["ararat:failureReason"] for item in failed], ["timed_out"])
         self.assertIn(FAILURE_REASONS["timed_out"], json.dumps(failed))
+
+    def test_backup_cohort_takes_over_from_a_sensor_that_hangs(self):
+        _, output = self.run_main(self.fusion_with_a_sensor_that_hangs(), "--backend", "neo4j")
+        self.assert_backup_took_over(output)
+        self.assertEqual([record["reason"] for record in self.records(1)], ["timed_out"])
 
     def test_settings_are_kept_for_a_resumed_run(self):
         workflow = self.workflow([

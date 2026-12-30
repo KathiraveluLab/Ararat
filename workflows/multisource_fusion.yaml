@@ -1,5 +1,8 @@
 workflow_name: Redundant Multi-Cohort Hazard Fusion and Alert Broadcast
 placement_policy: LATENCY_FIRST
+# A sensor that hangs must not hold up the alert: after two minutes it counts as failed, and the
+# backup cohort takes over.
+service_defaults: {timeout_seconds: 60, max_attempts: 2}
 nodes:
   - id: 0
     name: Primary Optical Sensor
