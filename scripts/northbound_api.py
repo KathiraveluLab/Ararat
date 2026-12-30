@@ -583,13 +583,13 @@ def build_rocrate_provenance(
             # The orchestrator writes timestamp_utc once the node has finished.
             "endTime": rec.get("timestamp_utc", now_iso),
             "actionStatus": action_status,
-            "prov:used": {
-                "nodeId": node_id,
-                "platform": rec.get("platform", ""),
-                "image": rec.get("image", ""),
-                "policy": rec.get("policy", policy_name),
-            },
+            "ararat:nodeId": node_id,
+            "ararat:platform": rec.get("platform", ""),
+            "ararat:image": rec.get("image", ""),
+            "ararat:policy": rec.get("policy", policy_name),
         }
+        if rec.get("execution_id"):
+            execution["identifier"] = rec["execution_id"]
         executions.append(execution)
         used = set(rec.get("used_executions") or [])
         inputs = [json_id for execution_id, json_id in json_ids.items() if execution_id in used]
@@ -711,6 +711,7 @@ def build_rocrate_provenance(
     return {
         "@context": [
             "https://w3id.org/ro/crate/1.1/context",
+            "https://w3id.org/ro/terms/workflow-run/context",  # Defines sha256.
             {"prov": "http://www.w3.org/ns/prov#", "ararat": "https://github.com/kathiravelulab/ararat#"},
         ],
         "@graph": [metadata_desc, root_dataset, workflow_entity, WORKFLOW_LANGUAGE, CRATE_LICENSE]
@@ -719,7 +720,7 @@ def build_rocrate_provenance(
     }
 
 
-def get_provenance_neo4j(driver):
+def get_provenance_neo4j(driver, workflow_name="Ararat Workflow", workflow_sha256=""):
     """
     Queries live Neo4j topology, policy, and immutable :ExecutionRecord lineage and returns
     a Workflow Run RO-Crate JSON-LD provenance bundle alongside query latency.
@@ -768,7 +769,9 @@ def get_provenance_neo4j(driver):
         ).single()
     latency_ms = round((time.perf_counter_ns() - t0) / 1e6, 3)
     pol_info = dict(pol_rec) if pol_rec is not None else {"policy": "LATENCY_FIRST"}
-    crate = build_rocrate_provenance(nodes, edges, records, pol_info, run_is_active=run_is_active)
+    crate = build_rocrate_provenance(
+        nodes, edges, records, pol_info, workflow_name, workflow_sha256, run_is_active=run_is_active,
+    )
     crate["ararat:exportLatencyMs"] = latency_ms
     return crate
 
