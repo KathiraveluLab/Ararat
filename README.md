@@ -106,6 +106,9 @@ Ararat/
 │   ├── run_fair_benchmarks.py         # Live Neo4j RO-Crate provenance & Bearer auth benchmark
 │   ├── run_usecase_carbon_eo.py       # Live Carbon-Aware & FAIR EO Fork-Join use case runner
 │   ├── run_usecase_multisource.py     # Live Multi-Source (|T|>1, |D|>1) DHG & cohort failover runner
+│   ├── compare_versions.py            # Compares the orchestrators and placement results of two versions
+│   ├── paired_comparison.py           # The statistics behind it: exact signed-rank intervals
+│   ├── version_probe.mojo             # The measurements, compiled against both versions
 │   ├── bench_heuristic.mojo           # Compiled Mojo placement, spillover, & policy benchmark
 │   ├── bench_eo_placement.mojo        # Compiled Mojo multi-policy placement for 6-service EO DAG/DHG
 │   ├── northbound_api.py              # Northbound HTTP API (topology, hot-swap, policy, provenance)
@@ -174,6 +177,12 @@ bash setup.sh
    pixi run python scripts/generate_policy_plots.py
    pixi run python scripts/generate_fair_eo_plot.py
    ```
+
+3. Compare the orchestrators of two versions, such as the last release and your branch. This needs an empty, disposable Neo4j:
+   ```bash
+   pixi run python scripts/compare_versions.py 0.0.2 HEAD
+   ```
+   It says which operations became slower or faster, and whether the placement results still match the published ones. See [Comparing two versions of Ararat](docs/USER-GUIDE.md#comparing-two-versions-of-ararat).
 
 Open `scripts/benchmark-explorer/index.html` from a local checkout in a browser and choose `scripts/benchmark_results.json` to compare protocols offline.
 

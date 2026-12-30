@@ -3,7 +3,7 @@ authors = ["Pradeeban Kathiravelu <kk.pradeeban@gmail.com>"]
 channels = ["https://conda.modular.com/max-nightly", "conda-forge"]
 name = "Ararat"
 platforms = ["linux-64", "osx-arm64"]
-version = "0.1.0"
+version = "0.0.2"
 
 [tasks]
 
