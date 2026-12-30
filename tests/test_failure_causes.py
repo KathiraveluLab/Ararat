@@ -175,6 +175,29 @@ class TestFailureCauses(unittest.TestCase):
         size = int(output.rsplit("RESULT False exit code 1: size ", 1)[1].splitlines()[0])
         self.assertLess(size, 4 * 1024 * 1024)
 
+    def test_container_runtime_gets_an_argument_list(self):
+        # Prints its name and its arguments, except the container name, which is new for every attempt.
+        script = "#!/bin/sh\necho \"${0##*/}\"\nfor a; do case $a in --name=*) ;; *) echo \"[$a]\";; esac; done\n"
+        folder = self.scratch / "bin"
+        folder.mkdir()
+        path = f"{folder}{os.pathsep}{os.environ['PATH']}"
+        for name in ("docker", "apptainer", "singularity"):  # Singularity comes last: it is preferred once it is there.
+            (folder / name).write_text(script, encoding="utf-8")
+            (folder / name).chmod(0o755)
+            options = "[--rm]\n" if name == "docker" else ""
+            for backend in BACKENDS:
+                with self.subTest(name=name, backend=backend):
+                    platform = "apptainer" if name == "singularity" else name
+                    output = self.launch(backend, "lab/model.sif; echo hacked", platform=platform, PATH=path)
+                    self.assertIn(f"\n{name}\n[run]\n{options}[lab/model.sif; echo hacked]\n", output)
+
+    def test_shell_characters_in_a_script_name_are_not_run(self):
+        for backend in BACKENDS:
+            with self.subTest(backend):
+                output = self.launch(backend, "missing.py; echo hacked")
+                self.assertNotIn("\nhacked\n", output)
+                self.assertRegex(output, r"can't open file '.*missing\.py; echo hacked'")
+
     def test_cli_summary_names_the_cause(self):
         workflow = self.scratch / "workflow.yaml"
         workflow.write_text(

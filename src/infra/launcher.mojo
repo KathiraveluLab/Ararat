@@ -66,6 +66,7 @@ def output_summary(output: String) raises -> String:
     var text = Python.import_module("builtins").str(output).strip()
     return String(text[:256])
 
+
 struct ServiceLauncher:
     """
     Infrastructure Layer: Handles the execution of external service instances.
@@ -141,23 +142,16 @@ struct ServiceLauncher:
         return output_summary(result[1].replace("\r\n", "\n").replace("\r", "\n"))
 
     def launch_monitored[M: LaunchMonitor](
-        self, platform: String, image: String, lease_ms: Int, monitor: M
-    ) raises -> Tuple[Bool, String, String]:
-        """
-        Run the service with the usual retry limit while renewing its claim.
-        Returns True and its complete stdout, or False, why the last attempt failed, and the
-        failure_reason to record: service_failed, invalid_json or timed_out.
-        Raises an error that is_claim_lost recognizes if the claim is lost. The service is
-        stopped by then.
-        """
-        var no_exchange = JsonExchange()
-        return self.launch_monitored(platform, image, lease_ms, monitor, no_exchange)
-
-    def launch_monitored[M: LaunchMonitor](
         self, platform: String, image: String, lease_ms: Int, monitor: M, mut exchange: JsonExchange,
         policy: RunPolicy = RunPolicy(),
     ) raises -> Tuple[Bool, String, String]:
-        """The same for a service that exchanges JSON. An attempt without usable JSON counts as failed."""
+        """
+        Run the service while renewing its claim. An attempt of a json_io service without usable JSON
+        counts as failed. Returns True and the complete stdout, or False, why the last attempt failed,
+        and the failure_reason to record: service_failed, invalid_json or timed_out.
+        Raises an error that is_claim_lost recognizes if the claim is lost. The service is
+        stopped by then.
+        """
         return self._launch(platform, image, "", lease_ms, monitor, exchange, policy)
 
     def _launch[M: LaunchMonitor](
@@ -258,7 +252,6 @@ struct ServiceLauncher:
         if is_docker:
             arguments.insert(2, "--name=ararat-" + service_id)
         try:
-            # Use the same argument list as the unmonitored launcher.
             try:
                 process = subprocess.Popen(
                     arguments, shell=False, stdout=output, stderr=errors, env=environment
@@ -314,7 +307,6 @@ struct ServiceLauncher:
             output.close()
             errors.close()
 
-
     def _stop_leftovers(self, service_id: String, is_docker: Bool):
         """Stop what outlives the killed service. A problem here must not hide why the service was stopped."""
         try:
@@ -326,27 +318,6 @@ struct ServiceLauncher:
                 _remove_container("ararat-" + service_id)
             except error:
                 print("   [Launcher] Could not remove container ararat-" + service_id + ": " + String(error))
-
-    def exec_shell_script(mut self, script_path: String) raises:
-        """
-        Executes a standalone research script safely without shell injection.
-        """
-        var subprocess = Python.import_module("subprocess")
-        var builtins = Python.import_module("builtins")
-        var sys = Python.import_module("sys")
-
-        print("   [Launcher] Executing Script: " + script_path)
-        var cmd_list = builtins.list()
-        if script_path.endswith(".py"):
-            cmd_list.append(sys.executable)
-            cmd_list.append(script_path)
-        elif script_path.endswith(".sh"):
-            cmd_list.append("bash")
-            cmd_list.append(script_path)
-        else:
-            cmd_list.append(script_path)
-
-        subprocess.run(cmd_list, shell=False, check=True)
 
 
 def failure_cause(returncode: Int, stderr: PythonObject) raises -> String:
