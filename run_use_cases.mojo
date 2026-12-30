@@ -369,7 +369,7 @@ def run_carbon_eo_use_case() raises:
 
     var total_carbon: Float64 = 0.0
     for i in range(len(nodes)):
-        var svc = Service(nodes[i].id, nodes[i].name, 25.0, 256.0, 150.0)
+        var svc = nodes[i].service()
         var hid = fg.allocate_service_by_policy(net_nodes, net_links, svc, policy)
         _ = reserve_resources(net_nodes, hid, svc)
         for li in range(len(net_links)):

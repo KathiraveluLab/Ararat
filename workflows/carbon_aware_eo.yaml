@@ -5,36 +5,54 @@ nodes:
     name: Satellite Tile Ingest
     platform: local
     image: scripts/eo_agents/ingest.py
+    cpu: 25
+    memory: 256
+    bandwidth: 200
     json_io: true
     json_fields: {tile_b64: string, tile_dims: array, gain_applied: number}
   - id: 1
     name: Cloud Masking Branch
     platform: local
     image: scripts/eo_agents/cloud_mask.py
+    cpu: 30
+    memory: 384
+    bandwidth: 150
     json_io: true
     json_fields: {clear_mask_b64: string}
   - id: 2
     name: Spectral NDVI Branch
     platform: local
     image: scripts/eo_agents/ndvi.py
+    cpu: 30
+    memory: 384
+    bandwidth: 150
     json_io: true
     json_fields: {ndvi_b64: string, nir_b64: string, ndvi_scale: number}
   - id: 3
     name: Metadata Archive
     platform: local
     image: scripts/eo_agents/archive.py
+    cpu: 15
+    memory: 128
+    bandwidth: 100
     json_io: true
     json_fields: {stac_digest: string, stac_item: object}
   - id: 4
     name: Multi-Band Fusion Join
     platform: local
     image: scripts/eo_agents/fusion.py
+    cpu: 35
+    memory: 512
+    bandwidth: 180
     json_io: true
     json_fields: {clear_sky_nir: number, gain_applied: number}
   - id: 5
     name: Radiometric Calibration
     platform: local
     image: scripts/eo_agents/calibrate.py
+    cpu: 20
+    memory: 256
+    bandwidth: 80
     json_io: true
     json_fields: {gain_factor: number, feedback_status: string}
 edges:
