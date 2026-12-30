@@ -579,3 +579,69 @@ It compares the JSON output of `json_io` nodes, and what other nodes print. Fail
 `scripts/trace_data.py --node 5 --bundle run.zip` shows [which executions a result was computed from](#tracing-a-result-back), without Neo4j.
 
 To run a bundle again, unpack it into a checkout of Ararat and start its workflow file as usual.
+
+### Comparing two versions of Ararat
+
+Most benchmark suites in `scripts/run_*.py` claim and complete tasks with their own copies of the Cypher queries. These follow the version they were written for, and do not notice when the orchestrator gets slower or faster. `scripts/compare_versions.py` measures the orchestrators themselves:
+
+```bash
+export NEO4J_PASSWORD=your-password NEO4J_URI=bolt://localhost:7687
+git fetch --tags
+pixi run python scripts/compare_versions.py 0.0.2 HEAD
+```
+
+It takes any two commits, branches or tags, so it can also check a branch against `main` before you open a pull request. Commit your changes first. You need a C compiler, and a Neo4j that is empty: the script refuses to start if it finds any data. It deletes everything it creates, and all indexes and constraints.
+
+The output below compares 0.0.2 with `main` at the end of 2026, in an emulated x86 container:
+
+```
+Base: 0.0.2 (ae1257158ff0)
+Head: HEAD (a4fa5a163b36)
+
+Median time                     base ms  head ms  change  99% interval
+Load a workflow of 21 tasks     121.501   27.599    -79%  -83% to -76%  faster
+Step: independent tasks           3.822    4.076     +8%   -5% to +37%  unclear
+Step: fork and join               4.343    5.473    +26%   +9% to +58%  slower
+Step: loop                        3.920    4.467     +5%  -13% to +22%  unclear
+Step: with a service process     83.072   89.114     +7%   +5% to +10%  slower
+Hot-swap of 20 hyperedges        17.140   17.993     +8%   +0% to +15%  slower
+Check for cycles                  0.368    0.380     +4%    -1% to +8%  same
+Isolate a failed task             7.804    3.975    -47%  -52% to -40%  faster
+In memory: 20 passes, 21 tasks    2.221    1.970    -11%   -23% to +1%  unclear
+4 workers, time per task          1.690    2.456    +46%  +18% to +69%  slower
+GET /topology                     1.066    1.391    +47%  +17% to +66%  slower
+GET /provenance                   2.789    3.276    +24%   +8% to +32%  slower
+POST /hotswap                     5.021    5.505    +18%   -5% to +26%  unclear
+
+15 rounds, in turns. 'same' means that a change of more than 10% can be ruled out.
+'unclear' means that these rounds cannot tell. Use more with --rounds.
+
+Placement results in 0.0.2 and HEAD: all 878 equal
+Placement results in benchmark_results.json and HEAD: all 9 equal
+Placement results in continuum_results.json and HEAD: all 351 equal
+Placement results in policy_results.json and HEAD: all 434 equal
+Placement results in resilience_results.json and HEAD: all 96 equal
+```
+
+Both versions run in turns on the same machine and database, and change places every round. Indexes are removed in between, because those of a newer version would speed up an older one. The last column says what the rounds show:
+
+| Verdict | |
+| --- | --- |
+| `slower`, `faster` | The whole interval is on one side of zero. |
+| `same` | The whole interval is within `--margin`, 10% by default. |
+| `unclear` | Neither of the two. The difference may be real, but these rounds do not prove it. |
+
+The interval is wide on a busy machine. More `--rounds` make it narrower. A full run takes about 15 minutes. `4 workers` also checks that every task ran exactly once, and the script stops with an error if one did not.
+
+The placement results are scores, chosen hosts, tier counts, and energy, carbon and cost figures. They do not depend on the machine, so both versions have to give exactly the same, and so do the result files in `scripts/` that the figures are drawn from. If one differs, its name is printed and the exit code is 1.
+
+| Option | |
+| --- | --- |
+| `--rounds <n>` | How often each version is measured. The default is 15, the minimum is 8. |
+| `--margin <x>` | The change that does not matter, `0.1` for 10%. |
+| `--only <name>` | Measure only this, such as `fork_join`, `load`, `workers` or `http`. Can be repeated. |
+| `--results-only` | Compare only the placement results. This needs no database. |
+| `--fail-on-slower` | Exit with 1 also if something is slower. |
+| `--json <file>` | Save the report with every sample, the commits, and the versions of Mojo, Python and Neo4j. |
+
+`scripts/version_probe.mojo` is compiled against both versions, so it only uses functions that 0.0.2 already has. Keep that in mind if you add a measurement to it.
