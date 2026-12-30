@@ -5,6 +5,7 @@ Shows which executions a node's JSON output was computed from, using the records
     NEO4J_PASSWORD=... python3 scripts/trace_data.py --node 4            # the newest execution of node 4
     NEO4J_PASSWORD=... python3 scripts/trace_data.py --node 4 --verify   # also check the stored outputs
     NEO4J_PASSWORD=... python3 scripts/trace_data.py --node 4 --format dot | dot -Tsvg > lineage.svg
+    python3 scripts/trace_data.py --node 4 --bundle run.zip                # from a file, without Neo4j
 
 Each execution is drawn once. A loop shows up as a chain that goes back round by round, which --depth cuts.
 """
@@ -175,6 +176,31 @@ def positive_int(text):
     return value
 
 
+def read_bundle(path):
+    """The records of a bundle that scripts/run_bundle.py packed. Reading it already checks its outputs."""
+    sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+    from scripts.run_bundle import BundleError, Run
+
+    try:
+        return Run(path).records()
+    except (BundleError, KeyError, OSError) as error:
+        reason = "It does not say which execution wrote what." if isinstance(error, KeyError) else error
+        raise TraceError(f"Cannot read {path}: {reason}") from error
+
+
+def read_neo4j(password, with_outputs):
+    """The records in Neo4j and, if asked for, the stored outputs."""
+    from neo4j import GraphDatabase
+
+    uri = os.getenv("NEO4J_URI", "bolt://localhost:7687")
+    with GraphDatabase.driver(uri, auth=(os.getenv("NEO4J_USER", "neo4j"), password)) as driver:
+        with driver.session() as session:
+            # One transaction, so a node that finishes in between cannot make a valid output look changed.
+            with session.begin_transaction() as tx:
+                outputs = [dict(row) for row in tx.run(OUTPUTS_QUERY)] if with_outputs else []
+                return [dict(row) for row in tx.run(RECORDS_QUERY)], outputs
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Trace which executions a node's JSON output came from")
     parser.add_argument("--node", type=int, required=True, help="ID of the node to start from")
@@ -183,22 +209,17 @@ def main(argv=None):
     parser.add_argument("--format", choices=("text", "json", "dot"), default="text")
     parser.add_argument("--verify", action="store_true",
                         help="Check the stored outputs against their records and exit with 1 if one differs")
+    parser.add_argument("--bundle", metavar="FILE", help="Read a run packed by scripts/run_bundle.py instead of Neo4j")
     args = parser.parse_args(argv)
-
+    if args.bundle and args.verify:
+        parser.error("--verify checks the outputs in Neo4j. Use scripts/run_bundle.py verify for a bundle.")
     password = os.getenv("NEO4J_PASSWORD", "")
-    if not password:
+    if not password and not args.bundle:
         parser.error("NEO4J_PASSWORD must be set.")
-    from neo4j import GraphDatabase
-
-    uri = os.getenv("NEO4J_URI", "bolt://localhost:7687")
-    with GraphDatabase.driver(uri, auth=(os.getenv("NEO4J_USER", "neo4j"), password)) as driver:
-        with driver.session() as session:
-            # One transaction, so a node that finishes in between cannot make a valid output look changed.
-            with session.begin_transaction() as tx:
-                outputs = [dict(row) for row in tx.run(OUTPUTS_QUERY)] if args.verify else []
-                lineage = Lineage([dict(row) for row in tx.run(RECORDS_QUERY)])
 
     try:
+        records, outputs = (read_bundle(args.bundle), []) if args.bundle else read_neo4j(password, args.verify)
+        lineage = Lineage(records)
         start = lineage.execution_of(args.node, args.run)
     except TraceError as error:
         print(error, file=sys.stderr)

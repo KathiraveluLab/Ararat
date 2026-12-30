@@ -238,6 +238,58 @@ class TestWorkflowYAML(unittest.TestCase):
                 definition["nodes"] = nodes
                 self.assert_rejected(self.load(definition, "edges"), message)
 
+    def test_service_limits_are_validated(self):
+        seconds = "must be a number of seconds from 0.001 to 2592000 (30 days)"
+        attempts = "must be an integer from 1 to 1000"
+        service = {"platform": "local", "image": "service.py"}
+        for field, values, message in (
+            ("timeout_seconds", (0, -1, "5", True, [1], 2592001, float("inf"), float("nan"), 0.0001), seconds),
+            ("retry_delay_seconds", (0, -1, "5", False, 2592001), seconds),
+            ("max_attempts", (0, -1, 1.5, "3", True, 1001, 10 ** 30), attempts),
+        ):
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    data = workflow()
+                    data["nodes"][1].update(service, **{field: value})
+                    self.assert_rejected(self.load(data), f"Node at index 1 field '{field}' {message}")
+            with self.subTest(field=field, missing="image"):
+                data = workflow()
+                data["nodes"][1][field] = 2
+                self.assert_rejected(self.load(data), f"sets '{field}' but has no platform and image to run")
+        data = workflow()
+        data["nodes"][1].update(service, max_attempts=1, retry_delay_seconds=5)
+        self.assert_rejected(self.load(data), "sets 'retry_delay_seconds', but 'max_attempts: 1' allows no retry")
+
+    def test_service_defaults_apply_unless_a_node_sets_its_own(self):
+        service = {"platform": "local", "image": "service.py"}
+        data = workflow()
+        data["service_defaults"] = {"timeout_seconds": 60, "max_attempts": 5, "retry_delay_seconds": 2.5}
+        data["nodes"] = [
+            {"id": 0, "name": "Plain", **service},
+            {"id": 1, "name": "Slow", **service, "timeout_seconds": 600},
+            {"id": 2, "name": "Once", **service, "max_attempts": 1},
+            {"id": 3, "name": "Lifted", **service, "timeout_seconds": None, "max_attempts": None, "retry_delay_seconds": None},
+        ]
+        self.assert_loaded(
+            self.load(data), "LIMITS|0|60000|5|2500", "LIMITS|1|600000|5|2500", "LIMITS|2|60000|1|0", "LIMITS|3|0|3|0",
+        )
+        data["service_defaults"] = None
+        self.assert_loaded(self.load(data), "LIMITS|0|0|3|0")
+
+    def test_service_defaults_are_validated(self):
+        for defaults, message in (
+            ([5], "Field 'service_defaults' must be a mapping"),
+            ({"timeout": 5}, "Field 'service_defaults' has an unknown key 'timeout'"),
+            ({"timeout_seconds": 0}, "Field 'service_defaults' field 'timeout_seconds' must be a number of seconds"),
+            ({"max_attempts": 1, "retry_delay_seconds": 5}, "'max_attempts: 1' allows no retry"),
+        ):
+            with self.subTest(defaults=defaults):
+                self.assert_rejected(self.load({**workflow(), "service_defaults": defaults}), message)
+        # The default allows one attempt, so a node cannot ask for a delay before the second.
+        data = {**workflow(), "service_defaults": {"max_attempts": 1}}
+        data["nodes"][0].update(platform="local", image="service.py", retry_delay_seconds=5)
+        self.assert_rejected(self.load(data), "Node at index 0 sets 'retry_delay_seconds', but 'max_attempts: 1'")
+
     def test_feedback_preserves_boolean_and_automatic_modes(self):
         for value, expected in ((None, "auto"), (True, "True"), (False, "False")):
             with self.subTest(value=value):

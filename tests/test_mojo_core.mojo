@@ -15,6 +15,7 @@ from src.controller.sdn import AraratOrchestrator
 from src.core.hyperedge import Hyperedge
 from src.core.link import Link
 from src.core.node import Node
+from src.core.run_policy import RunPolicy, format_ms
 from src.core.service import Service
 from src.core.workflow_node import WorkflowNode
 from src.infra.json_exchange import JsonProducer, add_producer, combine_inputs
@@ -607,6 +608,33 @@ def test_failure_inside_a_loop_blocks_the_rest_of_the_round() raises:
     # Without a failure, waiting for the next round is nothing to report.
     nodes[1].status = "COMPLETED"
     assert_equal(len(describe_unfinished(nodes, edges, feedback, "unused")), 0)
+
+
+def test_retry_delay_doubles_up_to_an_hour() raises:
+    var policy = RunPolicy(0, 1000, 500)
+    assert_equal(policy.delay_after(1), 500)
+    assert_equal(policy.delay_after(2), 1_000)
+    assert_equal(policy.delay_after(5), 8_000)
+    assert_equal(policy.delay_after(999), 3_600_000)
+    # A first delay of two hours was asked for, so it is not shortened.
+    assert_equal(RunPolicy(0, 3, 7_200_000).delay_after(2), 7_200_000)
+    assert_equal(RunPolicy().delay_after(2), 0)
+
+
+def test_run_policy_from_the_mojo_api_is_checked() raises:
+    RunPolicy().check()
+    with assert_raises(contains="cannot be negative"):
+        RunPolicy(-1).check()
+    with assert_raises(contains="cannot be negative"):
+        RunPolicy(0, 3, -1).check()
+    with assert_raises(contains="at least one attempt"):
+        RunPolicy(0, 0).check()
+
+
+def test_durations_are_printed_in_seconds() raises:
+    assert_equal(format_ms(1_500), "1.5 s")
+    assert_equal(format_ms(1), "0.001 s")
+    assert_equal(format_ms(2_592_000_000), "2,592,000 s")
 
 
 def main() raises:

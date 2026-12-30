@@ -1,4 +1,5 @@
 from std.collections import Dict, List
+from src.core.run_policy import RunPolicy
 
 struct WorkflowNode(Copyable, Movable):
     var id: Int
@@ -10,6 +11,7 @@ struct WorkflowNode(Copyable, Movable):
     var json_io: Bool
     var json_input: String  # JSON text a json_io service reads until a producer has delivered, or "".
     var json_fields: String  # JSON object of field name -> type that the output must have, or "".
+    var run_policy: RunPolicy
     var contextual_variables: Dict[String, Float64]
     
     def __init__(
@@ -23,6 +25,7 @@ struct WorkflowNode(Copyable, Movable):
         json_io: Bool = False,
         json_input: String = "",
         json_fields: String = "",
+        run_policy: RunPolicy = RunPolicy(),
     ):
         self.id = id
         self.name = name
@@ -33,6 +36,7 @@ struct WorkflowNode(Copyable, Movable):
         self.json_io = json_io
         self.json_input = json_input
         self.json_fields = json_fields
+        self.run_policy = run_policy.copy()
         self.contextual_variables = Dict[String, Float64]()
         
     def __copyinit__(out self, other: Self):
@@ -45,6 +49,7 @@ struct WorkflowNode(Copyable, Movable):
         self.json_io = other.json_io
         self.json_input = other.json_input
         self.json_fields = other.json_fields
+        self.run_policy = other.run_policy.copy()
         self.contextual_variables = other.contextual_variables.copy()
 
     def __moveinit__(out self, owned other: Self):
@@ -57,12 +62,13 @@ struct WorkflowNode(Copyable, Movable):
         self.json_io = other.json_io
         self.json_input = other.json_input^
         self.json_fields = other.json_fields^
+        self.run_policy = other.run_policy^
         self.contextual_variables = other.contextual_variables^
 
     def copy(self) -> Self:
         var res = WorkflowNode(
             self.id, self.name, self.platform, self.image, self.join_mode, self.retry_on_worker_loss,
-            self.json_io, self.json_input, self.json_fields,
+            self.json_io, self.json_input, self.json_fields, self.run_policy,
         )
         res.contextual_variables = self.contextual_variables.copy()
         return res^

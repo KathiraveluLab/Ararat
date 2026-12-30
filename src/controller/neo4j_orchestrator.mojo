@@ -15,6 +15,7 @@ from src.sim.topology import EuropeanCoreTopology
 from src.optimization.heuristics import FineGrainedHeuristic, reserve_resources
 from src.optimization.bandwidth_allocation import BandwidthAllocator
 from src.core.service import Service
+from src.core.run_policy import RunPolicy
 
 
 def _new_token() raises -> String:
@@ -122,7 +123,8 @@ struct Neo4jOrchestrator:
             var create_node_q = (
                 "CREATE (:ServiceNode {id: $id, name: $name, platform: $platform, "
                 "image: $image, join_mode: $join_mode, retry_on_worker_loss: $retry_on_worker_loss, "
-                "json_io: $json_io, json_input: $json_input, json_fields: $json_fields, status: 'PENDING', last_output: ''})"
+                "json_io: $json_io, json_input: $json_input, json_fields: $json_fields, status: 'PENDING', last_output: '', "
+                "timeout_ms: $timeout_ms, max_attempts: $max_attempts, retry_delay_ms: $retry_delay_ms})"
             )
             for i in range(len(nodes)):
                 var node = nodes[i].copy()
@@ -132,6 +134,9 @@ struct Neo4jOrchestrator:
                 params["platform"] = node.platform
                 params["image"] = node.image
                 params["join_mode"] = node.join_mode
+                params["timeout_ms"] = node.run_policy.timeout_ms
+                params["max_attempts"] = node.run_policy.max_attempts
+                params["retry_delay_ms"] = node.run_policy.retry_delay_ms
                 params["retry_on_worker_loss"] = node.retry_on_worker_loss
                 params["json_io"] = node.json_io
                 params["json_input"] = node.json_input
@@ -271,19 +276,30 @@ struct Neo4jOrchestrator:
         var session = self.driver.session()
         try:
             var tx = session.begin_transaction()
-            var existing_rows = builtins.list(tx.run("MATCH (n:ServiceNode) RETURN n.id AS id"))
+            # Compare database identities, since a reload can reuse workflow IDs.
+            var observed_nodes = builtins.dict(tx.run(
+                "MATCH (n:ServiceNode) WHERE n.id IS NOT NULL "
+                "RETURN collect([n.id, elementId(n)]) AS node_refs"
+            ).single()["node_refs"])
+            var locked_nodes = builtins.dict(tx.run(
+                "MATCH (n:ServiceNode) WHERE n.id IS NOT NULL WITH n ORDER BY n.id "
+                "SET n._hotswap_lock = true REMOVE n._hotswap_lock "
+                "RETURN collect([n.id, elementId(n)]) AS node_refs"
+            ).single()["node_refs"])
+            if not Bool(observed_nodes.__eq__(locked_nodes)):
+                raise Error("[Neo4j Orchestrator Error] The workflow changed during the hot-swap. Refresh the topology and retry.")
+            var locked_ids = builtins.list(locked_nodes)
             var existing_ids = List[Int]()
-            for ri in range(len(existing_rows)):
-                existing_ids.append(atol(String(existing_rows[ri]["id"])))
+            for ri in range(len(locked_ids)):
+                existing_ids.append(atol(String(locked_ids[ri])))
             check_endpoints(new_edges, existing_ids)
             check_stored_goals(tx, new_edges, feedback_ids)
 
-            # Lock both endpoints before replacing relationships, in the same order
-            # as the Northbound API. This serializes the swap with worker completion.
-            tx.run(
-                "MATCH (n:ServiceNode) WITH n ORDER BY n.id "
-                "SET n._hotswap_lock = true REMOVE n._hotswap_lock"
-            ).consume()
+            if len(existing_ids) == 0:
+                # An empty swap on an empty graph must not touch a concurrent first load.
+                tx.commit()
+                print("[Neo4j Orchestrator] Hot-swapped topology atomically (0 hyperedges).")
+                return
             replace_edges(tx, new_edges, feedback_ids)
             # Feedback edges already start ACTIVE. Keep their bootstrap state.
             tx.run(
@@ -550,11 +566,14 @@ struct Neo4jOrchestrator:
                     if Bool(record["json_io"]):
                         exchange = self._open_exchange(node_id, platform, record)
                     var lease = WorkerLease(session, node_id, token, self.lease_ms)
-                    var result = self.launcher.launch_monitored(platform, image, self.lease_ms, lease, exchange)
+                    var policy = RunPolicy(
+                        Int(py=record["timeout_ms"]), Int(py=record["max_attempts"]), Int(py=record["retry_delay_ms"])
+                    )
+                    var result = self.launcher.launch_monitored(platform, image, self.lease_ms, lease, exchange, policy)
                     succeeded = result[0]
                     output = result[1].copy()
-                    if exchange.rejected:
-                        reason = "invalid_json"
+                    if not succeeded:
+                        reason = result[2].copy()
                 except error:
                     if is_claim_lost(String(error)):
                         self._give_up(node_id, name, String(error))

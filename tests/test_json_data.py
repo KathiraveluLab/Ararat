@@ -161,7 +161,7 @@ class TestMemoryBackend(JsonDataTest):
         self.assertEqual(code, 0, output)
         self.assertEqual(self.received(), [["first", None], ["second", '{"count": 1}']])
         docker, singularity = calls.read_text(encoding="utf-8").splitlines()
-        self.assertRegex(docker, r"^run --rm --mount type=bind,source=\S+/data,target=/ararat-data \S+first.py "
+        self.assertRegex(docker, r"^run --name=ararat-\w+ --rm --mount type=bind,source=\S+/data,target=/ararat-data \S+first.py "
                                  r"--json-out /ararat-data/out.json$")
         self.assertRegex(singularity, r"^run --bind \S+/data:/ararat-data \S+second.py "
                                       r"--json-in /ararat-data/in.json --json-out /ararat-data/out.json$")

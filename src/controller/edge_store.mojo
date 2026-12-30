@@ -94,7 +94,7 @@ def check_stored_goals(tx: PythonObject, edges: List[Hyperedge], feedback_ids: L
     """Check the goals of new hyperedges against the nodes that are already in the graph."""
     var declared = Dict[Int, String]()
     for row in Python.import_module("builtins").list(tx.run(
-        "MATCH (n:ServiceNode) RETURN n.id AS id, coalesce(n.json_fields, '') AS json_fields"
+        "MATCH (n:ServiceNode) WHERE n.id IS NOT NULL RETURN n.id AS id, coalesce(n.json_fields, '') AS json_fields"
     )):
         declared[Int(py=row["id"])] = String(row["json_fields"])
     check_loop_goals(edges, feedback_ids, declared)

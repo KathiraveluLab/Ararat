@@ -482,11 +482,25 @@ def apply_hotswap_neo4j(driver, edges):
     t0 = time.perf_counter_ns()
     with driver.session() as session:
         tx = session.begin_transaction()
+        # A reload can replace the service nodes while keeping their workflow IDs.
+        observed_nodes = dict(tx.run(
+            "MATCH (n:ServiceNode) WHERE n.id IS NOT NULL "
+            "RETURN collect([n.id, elementId(n)]) AS node_refs"
+        ).single()["node_refs"])
+        locked_nodes = dict(tx.run(
+            "MATCH (n:ServiceNode) WHERE n.id IS NOT NULL WITH n ORDER BY n.id "
+            "SET n._hotswap_lock = true REMOVE n._hotswap_lock "
+            "RETURN collect([n.id, elementId(n)]) AS node_refs"
+        ).single()["node_refs"])
+        if locked_nodes != observed_nodes:
+            tx.rollback()
+            raise ValueError("The workflow changed during the hot-swap. Refresh the topology and retry.")
+        existing_ids = {int(node_id) for node_id in locked_nodes}
         json_fields = {
             int(row["id"]): json.loads(row.get("json_fields") or "{}")
-            for row in tx.run("MATCH (n:ServiceNode) RETURN n.id AS id, coalesce(n.json_fields, '') AS json_fields")
+            for row in tx.run("MATCH (n:ServiceNode) WHERE n.id IS NOT NULL "
+                              "RETURN n.id AS id, coalesce(n.json_fields, '') AS json_fields")
         }
-        existing_ids = set(json_fields)
         for idx, edge in enumerate(edges):
             if "sources" in edge and edge["sources"] is not None:
                 sources = [int(s) for s in edge["sources"]]
@@ -502,12 +516,10 @@ def apply_hotswap_neo4j(driver, edges):
                     tx.rollback()
                     raise ValueError(f"Edge at index {idx} references unknown destination node ID: {d}.")
         check_loop_goals(edges, feedback_ids, json_fields)
-        # The old and new links can touch any service node. Take node locks in ID
-        # order before replacing links, as workers lock the source before its edges.
-        tx.run(
-            "MATCH (n:ServiceNode) WITH n ORDER BY n.id "
-            "SET n._hotswap_lock = true REMOVE n._hotswap_lock"
-        ).consume()
+        if not existing_ids:
+            # An empty swap on an empty graph must not touch a concurrent first load.
+            tx.commit()
+            return round((time.perf_counter_ns() - t0) / 1e6, 3)
         progress = {row["id"]: (row["rounds"], row["ended"]) for row in tx.run(
             "MATCH (e:Hyperedge) WHERE coalesce(e.rounds, 0) > 0 "
             "RETURN e.id AS id, e.rounds AS rounds, coalesce(e.loop_ended, '') AS ended"
@@ -603,6 +615,7 @@ WORKFLOW_LANGUAGE = {
 # What each failure_reason of an :ExecutionRecord means, for the crate's readers.
 FAILURE_REASONS = {
     "service_failed": "The service could not be started or did not finish successfully.",
+    "timed_out": "The service was stopped because it reached its timeout_seconds.",
     "worker_lost": "The worker lost its claim before the service's result was saved.",
     "invalid_json": "The service finished but did not write the expected JSON to its --json-out file.",
 }
@@ -678,13 +691,13 @@ def build_rocrate_provenance(
             # The orchestrator writes timestamp_utc once the node has finished.
             "endTime": rec.get("timestamp_utc", now_iso),
             "actionStatus": action_status,
-            "prov:used": {
-                "nodeId": node_id,
-                "platform": rec.get("platform", ""),
-                "image": rec.get("image", ""),
-                "policy": rec.get("policy", policy_name),
-            },
+            "ararat:nodeId": node_id,
+            "ararat:platform": rec.get("platform", ""),
+            "ararat:image": rec.get("image", ""),
+            "ararat:policy": rec.get("policy", policy_name),
         }
+        if rec.get("execution_id"):
+            execution["identifier"] = rec["execution_id"]
         executions.append(execution)
         used = set(rec.get("used_executions") or [])
         inputs = [json_id for execution_id, json_id in json_ids.items() if execution_id in used]
@@ -806,6 +819,7 @@ def build_rocrate_provenance(
     return {
         "@context": [
             "https://w3id.org/ro/crate/1.1/context",
+            "https://w3id.org/ro/terms/workflow-run/context",  # Defines sha256.
             {"prov": "http://www.w3.org/ns/prov#", "ararat": "https://github.com/kathiravelulab/ararat#"},
         ],
         "@graph": [metadata_desc, root_dataset, workflow_entity, WORKFLOW_LANGUAGE, CRATE_LICENSE]
@@ -814,7 +828,7 @@ def build_rocrate_provenance(
     }
 
 
-def get_provenance_neo4j(driver):
+def get_provenance_neo4j(driver, workflow_name="Ararat Workflow", workflow_sha256=""):
     """
     Queries live Neo4j topology, policy, and immutable :ExecutionRecord lineage and returns
     a Workflow Run RO-Crate JSON-LD provenance bundle alongside query latency.
@@ -870,7 +884,9 @@ def get_provenance_neo4j(driver):
         ).single()
     latency_ms = round((time.perf_counter_ns() - t0) / 1e6, 3)
     pol_info = dict(pol_rec) if pol_rec is not None else {"policy": "LATENCY_FIRST"}
-    crate = build_rocrate_provenance(nodes, edges, records, pol_info, run_is_active=run_is_active)
+    crate = build_rocrate_provenance(
+        nodes, edges, records, pol_info, workflow_name, workflow_sha256, run_is_active=run_is_active,
+    )
     crate["ararat:exportLatencyMs"] = latency_ms
     return crate
 

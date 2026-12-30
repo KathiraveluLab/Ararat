@@ -254,8 +254,17 @@ class TestRunProvenance(unittest.TestCase):
             self.assertNotIn("startTime", action)
 
     def test_policy_stays_with_each_execution(self):
-        self.assertEqual([a["prov:used"]["policy"] for a in self.executions()],
+        self.assertEqual([a["ararat:policy"] for a in self.executions()],
                          ["LATENCY_FIRST", "LATENCY_FIRST", "CARBON_AWARE"])
+
+    def test_execution_carries_plain_properties_and_its_record_id(self):
+        # RO-Crate is flattened JSON-LD: an object without an @id must not be nested in an entity.
+        action = by_id(crate_with_runs([dict(RECORDS[0], execution_id="e1")]))["#exec-0-0"]
+        self.assertEqual((action["ararat:nodeId"], action["identifier"]), (0, "e1"))
+        for value in action.values():
+            if isinstance(value, dict):
+                self.assertEqual(list(value), ["@id"])
+        self.assertIn("https://w3id.org/ro/terms/workflow-run/context", self.crate["@context"])  # Defines sha256.
 
     def test_outputs_are_entities(self):
         for action in self.executions():

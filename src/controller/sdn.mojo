@@ -326,14 +326,15 @@ struct AraratOrchestrator:
         """Launch a node's service. A json_io node reads and writes JSON, see docs/USER-GUIDE.md."""
         var node = self.nodes[k].copy()
         if not node.json_io:
-            _ = self.launcher.launch_container(node.platform, node.image, "")
+            var no_exchange = JsonExchange()
+            _ = self.launcher.launch_container(node.platform, node.image, "", no_exchange, node.run_policy)
             return
         var producers = self._json_producers(k)
         var exchange = JsonExchange(node.platform, combine_inputs(producers, node.json_input), node.json_fields)
         try:
             if exchange.input:
                 print("   [Data] Node " + String(node.id) + " reads " + describe_inputs(producers))
-            _ = self.launcher.launch_container(node.platform, node.image, "", exchange)
+            _ = self.launcher.launch_container(node.platform, node.image, "", exchange, node.run_policy)
             self.json_outputs[node.id] = exchange.output.value()
         finally:
             exchange.close()

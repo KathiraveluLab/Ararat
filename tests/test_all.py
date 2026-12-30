@@ -382,41 +382,6 @@ class GraphDatabase:
         self.assertIn("Node 0 (Worker) failed", out)
 
 
-class TestLauncherSafety(unittest.TestCase):
-    def test_argument_list_construction(self):
-        import shlex
-
-        def build_cmd(platform_name, image, params=""):
-            if platform_name == "docker":
-                cmd = ["docker", "run", "--rm", image]
-            elif platform_name in ("singularity", "apptainer"):
-                cmd = [platform_name, "run", image]
-            else:
-                cmd = [sys.executable, image]
-            if params:
-                cmd.extend(shlex.split(params))
-            return cmd
-
-        self.assertEqual(
-            build_cmd("local", "scripts/bayesian_optimizer.py", "--iterations 5"),
-            [sys.executable, "scripts/bayesian_optimizer.py", "--iterations", "5"],
-        )
-        self.assertEqual(
-            build_cmd("docker", "kathiravelulab/neuromod-pm:latest"),
-            ["docker", "run", "--rm", "kathiravelulab/neuromod-pm:latest"],
-        )
-        self.assertEqual(
-            build_cmd("singularity", "/tmp/neuromod-pm.sif", "--duration 1.0"),
-            ["singularity", "run", "/tmp/neuromod-pm.sif", "--duration", "1.0"],
-        )
-        self.assertEqual(
-            build_cmd("apptainer", "/tmp/neuromod-pm.sif"),
-            ["apptainer", "run", "/tmp/neuromod-pm.sif"],
-        )
-        cmd_list_malicious = build_cmd("local", "scripts/bayesian_optimizer.py", "; echo hacked")
-        self.assertEqual(cmd_list_malicious[2], ";")
-
-
 class TestNorthboundDatabaseUnavailable(unittest.TestCase):
     def setUp(self):
         try:
@@ -544,8 +509,12 @@ class _FakeNeo4j:
         pass
 
     def run(self, query, **params):
+        if " AS node_refs" in query:
+            if "SET n._hotswap_lock" in query:
+                self.writes.append((query, params))
+            return _FakeResult([{"node_refs": [[node["id"], str(node["id"])] for node in self.nodes]}])
         if query.startswith(("MERGE", "MATCH (e:Hyperedge) DETACH DELETE")) or any(
-            marker in query for marker in ("CREATE (", "SET n._hotswap_lock", "SET e.status = 'ACTIVE'")
+            marker in query for marker in ("CREATE (", "SET e.status = 'ACTIVE'")
         ):
             self.writes.append((query, params))
             return _FakeResult([])
@@ -728,7 +697,9 @@ class TestNorthboundEndpoints(_NorthboundServer):
                 code, body = self._request("/hotswap", {"edges": edges})
                 self.assertEqual(code, 400)
                 self.assertIn(message, body["error"])
-        self.assertEqual(self.driver.writes, [])
+        self.assertFalse(self.driver.committed)
+        for query, _ in self.driver.writes:
+            self.assertIn("SET n._hotswap_lock", query)
 
     def test_get_topology_shows_loop_goals_in_the_form_hotswap_accepts(self):
         edge = {"id": 1, "label": "E", "status": "ACTIVE", "is_blocking": True, "is_feedback": None,
@@ -834,7 +805,8 @@ class TestNorthboundEndpoints(_NorthboundServer):
         self.assertEqual(code, 400)
         self.assertIn("unknown destination node ID: 99", body["error"])
         self.assertFalse(self.driver.committed)
-        self.assertEqual(self.driver.writes, [])
+        self.assertEqual(len(self.driver.writes), 1)
+        self.assertIn("SET n._hotswap_lock", self.driver.writes[0][0])
 
     def test_post_hotswap_rejects_malformed_edges(self):
         edge = {"id": 1, "label": "E", "source": 0, "destinations": [1]}
