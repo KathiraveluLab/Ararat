@@ -402,7 +402,20 @@ def apply_hotswap_neo4j(driver, edges):
     t0 = time.perf_counter_ns()
     with driver.session() as session:
         tx = session.begin_transaction()
-        existing_ids = {int(r["id"]) for r in tx.run("MATCH (n:ServiceNode) RETURN n.id AS id")}
+        # A reload can replace the service nodes while keeping their workflow IDs.
+        observed_nodes = dict(tx.run(
+            "MATCH (n:ServiceNode) WHERE n.id IS NOT NULL "
+            "RETURN collect([n.id, elementId(n)]) AS node_refs"
+        ).single()["node_refs"])
+        locked_nodes = dict(tx.run(
+            "MATCH (n:ServiceNode) WHERE n.id IS NOT NULL WITH n ORDER BY n.id "
+            "SET n._hotswap_lock = true REMOVE n._hotswap_lock "
+            "RETURN collect([n.id, elementId(n)]) AS node_refs"
+        ).single()["node_refs"])
+        if locked_nodes != observed_nodes:
+            tx.rollback()
+            raise ValueError("The workflow changed during the hot-swap. Refresh the topology and retry.")
+        existing_ids = {int(node_id) for node_id in locked_nodes}
         for idx, edge in enumerate(edges):
             if "sources" in edge and edge["sources"] is not None:
                 sources = [int(s) for s in edge["sources"]]
@@ -417,12 +430,10 @@ def apply_hotswap_neo4j(driver, edges):
                 if d not in existing_ids:
                     tx.rollback()
                     raise ValueError(f"Edge at index {idx} references unknown destination node ID: {d}.")
-        # The old and new links can touch any service node. Take node locks in ID
-        # order before replacing links, as workers lock the source before its edges.
-        tx.run(
-            "MATCH (n:ServiceNode) WITH n ORDER BY n.id "
-            "SET n._hotswap_lock = true REMOVE n._hotswap_lock"
-        ).consume()
+        if not existing_ids:
+            # An empty swap on an empty graph must not touch a concurrent first load.
+            tx.commit()
+            return round((time.perf_counter_ns() - t0) / 1e6, 3)
         tx.run("MATCH (e:Hyperedge) DETACH DELETE e")
         for edge in edges:
             if "sources" in edge and edge["sources"] is not None:

@@ -488,10 +488,22 @@ struct Neo4jOrchestrator:
         var session = self.driver.session()
         try:
             var tx = session.begin_transaction()
-            var existing_rows = builtins.list(tx.run("MATCH (n:ServiceNode) RETURN n.id AS id"))
+            # Compare database identities, since a reload can reuse workflow IDs.
+            var observed_nodes = builtins.dict(tx.run(
+                "MATCH (n:ServiceNode) WHERE n.id IS NOT NULL "
+                "RETURN collect([n.id, elementId(n)]) AS node_refs"
+            ).single()["node_refs"])
+            var locked_nodes = builtins.dict(tx.run(
+                "MATCH (n:ServiceNode) WHERE n.id IS NOT NULL WITH n ORDER BY n.id "
+                "SET n._hotswap_lock = true REMOVE n._hotswap_lock "
+                "RETURN collect([n.id, elementId(n)]) AS node_refs"
+            ).single()["node_refs"])
+            if not Bool(observed_nodes.__eq__(locked_nodes)):
+                raise Error("[Neo4j Orchestrator Error] The workflow changed during the hot-swap. Refresh the topology and retry.")
+            var locked_ids = builtins.list(locked_nodes)
             var existing_ids = List[Int]()
-            for ri in range(len(existing_rows)):
-                existing_ids.append(atol(String(existing_rows[ri]["id"])))
+            for ri in range(len(locked_ids)):
+                existing_ids.append(atol(String(locked_ids[ri])))
 
             for i in range(len(new_edges)):
                 var edge = new_edges[i].copy()
@@ -516,12 +528,11 @@ struct Neo4jOrchestrator:
                     if not found_dst:
                         raise Error("[Neo4j Orchestrator Error] Hyperedge '" + edge.label + "' (ID " + String(edge.id) + ") references unknown destination node ID: " + String(dst_id))
 
-            # Lock both endpoints before replacing relationships, in the same order
-            # as the Northbound API. This serializes the swap with worker completion.
-            tx.run(
-                "MATCH (n:ServiceNode) WITH n ORDER BY n.id "
-                "SET n._hotswap_lock = true REMOVE n._hotswap_lock"
-            ).consume()
+            if len(existing_ids) == 0:
+                # An empty swap on an empty graph must not touch a concurrent first load.
+                tx.commit()
+                print("[Neo4j Orchestrator] Hot-swapped topology atomically (0 hyperedges).")
+                return
             tx.run("MATCH (e:Hyperedge) DETACH DELETE e")
             var create_edge_q = (
                 "CREATE (:Hyperedge {id: $id, label: $label, status: $status, "

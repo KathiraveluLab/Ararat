@@ -179,6 +179,31 @@ class TestLiveHotSwap(unittest.TestCase):
                 self.assertEqual(self.edge_states(), {10: ("ACTIVE", "CONFIRMED")})
                 self.assertIn("CLAIM 2", self.mojo("claim"))
 
+    def test_reload_while_swap_waits_preserves_reloaded_edges_with_reused_node_ids(self):
+        edge = self.edge(10, [0], 1)
+        for backend, error in (("python", ValueError), ("mojo", subprocess.CalledProcessError)):
+            with self.subTest(backend=backend):
+                self.seed(["PENDING", "PENDING"], [edge])
+                with ThreadPoolExecutor(max_workers=1) as pool, self.driver.session() as session:
+                    with session.begin_transaction() as reload:
+                        reload.run("MATCH (n:ServiceNode) WITH n ORDER BY n.id "
+                                   "SET n._load_lock = true REMOVE n._load_lock").consume()
+                        reload.run("MATCH (n:ServiceNode) DETACH DELETE n").consume()
+                        reload.run("MATCH (e:Hyperedge) DETACH DELETE e").consume()
+                        reload.run(
+                            "CREATE (a:ServiceNode {id: 0}), (b:ServiceNode {id: 1}), "
+                            "(a)-[:OUTFLOW]->(:Hyperedge {id: 20, status: 'IDLE', ack_status: 'NONE'})-[:INFLOW]->(b)"
+                        ).consume()
+                        job = pool.submit(self.swap, backend, [edge])
+                        self.wait_for_blocked_query("_hotswap_lock", job)
+                        reload.commit()
+                    with self.assertRaises(error) as rejected:
+                        job.result(timeout=20)
+                    failure = rejected.exception
+                    message = failure.stdout + failure.stderr if isinstance(failure, subprocess.CalledProcessError) else str(failure)
+                    self.assertIn("The workflow changed during the hot-swap", message)
+                self.assertEqual(self.edge_states(), {20: ("IDLE", "NONE")})
+
     def swap_with_blocked_worker(self, edges, operation, worker_query):
         from neo4j import Transaction
 

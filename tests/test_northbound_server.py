@@ -456,6 +456,53 @@ class TestNorthboundLiveNeo4j(NorthboundHTTPTestCase):
         self.assertEqual(status, 200)
         self.assertEqual(topology, {"nodes": [], "edges": []})
 
+    def test_hot_swap_rejects_workflow_replaced_before_lock(self):
+        from neo4j import Transaction
+
+        run = Transaction.run
+        headers = {"Authorization": f"Bearer {self.token}"}
+
+        for source, destination in ((10, 11), (0, 11), (0, 1)):
+            with self.subTest(source=source, destination=destination):
+                self.driver.execute_query("MATCH (n) DETACH DELETE n")
+                self.driver.execute_query(
+                    "CREATE (a:ServiceNode {id: 0}), (b:ServiceNode {id: 1}), "
+                    "(a)-[:OUTFLOW]->(:Hyperedge {id: 1})-[:INFLOW]->(b)"
+                )
+                reloaded = False
+
+                def replace_workflow(tx):
+                    tx.run("MATCH (n:ServiceNode) WITH n ORDER BY n.id "
+                           "SET n._load_lock = true REMOVE n._load_lock").consume()
+                    tx.run("MATCH (n:ServiceNode) DETACH DELETE n").consume()
+                    tx.run("MATCH (e:Hyperedge) DETACH DELETE e").consume()
+                    tx.run(
+                        "CREATE (a:ServiceNode {id: $source}), (b:ServiceNode {id: $destination}), "
+                        "(a)-[:OUTFLOW]->(:Hyperedge {id: 2})-[:INFLOW]->(b)",
+                        source=source, destination=destination,
+                    ).consume()
+
+                def reload_before_lock(tx, query, *args, **kwargs):
+                    nonlocal reloaded
+                    if not reloaded and "SET n._hotswap_lock" in query:
+                        with self.driver.session() as session:
+                            session.execute_write(replace_workflow)
+                        reloaded = True
+                    return run(tx, query, *args, **kwargs)
+
+                with patch.object(Transaction, "run", reload_before_lock):
+                    status, _, body = self.request("/hotswap", payload={"edges": EDGES}, headers=headers)
+
+                self.assertTrue(reloaded)
+                self.assertEqual(status, 400, body)
+                self.assertIn("The workflow changed during the hot-swap", body["error"])
+                edges = self.driver.execute_query(
+                    "MATCH (e:Hyperedge) OPTIONAL MATCH (s:ServiceNode)-[:OUTFLOW]->(e) "
+                    "OPTIONAL MATCH (e)-[:INFLOW]->(d:ServiceNode) "
+                    "RETURN e.id AS id, s.id AS source, d.id AS destination"
+                ).records
+                self.assertEqual([dict(edge) for edge in edges], [{"id": 2, "source": source, "destination": destination}])
+
     def test_topology_retries_a_hot_swap_that_keeps_node_and_edge_ids(self):
         from neo4j import Transaction
 
