@@ -543,8 +543,12 @@ class _FakeNeo4j:
         pass
 
     def run(self, query, **params):
+        if " AS node_refs" in query:
+            if "SET n._hotswap_lock" in query:
+                self.writes.append((query, params))
+            return _FakeResult([{"node_refs": [[node["id"], str(node["id"])] for node in self.nodes]}])
         if query.startswith(("MERGE", "MATCH (e:Hyperedge) DETACH DELETE")) or any(
-            marker in query for marker in ("CREATE (", "SET n._hotswap_lock", "SET e.status = 'ACTIVE'")
+            marker in query for marker in ("CREATE (", "SET e.status = 'ACTIVE'")
         ):
             self.writes.append((query, params))
             return _FakeResult([])
@@ -789,7 +793,8 @@ class TestNorthboundEndpoints(_NorthboundServer):
         self.assertEqual(code, 400)
         self.assertIn("unknown destination node ID: 99", body["error"])
         self.assertFalse(self.driver.committed)
-        self.assertEqual(self.driver.writes, [])
+        self.assertEqual(len(self.driver.writes), 1)
+        self.assertIn("SET n._hotswap_lock", self.driver.writes[0][0])
 
     def test_post_hotswap_rejects_malformed_edges(self):
         edge = {"id": 1, "label": "E", "source": 0, "destinations": [1]}
