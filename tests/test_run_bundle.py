@@ -80,7 +80,7 @@ class OfflineTest(BundleTest):
             records.append(record)
         return build_rocrate_provenance(definition["nodes"], definition["edges"], records, {}, "Test")
 
-    def bundle(self, name, steps, services=SERVICES, **sensor):
+    def bundle(self, name, steps, services=SERVICES, software=None, **sensor):
         """Writes a bundle which, like a real one, holds only the newest output of each node."""
         root = self.scratch / f"{name}-files"
         root.mkdir()
@@ -95,6 +95,7 @@ class OfflineTest(BundleTest):
         sources, needed, notes = bundles.collect_sources(root, definition, [])
         self.assertEqual(notes, [])
         outputs, names = bundles.collect_outputs(crate, newest.values())
+        crate = bundles.describe_software(crate, software or {}, "abc123" if software else None)
         path = self.scratch / f"{name}.zip"
         workflow = ("workflow.yaml", json.dumps(definition).encode())
         bundles.write_bundle(path, bundles.build_bundle(crate, workflow, sources, needed, outputs, names))
@@ -169,6 +170,23 @@ class TestCompare(OfflineTest):
         exported.write_text(json.dumps(self.crate([ROUND[0], (1, {"y": 9}, [0])], self.definition())), encoding="utf-8")
         cause, = self.compare(self.bundle("a", ROUND), exported)["causes"]
         self.assertEqual((cause["node_id"], cause["changes"]), (1, []))
+
+    def test_other_software_versions_are_named(self):
+        old, new = {"Python": "3.14.0", "numpy": "2.1"}, {"Python": "3.14.0", "numpy": "2.2", "scipy": "1.0"}
+        a = self.bundle("a", ROUND, software=old)
+        b = self.bundle("b", [ROUND[0], (1, {"y": 9}, [0])], software=new)
+        report = self.compare(a, b)
+        self.assertEqual(report["software"], {"numpy": ["2.1", "2.2"], "scipy": [None, "1.0"]})
+        self.assertIn("or from the other software versions", report["causes"][0]["explanation"])
+        self.assertIn("numpy: 2.1 in A, 2.2 in B\nscipy: not used in A, 1.0 in B\n", self.command("compare", a, b)[1])
+        self.assertNotIn("softwareVersion", bundles.ARARAT_ENGINE, "the version leaked into other crates")
+
+    def test_software_covers_what_the_services_import(self):
+        software = bundles.collect_software({"a.py": b"import yaml.nodes\nimport json\nimport no_such_module\n"})
+        self.assertIn("Python", software)
+        self.assertEqual([name for name in software if name.lower() == "pyyaml"], ["PyYAML"])
+        self.assertEqual(len(software), 3)  # With Python and the system. json is a part of Python.
+
 
     def test_changes_inside_an_output(self):
         for first, second, lines in (
@@ -329,6 +347,8 @@ class TestLiveRuns(BundleTest):
             archive.extractall(self.scratch / "unpacked")
         self.assertIn("scripts/agent_io.py", names)
         self.assertIn("main.mojo", names)
+        run = bundles.Run(first)
+        self.assertIn("Python", run.software)
         shutil.copytree(ROOT / "src", self.scratch / "unpacked" / "src")
         with patch(f"{__name__}.ROOT", self.scratch / "unpacked"):
             second, _ = self.run_and_pack("second", self.scratch / "unpacked" / "workflows" / workflow.name, iterations=12)

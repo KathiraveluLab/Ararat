@@ -12,18 +12,23 @@ services it ran and the JSON outputs lie next to it under the paths the crate gi
 
 import argparse
 import ast
+import copy
 import hashlib
 import json
+import math
 import os
+import platform
 import posixpath
+import subprocess
 import sys
 import zipfile
+from importlib import metadata
 from pathlib import Path
 
 import yaml
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from scripts.northbound_api import get_provenance_neo4j  # noqa: E402
+from scripts.northbound_api import ARARAT_ENGINE, get_provenance_neo4j  # noqa: E402
 
 METADATA = "ro-crate-metadata.json"
 NODES_QUERY = (
@@ -183,6 +188,44 @@ def collect_sources(root, definition, include):
     return files, needed, notes
 
 
+def git_commit(root):
+    """The commit that is checked out in root, or None outside of a Git repository."""
+    def git(*arguments):
+        return subprocess.run(["git", "-C", str(root), *arguments], capture_output=True, text=True, check=True).stdout.strip()
+
+    try:
+        commit = git("rev-parse", "HEAD")
+        return commit + (" with local changes" if git("status", "--porcelain", "--untracked-files=no") else "")
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def collect_software(sources):
+    """Name -> version of what the local services run on: Python, the system, and the installed packages they import."""
+    software = {"Python": platform.python_version(), platform.system(): f"{platform.release()} {platform.machine()}"}
+    installed = metadata.packages_distributions()
+    for name, data in sources.items():
+        for module in imported_modules(data) if name.endswith(".py") else ():
+            for package in installed.get(module.split(".")[0], ()):
+                software[package] = metadata.version(package)
+    return software
+
+
+def describe_software(crate, software, commit):
+    """Returns the crate with the versions as requirements of its workflow."""
+    crate = copy.deepcopy(crate)  # It shares the entity of the engine with all other crates.
+    graph = by_id(crate)
+    entities = [
+        {"@id": f"#software-{name}", "@type": "SoftwareApplication", "name": name, "softwareVersion": version}
+        for name, version in sorted(software.items())
+    ]
+    crate["@graph"] += entities
+    graph[graph["./"]["mainEntity"]["@id"]]["softwareRequirements"] = [{"@id": entity["@id"]} for entity in entities]
+    if commit:
+        graph[ARARAT_ENGINE["@id"]]["softwareVersion"] = commit
+    return crate
+
+
 def rename_entities(value, names):
     """Replaces the @id of entities and of all references to them."""
     if isinstance(value, dict):
@@ -278,6 +321,7 @@ def pack(driver, workflow_path, output, root=".", include=()):
     inside = read_inside(root, workflow_path)
     workflow = (inside[0] if inside else Path(workflow_path).name, raw)
     sources.pop(workflow[0], None)
+    crate = describe_software(crate, collect_software(sources), git_commit(root))
     write_bundle(output, build_bundle(crate, workflow, sources, needed, outputs, output_names))
     return notes + missing
 
@@ -379,12 +423,16 @@ class Run:
         entities = by_id(self.crate)
         main = entities["./"]["mainEntity"]["@id"]
         self.workflow_sha256 = entities[main].get("sha256")
+        self.software = {
+            entities[name]["name"]: entities[name]["softwareVersion"]
+            for name in ref_ids(entities[main].get("softwareRequirements"))
+        }
+        if "softwareVersion" in entities.get(ARARAT_ENGINE["@id"], {}):
+            self.software["Ararat"] = entities[ARARAT_ENGINE["@id"]]["softwareVersion"]
         self.nodes = {}
-        self.edges = None
         if main in self.files:
             definition = load_definition(self.files[main], main)
             self.nodes = {int(node["id"]): node for node in definition["nodes"]}
-            self.edges = definition.get("edges")
         self.outputs = {name for name in self.files if name.startswith("outputs/") and name in entities}
         self.sources = {name: data for name, data in self.files.items() if name not in self.outputs and name != main}
 
@@ -469,9 +517,10 @@ def explain(a, b, key, differing):
     changed = [name for name in first["scripts"] if name in b.sources and a.sources[name] != b.sources[name]]
     if changed:
         return "service", f"The two bundles hold different versions of {', '.join(changed)}."
-    if first["used"]:
-        return "output", "It read the same input in both runs, so the service itself gives varying results."
-    return "output", "It reads no output of another service, so the service itself gives varying results."
+    reads = "It read the same input in both runs" if first["used"] else "It reads no output of another service"
+    if a.software != b.software:
+        return "output", f"{reads}, so the difference comes from the service itself or from the other software versions."
+    return "output", f"{reads}, so the service itself gives varying results."
 
 
 def compare(a, b):
@@ -508,6 +557,10 @@ def compare(a, b):
         "same": not differing and not counts,
         "same_workflow": a.workflow_sha256 == b.workflow_sha256,
         "changed_files": changed_files,
+        "software": {
+            name: [a.software.get(name), b.software.get(name)] for name in sorted(a.software.keys() | b.software.keys())
+            if a.software.get(name) != b.software.get(name)
+        } if a.software and b.software else {},
         "matching": len(common) - len(differing),
         "causes": causes,
         "consequences": consequences,
@@ -520,6 +573,7 @@ def format_report(report):
     lines = [f"A: {a}", f"B: {b}", ""]
     lines.append("Workflow file: " + ("the same" if report["same_workflow"] else "different"))
     lines += [f"Different or missing in one bundle: {name}" for name in report["changed_files"]]
+    lines += [f"{name}: {first or 'not used'} in A, {second or 'not used'} in B" for name, (first, second) in report["software"].items()]
     lines.append(f"{report['matching']} result(s) are the same in both runs.")
     if report["same"]:
         return "\n".join([*lines, "", "The runs gave the same results."])

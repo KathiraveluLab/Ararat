@@ -477,12 +477,12 @@ Pack a run before you start the next one, because loading a workflow removes the
 
 | Path | |
 | --- | --- |
-| `ro-crate-metadata.json` | Every execution with its result, the results it read, its worker, and the size and SHA-256 of all other files. It follows the Provenance Run Crate 0.5 profile. |
+| `ro-crate-metadata.json` | Every execution with its result, the results it read, its worker, and the size and SHA-256 of all other files. Also the Git commit of Ararat, and the versions of Python, the system, and the packages that the services import. It follows the Provenance Run Crate 0.5 profile. |
 | the workflow file | Under the path it has in your checkout. |
 | the services | The script of every `platform: local` node and the modules it imports, if they are below the directory you run the command in. Add data they read with `--include`. |
 | `outputs/node-<id>-result-<n>.json` | The latest JSON output of each `json_io` node. Neo4j does not keep older ones, so for earlier rounds of a loop the crate has only the digest. |
 
-Containers are named but not packed. Use an image digest instead of a tag in the workflow if others should get the same one. The scripts are read when you pack, so do not change them between the run and that. Look through a bundle before you publish it: it holds the inputs, scripts and outputs as they are.
+Containers are named but not packed. Use an image digest instead of a tag in the workflow if others should get the same one. The scripts are read when you pack, so do not change them between the run and that. The software versions are those of the machine you pack on. Look through a bundle before you publish it: it holds the inputs, scripts and outputs as they are.
 
 `verify` finds files that were changed, removed or added, and exits with 1 if there are any. Someone who edits the metadata as well can hide a change, so publish the SHA-256 that `pack` prints along with the bundle.
 
@@ -512,7 +512,8 @@ The explanation is one of these:
 
 - **Different settings, or different versions of a script.** The two runs did not run the same thing.
 - **It read from other services.** The runs were scheduled differently, which can happen with `join_mode: ANY`.
-- **The service gives varying results.** Everything Ararat knows of was the same. Look for a missing random seed, the current time, or another version of a library.
+- **The service gives varying results.** Everything Ararat knows of was the same. Look for a missing random seed or the current time. If a library has another version, the report says so above.
+
 
 It compares the JSON output of `json_io` nodes, and what other nodes print. Failed attempts do not count, so a node that was replayed after a lost worker still matches. The exit code is 0 if all results are the same, 1 if not, and 2 if a bundle cannot be read. `--format json` prints the report for a program. Instead of a bundle you can also give a file saved from `GET /provenance`, which has no values to show.
 
