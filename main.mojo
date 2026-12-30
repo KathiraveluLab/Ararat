@@ -1,6 +1,8 @@
 from std import sys
+from std.collections import List
 from std.python import Python, PythonObject
 from src.controller.runner import RunOptions, clear_results, explain, run
+from src.controller.sweep import ReportField, SweepAxis, run_sweep
 
 
 def _milliseconds(option: String, value: String) raises -> Int:
@@ -29,6 +31,9 @@ def _print_usage():
     print("  --set <parameter>=<value>     Replace the value of a workflow parameter. Can be repeated")
     print("  --explain                     Only say which services would run, and why")
     print("  --no-reuse                    Run every service, also those with a saved result")
+    print("  --sweep <parameter>=<a>,<b>   Run once for each value. Repeat it for all combinations")
+    print("  --report <node ID>.<field>    A column for the table of a sweep. Can be repeated")
+    print("  --csv <file>                  Also write the table of a sweep to a file")
     print("\nExample:")
     print("  pixi run mojo main.mojo workflows/neuromodulation.yaml --iterations 5 --backend neo4j --place")
     print("====================================================")
@@ -47,6 +52,9 @@ def main() raises:
     if options.resume:
         options.backend = "neo4j"
     var explain_only = False
+    var axes = List[SweepAxis]()
+    var report = List[ReportField]()
+    var csv_path = String("")
 
     var idx = 2
     while idx < len(args):
@@ -61,7 +69,7 @@ def main() raises:
             continue
         if option == "--resume" or (options.resume and not option.startswith("--")):
             raise Error("[Configuration Error] --resume continues the saved Neo4j workflow and cannot be combined with a workflow file.")
-        if option not in ("--iterations", "--backend", "--lease-ms", "--reconnect-ms", "--set"):
+        if option not in ("--iterations", "--backend", "--lease-ms", "--reconnect-ms", "--set", "--sweep", "--report", "--csv"):
             raise Error("[Configuration Error] Unknown option '" + option + "'. Run main.mojo without arguments to list them.")
         idx += 1
         if option == "--iterations":
@@ -86,7 +94,19 @@ def main() raises:
             if String(parts[0]) == "" or String(parts[1]) == "":
                 raise Error("[Configuration Error] --set requires <parameter>=<value>.")
             options.settings[String(parts[0])] = String(parts[2])
+        elif option == "--sweep":
+            axes.append(SweepAxis(value))
+        elif option == "--report":
+            report.append(ReportField(value))
+        elif value == "" or value.startswith("--"):
+            raise Error("[Configuration Error] --csv requires the name of a file.")
+        else:
+            csv_path = value
 
+    if len(axes) == 0 and (len(report) > 0 or csv_path != ""):
+        raise Error("[Configuration Error] --report and --csv need --sweep.")
+    if (options.resume or explain_only) and len(axes) > 0:
+        raise Error("[Configuration Error] --sweep cannot be combined with --resume or --explain.")
     if options.resume and explain_only:
         raise Error("[Configuration Error] --explain needs a workflow file and cannot be combined with --resume.")
 
@@ -95,6 +115,10 @@ def main() raises:
         return
     if explain_only:
         explain(yaml_path, options)
+        return
+    if len(axes) > 0:
+        if not run_sweep(yaml_path, options, axes, report, csv_path):
+            raise Error("[Ararat Framework] Workflow run failed for at least one combination of the sweep.")
         return
     if not run(yaml_path, options).succeeded:
         raise Error("[Ararat Framework] Workflow run failed: one or more nodes did not complete.")

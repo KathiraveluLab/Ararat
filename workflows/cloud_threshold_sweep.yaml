@@ -1,0 +1,37 @@
+workflow_name: Cloud Threshold Study
+# Values to try out. Replace one with --set, or run several with --sweep.
+parameters:
+  min_cloud_blue: 0.12
+  healthy_ndvi: 0.5
+nodes:
+  - id: 0
+    name: Satellite Tile Ingest
+    platform: local
+    image: scripts/eo_agents/ingest.py
+    json_io: true
+    reuse: true
+  - id: 1
+    name: Cloud Masking Branch
+    platform: local
+    image: scripts/eo_agents/cloud_mask.py
+    arguments: [--min-blue, "${min_cloud_blue}"]
+    json_io: true
+    reuse: true
+  - id: 2
+    name: Spectral NDVI Branch
+    platform: local
+    image: scripts/eo_agents/ndvi.py
+    json_io: true
+    reuse: true
+  - id: 3
+    name: Multi-Band Fusion Join
+    platform: local
+    image: scripts/eo_agents/fusion.py
+    arguments: ["--healthy-ndvi=${healthy_ndvi}"]
+    json_io: true
+    json_fields: {clear_sky_ratio: number, mean_ndvi: number, vegetation_health_idx: number}
+    reuse: true
+edges:
+  - {id: 1, label: TILE, source: 0, destinations: [1, 2]}
+  - {id: 2, label: MASK, source: 1, destinations: [3]}
+  - {id: 3, label: INDEX, source: 2, destinations: [3]}
