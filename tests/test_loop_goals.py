@@ -307,6 +307,26 @@ class TestNeo4jBackendGoals(LoopGoalTest):
             apply_hotswap_neo4j(self.driver, [edges[0], {**edges[1], "until": {"field": "x", "at_most": 1}}])
         self.assertEqual(self.loops()["BA"]["rounds"], 3, "a rejected hot-swap changed the graph")
 
+    def test_loading_reports_each_loop_once_whatever_its_length(self):
+        def warnings(size, edges):
+            nodes = [{"id": i, "name": f"S{i}"} for i in range(size)]
+            output = self.run_neo4j(nodes, edges, iterations=0)
+            return [line.split("] ")[1] for line in output.splitlines() if "[Cycle Warning]" in line]
+
+        def ring(first, size):
+            return [edge(first + i, f"E{first + i}", [first + i], [first + (i + 1) % size]) for i in range(size)]
+
+        self.assertEqual(warnings(15, ring(0, 15)[:-1]), [])
+        names = ", ".join(f"S{i} (ID: {i})" for i in range(11))
+        self.assertEqual(warnings(11, ring(0, 11)), [f"Loop of 11 nodes: {names}. Closed by E10"])
+        inner = edge(50, "INNER", [2], [1])
+        alone = edge(51, "ALONE", [18], [18])
+        self.assertEqual(warnings(19, ring(0, 15) + [inner] + ring(15, 2) + [edge(52, "OUT", [16], [17]), alone]), [
+            f"Loop of 15 nodes: {names}, S11 (ID: 11) and 3 more. Closed by E14, INNER",
+            "Loop of 2 nodes: S15 (ID: 15), S16 (ID: 16). Closed by E16",
+            "Loop of 1 node: S18 (ID: 18). Closed by ALONE",
+        ])
+
     def test_two_workers_count_each_round_once(self):
         # Both sources of the feedback hyperedge can finish at the same time on different workers.
         nodes = [self.step(0, "a"), self.counter(1, "b"), self.agent(2, "c", "json.dump({}, open(out, 'w'))")]
