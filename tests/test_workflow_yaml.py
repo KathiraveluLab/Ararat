@@ -238,6 +238,28 @@ class TestWorkflowYAML(unittest.TestCase):
                 definition["nodes"] = nodes
                 self.assert_rejected(self.load(definition, "edges"), message)
 
+    def test_service_limits_are_validated(self):
+        seconds = "must be a number of seconds from 0.001 to 2592000 (30 days)"
+        attempts = "must be an integer from 1 to 1000"
+        service = {"platform": "local", "image": "service.py"}
+        for field, values, message in (
+            ("timeout_seconds", (0, -1, "5", True, [1], 2592001, float("inf"), float("nan"), 0.0001), seconds),
+            ("retry_delay_seconds", (0, -1, "5", False, 2592001), seconds),
+            ("max_attempts", (0, -1, 1.5, "3", True, 1001, 10 ** 30), attempts),
+        ):
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    data = workflow()
+                    data["nodes"][1].update(service, **{field: value})
+                    self.assert_rejected(self.load(data), f"Node at index 1 field '{field}' {message}")
+            with self.subTest(field=field, missing="image"):
+                data = workflow()
+                data["nodes"][1][field] = 2
+                self.assert_rejected(self.load(data), f"sets '{field}' but has no platform and image to run")
+        data = workflow()
+        data["nodes"][1].update(service, max_attempts=1, retry_delay_seconds=5)
+        self.assert_rejected(self.load(data), "sets 'retry_delay_seconds', but 'max_attempts: 1' allows no retry")
+
     def test_feedback_preserves_boolean_and_automatic_modes(self):
         for value, expected in ((None, "auto"), (True, "True"), (False, "False")):
             with self.subTest(value=value):

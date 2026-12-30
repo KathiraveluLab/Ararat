@@ -2,6 +2,7 @@ from std.collections import Dict, List
 from std.python import Python, PythonObject
 from src.core.hyperedge import Hyperedge
 from src.core.workflow_node import WorkflowNode
+from src.core.run_policy import RunPolicy
 from src.infra.json_exchange import json_type_names, max_json_bytes
 
 
@@ -140,6 +141,42 @@ def _read_json_fields(entry: PythonObject, context: String, builtins: PythonObje
     return String(Python.import_module("json").dumps(value, ensure_ascii=False))
 
 
+def _read_seconds(entry: PythonObject, field: String, context: String, builtins: PythonObject) raises -> Int:
+    """An optional duration as milliseconds, or 0 if it is not set."""
+    var value = entry.get(field)
+    if value is None:
+        return 0
+    if not builtins.isinstance(value, builtins.bool) and builtins.isinstance(
+        value, Python.tuple(builtins.int, builtins.float)
+    ):
+        # Mojo would call int.__ge__ directly, which leaves the comparison with a float undecided.
+        var compare = Python.import_module("operator")
+        if Bool(py=compare.ge(value, 0.001)) and Bool(py=compare.le(value, 2_592_000)):
+            return Int(py=builtins.round(value * 1000))
+    raise Error(
+        "[Parser Error] " + context + " field '" + field + "' must be a number of seconds from 0.001 to 2592000 (30 days)"
+    )
+
+
+def _read_run_policy(entry: PythonObject, context: String, builtins: PythonObject) raises -> RunPolicy:
+    var policy = RunPolicy()
+    policy.timeout_ms = _read_seconds(entry, "timeout_seconds", context, builtins)
+    policy.retry_delay_ms = _read_seconds(entry, "retry_delay_seconds", context, builtins)
+    var attempts = entry.get("max_attempts")
+    if attempts is not None:
+        if (
+            builtins.isinstance(attempts, builtins.bool)
+            or not builtins.isinstance(attempts, builtins.int)
+            or not Bool(attempts >= 1)
+            or not Bool(attempts <= 1000)
+        ):
+            raise Error("[Parser Error] " + context + " field 'max_attempts' must be an integer from 1 to 1000")
+        policy.max_attempts = Int(py=attempts)
+    if policy.max_attempts == 1 and policy.retry_delay_ms > 0:
+        raise Error("[Parser Error] " + context + " sets 'retry_delay_seconds', but 'max_attempts: 1' allows no retry")
+    return policy^
+
+
 def _check_edge_references(edges: List[Hyperedge], node_ids: List[Int]) raises:
     for i in range(len(edges)):
         var edge = edges[i].copy()
@@ -237,6 +274,10 @@ struct WorkflowParser:
                 raise Error("[Parser Error] " + context + " sets 'json_io' but has no platform and image to run")
             var json_input = _read_json_input(entry, context, builtins)
             var json_fields = _read_json_fields(entry, context, builtins)
+            var run_policy = _read_run_policy(entry, context, builtins)
+            for setting in Python.list("timeout_seconds", "max_attempts", "retry_delay_seconds"):
+                if entry.get(setting) is not None and (platform == "" or image == ""):
+                    raise Error("[Parser Error] " + context + " sets '" + String(setting) + "' but has no platform and image to run")
             if (json_input != "" or json_fields != "") and not Bool(json_io):
                 var setting = String("json_input") if json_input != "" else String("json_fields")
                 raise Error("[Parser Error] " + context + " sets '" + setting + "' without 'json_io: true'")
@@ -248,7 +289,9 @@ struct WorkflowParser:
 
             self._validate_image_name(image)
             print("   -> Node " + String(id) + ": " + name + " [" + platform + "] " + image)
-            nodes.append(WorkflowNode(id, name, platform, image, join_mode, Bool(replay), Bool(json_io), json_input, json_fields))
+            nodes.append(WorkflowNode(
+                id, name, platform, image, join_mode, Bool(replay), Bool(json_io), json_input, json_fields, run_policy,
+            ))
         return nodes^
 
     def _parse_edges(self, document: PythonObject, path: String, builtins: PythonObject) raises -> List[Hyperedge]:
