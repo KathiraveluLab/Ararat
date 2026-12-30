@@ -1,4 +1,5 @@
 from std.collections import Dict, List
+from src.core.reuse_policy import ReusePolicy
 from src.core.run_policy import RunPolicy
 
 struct WorkflowNode(Copyable, Movable):
@@ -12,6 +13,9 @@ struct WorkflowNode(Copyable, Movable):
     var json_input: String  # JSON text a json_io service reads until a producer has delivered, or "".
     var json_fields: String  # JSON object of field name -> type that the output must have, or "".
     var run_policy: RunPolicy
+    var arguments: String  # JSON list of the arguments the service is started with, or "".
+    var parameters: String  # JSON object of the workflow parameters this node uses, or "".
+    var reuse: ReusePolicy
     var contextual_variables: Dict[String, Float64]
     
     def __init__(
@@ -26,6 +30,9 @@ struct WorkflowNode(Copyable, Movable):
         json_input: String = "",
         json_fields: String = "",
         run_policy: RunPolicy = RunPolicy(),
+        arguments: String = "",
+        parameters: String = "",
+        reuse: ReusePolicy = ReusePolicy(),
     ):
         self.id = id
         self.name = name
@@ -37,6 +44,9 @@ struct WorkflowNode(Copyable, Movable):
         self.json_input = json_input
         self.json_fields = json_fields
         self.run_policy = run_policy.copy()
+        self.arguments = arguments
+        self.parameters = parameters
+        self.reuse = reuse.copy()
         self.contextual_variables = Dict[String, Float64]()
         
     def __copyinit__(out self, other: Self):
@@ -50,6 +60,9 @@ struct WorkflowNode(Copyable, Movable):
         self.json_input = other.json_input
         self.json_fields = other.json_fields
         self.run_policy = other.run_policy.copy()
+        self.arguments = other.arguments
+        self.parameters = other.parameters
+        self.reuse = other.reuse.copy()
         self.contextual_variables = other.contextual_variables.copy()
 
     def __moveinit__(out self, owned other: Self):
@@ -63,12 +76,15 @@ struct WorkflowNode(Copyable, Movable):
         self.json_input = other.json_input^
         self.json_fields = other.json_fields^
         self.run_policy = other.run_policy^
+        self.arguments = other.arguments^
+        self.parameters = other.parameters^
+        self.reuse = other.reuse^
         self.contextual_variables = other.contextual_variables^
 
     def copy(self) -> Self:
         var res = WorkflowNode(
             self.id, self.name, self.platform, self.image, self.join_mode, self.retry_on_worker_loss,
-            self.json_io, self.json_input, self.json_fields, self.run_policy,
+            self.json_io, self.json_input, self.json_fields, self.run_policy, self.arguments, self.parameters, self.reuse,
         )
         res.contextual_variables = self.contextual_variables.copy()
         return res^

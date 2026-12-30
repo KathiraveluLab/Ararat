@@ -3,8 +3,10 @@ from std.python import Python, PythonObject
 from src.core.hyperedge import Hyperedge
 from src.core.loop_goal import goal_problem
 from src.core.workflow_node import WorkflowNode
+from src.core.reuse_policy import ReusePolicy
 from src.core.run_policy import RunPolicy
 from src.infra.json_exchange import json_type_names, max_json_bytes
+from src.infra.parameters import Parameters
 
 
 def _read_yaml(path: String) raises -> PythonObject:
@@ -131,9 +133,8 @@ def _read_max_rounds(entry: PythonObject, context: String, builtins: PythonObjec
     return _read_id(value, context + " field 'max_rounds'", builtins)
 
 
-def _read_json_input(entry: PythonObject, context: String, builtins: PythonObject) raises -> String:
+def _read_json_input(value: PythonObject, context: String, builtins: PythonObject) raises -> String:
     """The optional starting input of a json_io node as JSON text, or an empty string."""
-    var value = entry.get("json_input")
     if value is None:
         return ""
     if not builtins.isinstance(value, builtins.dict):
@@ -163,6 +164,49 @@ def _read_json_fields(entry: PythonObject, context: String, builtins: PythonObje
         if kind not in json_type_names():
             raise Error("[Parser Error] " + context + " JSON field '" + String(name) + "' has unknown type '" + kind + "'")
     return String(Python.import_module("json").dumps(value, ensure_ascii=False))
+
+
+def _read_arguments(
+    entry: PythonObject, context: String, parameters: Parameters, names: PythonObject, builtins: PythonObject
+) raises -> String:
+    """The optional arguments of a service as a JSON list of strings, or an empty string."""
+    var value = entry.get("arguments")
+    if value is None:
+        return ""
+    if not builtins.isinstance(value, builtins.list) or len(value) == 0:
+        raise Error("[Parser Error] " + context + " field 'arguments' must be a non-empty list")
+    var arguments = builtins.list()
+    var simple = Python.tuple(builtins.str, builtins.int, builtins.float)
+    for i in range(len(value)):
+        if not builtins.isinstance(value[i], simple):
+            raise Error("[Parser Error] " + context + " field 'arguments' may only hold strings, numbers and booleans")
+        var text = parameters.as_text(parameters.fill_in(value[i], context + " field 'arguments'", names))
+        if text.startswith("--json-in") or text.startswith("--json-out"):
+            raise Error("[Parser Error] " + context + " field 'arguments' cannot set '" + text + "', which Ararat adds itself for 'json_io: true'")
+        arguments.append(text)
+    return String(Python.import_module("json").dumps(arguments, ensure_ascii=False))
+
+
+def _read_reuse(entry: PythonObject, context: String, json_io: Bool, builtins: PythonObject) raises -> ReusePolicy:
+    """`reuse: true`, or `reuse: {files: [...]}` with the files that the service reads besides its input."""
+    var value = entry.get("reuse")
+    if value is None:
+        return ReusePolicy()
+    var policy = ReusePolicy(True)
+    if builtins.isinstance(value, builtins.bool):
+        policy.enabled = Bool(value)
+    elif builtins.isinstance(value, builtins.dict) and builtins.list(value) == Python.list("files"):
+        var files = value["files"]
+        if not builtins.isinstance(files, builtins.list) or len(files) == 0:
+            raise Error("[Parser Error] " + context + " field 'reuse' key 'files' must be a non-empty list of paths")
+        for i in range(len(files)):
+            _ = _read_text(files[i], context + " field 'reuse' key 'files'", builtins)
+        policy.files = String(Python.import_module("json").dumps(files, ensure_ascii=False))
+    else:
+        raise Error("[Parser Error] " + context + " field 'reuse' must be true, false or {files: [...]}")
+    if policy.enabled and not json_io:
+        raise Error("[Parser Error] " + context + " sets 'reuse' without 'json_io: true', so it has no result that could be reused")
+    return policy^
 
 
 def _read_seconds(entry: PythonObject, field: String, context: String, builtins: PythonObject) raises -> Int:
@@ -275,8 +319,13 @@ def _report_data_flow(nodes: List[WorkflowNode], edges: List[Hyperedge]):
 struct WorkflowParser:
     """Loads and validates YAML workflow definitions."""
 
+    var settings: Dict[String, String]  # Values that replace those of the file's parameters.
+
     def __init__(out self):
-        pass
+        self.settings = Dict[String, String]()
+
+    def __init__(out self, settings: Dict[String, String]):
+        self.settings = settings.copy()
 
     def _validate_image_name(self, image: String) raises:
         """
@@ -303,6 +352,7 @@ struct WorkflowParser:
         var nodes = List[WorkflowNode]()
         var seen_ids = List[Int]()
         var defaults = _read_service_defaults(document, builtins)
+        var parameters = Parameters(document, self.settings)
         for i in range(len(entries)):
             var entry = entries[i]
             var context = "Node at index " + String(i)
@@ -319,10 +369,16 @@ struct WorkflowParser:
                 raise Error("[Parser Error] " + context + " field 'json_io' must be true or false")
             if Bool(json_io) and (platform == "" or image == ""):
                 raise Error("[Parser Error] " + context + " sets 'json_io' but has no platform and image to run")
-            var json_input = _read_json_input(entry, context, builtins)
+            var names = builtins.set()
+            var starting_input = entry.get("json_input")
+            if len(parameters.values) > 0:  # Otherwise `${` is ordinary text, as it always was.
+                starting_input = parameters.fill_in(starting_input, context + " field 'json_input'", names)
+            var json_input = _read_json_input(starting_input, context, builtins)
+            var arguments = _read_arguments(entry, context, parameters, names, builtins)
+            var reuse = _read_reuse(entry, context, Bool(json_io), builtins)
             var json_fields = _read_json_fields(entry, context, builtins)
             var run_policy = _read_run_policy(entry, context, builtins, defaults)
-            for setting in Python.list("timeout_seconds", "max_attempts", "retry_delay_seconds"):
+            for setting in Python.list("timeout_seconds", "max_attempts", "retry_delay_seconds", "arguments"):
                 if entry.get(setting) is not None and (platform == "" or image == ""):
                     raise Error("[Parser Error] " + context + " sets '" + String(setting) + "' but has no platform and image to run")
             if (json_input != "" or json_fields != "") and not Bool(json_io):
@@ -338,7 +394,9 @@ struct WorkflowParser:
             print("   -> Node " + String(id) + ": " + name + " [" + platform + "] " + image)
             nodes.append(WorkflowNode(
                 id, name, platform, image, join_mode, Bool(replay), Bool(json_io), json_input, json_fields, run_policy,
+                arguments, parameters.describe(names), reuse,
             ))
+        parameters.check_used()
         return nodes^
 
     def _parse_edges(self, document: PythonObject, path: String, builtins: PythonObject) raises -> List[Hyperedge]:
