@@ -75,6 +75,7 @@ With `json_io: true`, a hyperedge carries the JSON output of its sources to its 
 
 ### FAIR Provenance and Control-Plane Security
 - **Immutable Neo4j Provenance & RO-Crate Export**: `Neo4jOrchestrator` records `(:ServiceNode)-[:EXECUTED]->(:ExecutionRecord)` lineage with UTC timestamps, worker IDs, active policies, and output SHA-256 digests across cyclic loops and hot-swaps. `GET /provenance` and [scripts/export_rocrate.py](scripts/export_rocrate.py) export RO-Crate 1.1 JSON-LD: runs follow the Provenance Run Crate 0.5 profile (W3C PROV), and offline exports from YAML, which hold no run, are Workflow RO-Crate 1.0, alongside FAIR4RS descriptors ([CITATION.cff](CITATION.cff), [codemeta.json](codemeta.json)).
+- **Reproducible Run Bundles**: [scripts/run_bundle.py](scripts/run_bundle.py) packs a recorded run with its workflow, services, and JSON outputs into one RO-Crate archive, checks that nothing in it was changed, and compares two runs to find the first result that differs. See [Sharing and comparing runs](docs/USER-GUIDE.md#sharing-and-comparing-runs).
 - **Hardened Control & Data Planes**: Mutating Northbound routes (`POST /hotswap`, `POST /policy`) enforce optional constant-time Bearer token authentication (`ARARAT_API_TOKEN` via `hmac.compare_digest`), complemented by YAML shell-metacharacter rejection, parameterized Cypher transactions, and `shell=False` container launches.
 
 ### Reproducible Live Benchmarks
@@ -107,6 +108,7 @@ Ararat/
 │   ├── trace_data.py                  # Traces a node's JSON output back through the executions it came from
 │   ├── agent_io.py                    # JSON input and output shared by the bundled agents
 │   ├── export_rocrate.py              # Offline / live FAIR Workflow Run RO-Crate JSON-LD exporter
+│   ├── run_bundle.py                  # Pack, verify, and compare recorded runs
 │   ├── mininet_topo.py                # Mininet 12-node network emulation (100 Mbps, 10 ms tc)
 │   ├── evaluation_metrics.csv         # Empirical benchmark metrics exported for plotting
 │   ├── generate_plots.py              # Core 4-panel evaluation figure generator

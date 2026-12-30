@@ -462,3 +462,58 @@ sha256sum output.txt
 The node itself keeps only the first 256 characters, in `last_output`. Records written by earlier versions hold the digest of that shortened text, so for longer outputs it does not match the full output.
 
 Each run of `main.mojo` on Neo4j uses its own worker ID, such as `cli-worker-3f9a1c07`, and prints it when it claims a node. The records therefore show which run lost a node and which one took over.
+
+### Sharing and comparing runs
+
+`GET /provenance` describes a run, but the files it names stay on your machine. `scripts/run_bundle.py` packs a run on Neo4j into one archive that others can check, run again, and compare with their own.
+
+```bash
+export NEO4J_PASSWORD=your-password
+pixi run mojo main.mojo workflows/multisource_fusion.yaml --backend neo4j --iterations 6
+pixi run python scripts/run_bundle.py pack workflows/multisource_fusion.yaml --output run.zip
+```
+
+Pack a run before you start the next one, because loading a workflow removes the records of the last. The bundle holds:
+
+| Path | |
+| --- | --- |
+| `ro-crate-metadata.json` | Every execution with its result, the results it read, its worker, and the size and SHA-256 of all other files. It follows the Provenance Run Crate 0.5 profile. |
+| the workflow file | Under the path it has in your checkout. |
+| the services | The script of every `platform: local` node and the modules it imports, if they are below the directory you run the command in. Add data they read with `--include`. |
+| `outputs/node-<id>-result-<n>.json` | The latest JSON output of each `json_io` node. Neo4j does not keep older ones, so for earlier rounds of a loop the crate has only the digest. |
+
+Containers are named but not packed. Use an image digest instead of a tag in the workflow if others should get the same one. The scripts are read when you pack, so do not change them between the run and that. Look through a bundle before you publish it: it holds the inputs, scripts and outputs as they are.
+
+`verify` finds files that were changed, removed or added, and exits with 1 if there are any. Someone who edits the metadata as well can hide a change, so publish the SHA-256 that `pack` prints along with the bundle.
+
+```bash
+pixi run python scripts/run_bundle.py verify run.zip
+```
+
+`compare` matches the results of two runs by node and round, and says where they start to differ. Here one input of a sensor was changed:
+
+```
+$ pixi run python scripts/run_bundle.py compare run.zip other.zip
+A: run.zip
+B: other.zip
+
+Workflow file: different
+3 result(s) are the same in both runs.
+
+First difference: Primary Radar Sensor (node 1, result 1)
+   The workflow files set json_input of this node differently.
+   deviation_sigma: 3.746 -> 5.109
+   anomaly_score: 0.7131 -> 0.8179
+
+2 result(s) differ after reading one that already differed: Hazard Fusion Engine (node 4, result 1), Alert Broadcaster (node 5, result 1)
+```
+
+The explanation is one of these:
+
+- **Different settings, or different versions of a script.** The two runs did not run the same thing.
+- **It read from other services.** The runs were scheduled differently, which can happen with `join_mode: ANY`.
+- **The service gives varying results.** Everything Ararat knows of was the same. Look for a missing random seed, the current time, or another version of a library.
+
+It compares the JSON output of `json_io` nodes, and what other nodes print. Failed attempts do not count, so a node that was replayed after a lost worker still matches. The exit code is 0 if all results are the same, 1 if not, and 2 if a bundle cannot be read. `--format json` prints the report for a program. Instead of a bundle you can also give a file saved from `GET /provenance`, which has no values to show.
+
+To run a bundle again, unpack it into a checkout of Ararat and start its workflow file as usual.
