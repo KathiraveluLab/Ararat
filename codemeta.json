@@ -4,6 +4,9 @@
   "name": "Ararat",
   "description": "Graph-native Software-Defined Workflow orchestration control plane for adaptive Directed Hypergraph scientific workflows across the compute continuum, backed by Neo4j and Mojo.",
   "codeRepository": "https://github.com/kathiravelulab/ararat",
+  "license": "https://spdx.org/licenses/Apache-2.0",
+  "version": "0.0.2",
+  "datePublished": "2026-12-14",
   "programmingLanguage": [
     "Mojo",
     "Python"
