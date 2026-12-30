@@ -64,6 +64,9 @@ Supports both **Synchronous (Blocking)** hyperedges (`CONFIRMED` ACK semantics) 
 ### Data Passing Between Services
 With `json_io: true`, a hyperedge carries the JSON output of its sources to its destinations, on both backends and on every platform. Feedback edges bring the previous round's output, so loops such as [workflows/neuromodulation_closed_loop.yaml](workflows/neuromodulation_closed_loop.yaml) compute on real data. Outputs can be checked against declared fields, survive `--resume` and lost workers, and can be traced back to their origin with [scripts/trace_data.py](scripts/trace_data.py). See [Passing data between services](docs/USER-GUIDE.md#passing-data-between-services).
 
+### Reusing Results and Sweeping Parameters
+A node with `reuse: true` takes its earlier result while its code, arguments, files and input are the same, so after a change only the affected services run again. `--explain` says in advance which ones and why. `--sweep threshold=0.1,0.2,0.3` runs every combination of parameter values and prints one table. Reused results keep their provenance: the record and the RO-Crate name the execution that computed them. See [Reusing results](docs/USER-GUIDE.md#reusing-results-that-are-still-valid) and [Comparing settings with a sweep](docs/USER-GUIDE.md#comparing-settings-with-a-sweep).
+
 ### Container-First Execution
 `ServiceLauncher` ([src/infra/launcher.mojo](src/infra/launcher.mojo)) orchestrates:
 - **Docker** containers (`docker run --rm ...`)
@@ -90,8 +93,8 @@ With `json_io: true`, a hyperedge carries the JSON output of its sources to its 
 Ararat/
 ├── src/
 │   ├── core/           # DHG & Network Primitives (WorkflowNode, Hyperedge, Node, Link, Service)
-│   ├── controller/     # Neo4jOrchestrator & in-memory AraratOrchestrator
-│   ├── infra/          # ServiceLauncher, JSON exchange & YAML WorkflowParser
+│   ├── controller/     # Neo4jOrchestrator & in-memory AraratOrchestrator, runner, plans & sweeps
+│   ├── infra/          # ServiceLauncher, JSON exchange, saved results & YAML WorkflowParser
 │   ├── sim/            # Topology, QoE, and cost evaluation engines
 │   └── optimization/   # FineGrainedHeuristic, CoarseGrainedHeuristic, BandwidthAllocator
 ├── scripts/
@@ -192,6 +195,12 @@ pixi run mojo main.mojo workflows/neuromodulation.yaml --iterations 5 --backend 
 
 # Stop at the first failed node instead of running the nodes that do not depend on it
 pixi run mojo main.mojo workflows/neuromodulation.yaml --iterations 5 --backend neo4j --stop-on-failure
+
+# Say which services would run, and why
+pixi run mojo main.mojo workflows/cloud_threshold_sweep.yaml --explain
+
+# Compare parameter values. Services that a value does not affect run only once
+pixi run mojo main.mojo workflows/cloud_threshold_sweep.yaml --iterations 1 --sweep min_cloud_blue=0.12,0.2,0.3
 ```
 
 For YAML schema details and Mojo API examples, see [docs/USER-GUIDE.md](docs/USER-GUIDE.md).

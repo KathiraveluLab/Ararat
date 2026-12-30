@@ -93,6 +93,7 @@ Ararat workflows are authored declaratively as **YAML 1.2** files stored under `
 | `workflows/neuromodulation_closed_loop.yaml` | The same loop without Docker, in which each service computes on the output of the one before it (`json_io: true`) |
 | `workflows/dynamic_update.yaml` | Hot-swap update converting the neural recording edge to asynchronous (`is_blocking: 0`) |
 | `workflows/carbon_aware_eo.yaml` | 6-node Fork-Join, Async, and Cyclic Earth-Observation workflow declaring `placement_policy: CARBON_AWARE` |
+| `workflows/cloud_threshold_sweep.yaml` | Fork-join Earth-Observation study with two `parameters`, in which every node reuses results that are still valid |
 | `workflows/multisource_fusion.yaml` | 6-node general many-to-many DHG (`sources: [0, 1]` and `[2, 3]` -> `[4, 5]`) with `join_mode: ANY` cohort failover |
 
 ### Node Definitions in `neuromodulation.yaml`
@@ -177,6 +178,27 @@ To pass data between your own services, see [Passing data between services](USER
 
 ---
 
+## Trying Out Settings
+
+`cloud_threshold_sweep.yaml` asks how two thresholds change the vegetation index of a satellite tile. Run every combination of a few values:
+
+```bash
+pixi run mojo main.mojo workflows/cloud_threshold_sweep.yaml --iterations 1 \
+    --sweep min_cloud_blue=0.12,0.2,0.3 --sweep healthy_ndvi=0.4,0.6
+```
+
+The table at the end has one row for each combination. Its `reused` column shows that most services did not have to run again: the tile and its NDVI do not depend on the thresholds, and the values 0.12 and 0.2 lead to the same cloud mask.
+
+Now change something, for example `MIN_CLOUD_WHITENESS` in `scripts/eo_agents/cloud_mask.py`, and ask what that affects before you run it:
+
+```bash
+pixi run mojo main.mojo workflows/cloud_threshold_sweep.yaml --explain
+```
+
+[Reusing results that are still valid](USER-GUIDE.md#reusing-results-that-are-still-valid) says what Ararat compares, and for which services you should not use `reuse`.
+
+---
+
 ## Running the Full Use-Case Suite (`run_use_cases.mojo`)
 
 ```bash
@@ -185,7 +207,7 @@ pixi run mojo run_use_cases.mojo
 
 `run_use_cases.mojo` executes five integrated demonstrations in sequence:
 1. **Programmatic Simulation (`run_neuromodulation_sim`)**: 20 closed-loop iterations defined directly with `WorkflowNode` and `Hyperedge` primitives.
-2. **YAML-Driven Simulation (`run_yaml_driven_sim`)**: Loads `workflows/neuromodulation.yaml` via `WorkflowParser` and runs via `main.run_workflow`.
+2. **YAML-Driven Simulation (`run_yaml_driven_sim`)**: Loads `workflows/neuromodulation.yaml` via `WorkflowParser` and runs via `run_workflow` in `src/controller/runner.mojo`.
 3. **Dynamic Hot-Swap (`run_hot_swap_sim`)**: Runs phase 1 synchronously, loads `workflows/dynamic_update.yaml`, calls `update_topology()`, and runs phase 2 with asynchronous thin-edge signaling (`THIN_EDGE_RECORDING`).
 4. **Neo4j-Native Simulation (`run_neo4j_sim`)**: Connects to Neo4j, loads the 12-node European Core topology, runs `FineGrainedHeuristic` + `BandwidthAllocator`, checks dicycles (`*1..20`), executes atomic task claims, hot-swaps edges atomically, and triggers downstream fault pruning.
 5. **Performance and QoE Evaluation (`run_evaluation_sim`)**: Evaluates 50-trial QoE stability, measured 30 kHz LFP filtration (`>99%`), and `w_b/w_c` cost sensitivity.
