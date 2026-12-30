@@ -256,6 +256,7 @@ A round is over when all sources of the feedback hyperedge have completed. Arara
 | --- | --- |
 | `field` | The output field to check. The node must declare it in `json_fields`, so that every output has it. |
 | `at_least`, `at_most` | Limits for a number. Give both for a range. |
+| `settles_within` | The largest change of a number since the round before. The loop ends once the field has settled, whatever its value is. Can be combined with `at_least` and `at_most`. |
 | `equals` | The value to wait for: a number, a string or a boolean. |
 | `node` | Which source to check. Needed only if the hyperedge has several. |
 

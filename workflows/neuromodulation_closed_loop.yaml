@@ -50,3 +50,6 @@ edges:
     source: 3
     destinations: [0]
     is_blocking: 1
+    # The recording is noisy, so the frequency never stands still. Less than 0.5 Hz of change is settled.
+    until: {field: delivered_frequency_hz, settles_within: 0.5}
+    max_rounds: 20

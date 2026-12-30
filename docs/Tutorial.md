@@ -146,13 +146,15 @@ With `--backend memory`, each iteration runs every node at most once, following 
 In `neuromodulation.yaml` the hyperedges only decide the order of the services. In `neuromodulation_closed_loop.yaml` every node also sets `json_io: true`, so each service computes on what the one before it wrote:
 
 ```bash
-pixi run mojo main.mojo workflows/neuromodulation_closed_loop.yaml --iterations 4 --backend memory
+pixi run mojo main.mojo workflows/neuromodulation_closed_loop.yaml --iterations 20 --backend memory
 ```
 
 1. The plant model starts with the stimulation in its `json_input` and writes a 30 kHz recording.
 2. The feature extractor reads the recording and writes its gamma-band power.
 3. The optimizer reads that power and picks a new frequency and amplitude.
 4. The stimulator writes the pulses it delivers, and the plant model reads them in the next iteration.
+
+The feedback hyperedge sets `until: {field: delivered_frequency_hz, settles_within: 0.5}`, so the loop ends when two rounds in a row stimulate at almost the same frequency. That takes a handful of rounds, and the summary says how many.
 
 The log says what each node reads:
 
