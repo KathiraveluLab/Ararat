@@ -582,7 +582,7 @@ To run a bundle again, unpack it into a checkout of Ararat and start its workflo
 
 ### Comparing two versions of Ararat
 
-The benchmark suites in `scripts/run_*.py` measure Neo4j with their own copies of the Cypher queries. They describe the version they were written for, and do not notice when the orchestrator gets slower or faster. `scripts/compare_versions.py` measures the orchestrators themselves:
+Most benchmark suites in `scripts/run_*.py` claim and complete tasks with their own copies of the Cypher queries. These follow the version they were written for, and do not notice when the orchestrator gets slower or faster. `scripts/compare_versions.py` measures the orchestrators themselves:
 
 ```bash
 export NEO4J_PASSWORD=your-password NEO4J_URI=bolt://localhost:7687

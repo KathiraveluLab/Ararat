@@ -2,8 +2,8 @@
 """
 Compares two versions of Ararat on this machine: `compare_versions.py 0.0.2 HEAD`.
 
-The benchmark suites in this directory contain copies of the Cypher queries, so they cannot show what a change of the
-orchestrator costs. This script compiles version_probe.mojo against the sources of both versions and times the
+Most benchmark suites in this directory claim tasks with their own copy of the query, so they cannot show what a change
+of the orchestrator costs. This script compiles version_probe.mojo against the sources of both versions and times the
 orchestrators themselves, in turns, on the same Neo4j. It also checks that the placement results, which do not depend
 on the machine, are the same in both versions and in the published result files.
 
