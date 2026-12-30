@@ -241,21 +241,23 @@ def goal_problem(goal):
     if not isinstance(goal, dict):
         return "'until' must be a mapping such as {field: error, at_most: 0.01}"
     for key in goal:
-        if key not in ("node", "field", "at_least", "at_most", "equals"):
+        if key not in ("node", "field", "at_least", "at_most", "equals", "settles_within"):
             return f"'until' has an unknown key '{key}'"
     if not isinstance(goal.get("field"), str) or not goal["field"]:
         return "'until' must name the output field to check in 'field'"
     if "node" in goal and type(goal["node"]) is not int:
         return "'until' must give 'node' as an integer node ID"
-    if ("at_least" in goal or "at_most" in goal) == ("equals" in goal):
-        return "'until' needs either 'equals' or at least one of 'at_least' and 'at_most'"
+    if bool(goal.keys() & {"at_least", "at_most", "settles_within"}) == ("equals" in goal):
+        return "'until' needs either 'equals' or at least one of 'at_least', 'at_most' and 'settles_within'"
     if "equals" in goal:
         return None if _json_kind(goal["equals"]) else "'until' must give 'equals' as a number, string or boolean"
-    for key in ("at_least", "at_most"):
+    for key in ("at_least", "at_most", "settles_within"):
         if key in goal and _json_kind(goal[key]) != "number":
             return f"'until' must give '{key}' as a number"
     if "at_least" in goal and "at_most" in goal and goal["at_least"] > goal["at_most"]:
         return "'until' can never be met: 'at_least' is above 'at_most'"
+    if goal.get("settles_within", 0) < 0:
+        return "'until' can never be met: 'settles_within' is below 0"
     return None
 
 
@@ -525,7 +527,7 @@ def apply_hotswap_neo4j(driver, edges):
                 "CREATE (:Hyperedge {id: $id, label: $label, status: $status, "
                 "is_blocking: $is_blocking, is_feedback: $is_feedback, "
                 "is_feedback_override: $is_feedback_override, ack_status: 'NONE', until: $until, "
-                "max_rounds: $max_rounds, rounds: $rounds, loop_ended: $loop_ended})",
+                "max_rounds: $max_rounds, rounds: $rounds, loop_ended: $loop_ended, last_value: ''})",
                 id=int(edge["id"]),
                 label=str(edge["label"]),
                 status=init_status,

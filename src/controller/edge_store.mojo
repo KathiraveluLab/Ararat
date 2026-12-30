@@ -27,7 +27,8 @@ def replace_edges(tx: PythonObject, edges: List[Hyperedge], feedback_ids: List[I
     """
     Replace all hyperedges in the caller's transaction. Forward hyperedges start IDLE. Feedback
     hyperedges start ACTIVE, so that a loop can begin. A loop that keeps the ID of its feedback
-    hyperedge keeps its round count, so a hot-swap does not give it more rounds than it may have.
+    hyperedge keeps its round count, so a hot-swap does not give it more rounds than it may have. The value
+    of its last round is not kept, because the new goal may check another field.
     """
     var builtins = Python.import_module("builtins")
     var progress = Python.dict()
@@ -74,7 +75,7 @@ def replace_edges(tx: PythonObject, edges: List[Hyperedge], feedback_ids: List[I
         "CREATE (:Hyperedge {id: edge.id, label: edge.label, status: edge.status, "
         "is_blocking: edge.is_blocking, is_feedback: edge.is_feedback, "
         "is_feedback_override: edge.override, ack_status: 'NONE', until: edge.until, "
-        "max_rounds: edge.max_rounds, rounds: edge.rounds, loop_ended: edge.ended})",
+        "max_rounds: edge.max_rounds, rounds: edge.rounds, loop_ended: edge.ended, last_value: ''})",
         parameters,
     ).consume()
     tx.run(
@@ -105,7 +106,7 @@ def finish_round(tx: PythonObject, edge: PythonObject, node_id: Int, json_output
     `node_id` is the source that completed just now and whose output is not stored yet.
     """
     var until = String(edge["until"])
-    var progress = LoopProgress(Int(py=edge["rounds"]))
+    var progress = LoopProgress(Int(py=edge["rounds"]), "", String(edge["last_value"]))
     var output = String("")
     if until != "":
         var goal = Python.import_module("json").loads(until)
@@ -121,7 +122,11 @@ def finish_round(tx: PythonObject, edge: PythonObject, node_id: Int, json_output
     parameters["id"] = edge["eid"]
     parameters["rounds"] = progress.rounds
     parameters["ended"] = progress.ended
-    tx.run("MATCH (e:Hyperedge {id: $id}) SET e.rounds = $rounds, e.loop_ended = $ended", parameters).consume()
+    parameters["last_value"] = progress.last_value
+    tx.run(
+        "MATCH (e:Hyperedge {id: $id}) SET e.rounds = $rounds, e.loop_ended = $ended, e.last_value = $last_value",
+        parameters,
+    ).consume()
     return progress^
 
 
@@ -132,7 +137,7 @@ def reopen_ended_loops(tx: PythonObject) raises:
     """
     tx.run(
         "MATCH (:ServiceNode {status: 'PENDING'})-[:OUTFLOW]->(e:Hyperedge) "
-        "WHERE coalesce(e.loop_ended, '') <> '' SET e.rounds = 0, e.loop_ended = ''"
+        "WHERE coalesce(e.loop_ended, '') <> '' SET e.rounds = 0, e.loop_ended = '', e.last_value = ''"
     ).consume()
 
 

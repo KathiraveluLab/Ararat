@@ -72,6 +72,8 @@ class TestGoalRules(LoopGoalTest):
             {"until": {"node": 1, "field": "error", "at_most": 1}},
             {"max_rounds": 1},
             {"until": None, "max_rounds": None},
+            {"until": {"field": "error", "settles_within": 0}},
+            {"until": {"field": "error", "at_most": 1, "settles_within": 0.1}},
         )
         rejected = (
             ({"until": "error < 1"}, "'until' must be a mapping"),
@@ -87,6 +89,10 @@ class TestGoalRules(LoopGoalTest):
             ({"until": {"field": "state", "at_most": 1}}, "compares 'state' with a number, but its type is string"),
             ({"until": {"field": "eror", "at_most": 1}}, "node 1 does not declare in 'json_fields'"),
             ({"until": {"node": 0, "field": "error", "at_most": 1}}, "checks node 0, which is not a source"),
+            ({"until": {"field": "error", "settles_within": -0.1}}, "'settles_within' is below 0"),
+            ({"until": {"field": "error", "settles_within": "0.1"}}, "must give 'settles_within' as a number"),
+            ({"until": {"field": "error", "equals": 1, "settles_within": 1}}, "needs either 'equals' or at least one of"),
+            ({"until": {"field": "state", "settles_within": 1}}, "compares 'state' with a number, but its type is string"),
             ({"max_rounds": 0}, "'max_rounds'"),
             ({"max_rounds": True}, "'max_rounds'"),
             ({"max_rounds": 2.0}, "'max_rounds'"),
@@ -138,6 +144,16 @@ class TestGoalRules(LoopGoalTest):
                     "Loop L: 1 round(s), not done yet",
                     "Loop L: 2 round(s), reached its goal with x = 1",
                 ])
+        settled = json.dumps({"field": "x", "at_most": 9, "settles_within": 0.5})
+        self.assertEqual(self.probe("rounds", settled, 9, '{"x": 10}', '{"x": 10.25}', '{"x": 8}', '{"x": 8.5}'), [
+            "Loop L: 1 round(s), not done yet",  # There is nothing to compare the first round with.
+            "Loop L: 2 round(s), not done yet",  # Settled, but above the limit.
+            "Loop L: 3 round(s), not done yet",
+            "Loop L: 4 round(s), reached its goal with x = 8.5, which changed by 0.5",
+        ])
+        infinite = json.dumps({"field": "x", "settles_within": 1})
+        self.assertIn("without reaching its goal", self.probe(
+            "rounds", infinite, 2, '{"x": Infinity}', '{"x": Infinity}')[1])
         flag = json.dumps({"field": "x", "equals": True})
         self.assertEqual(self.probe("rounds", flag, 2, '{"x": false}', '{"x": false}'), [
             "Loop L: 1 round(s), not done yet",
@@ -178,6 +194,14 @@ class TestMemoryBackendGoals(LoopGoalTest):
         self.assertEqual(code, 0, output)
         self.assertIn("WORKFLOW NOT FINISHED", output)
         self.assertIn("-> Loop AA: 2 round(s), not done yet", output)
+
+    def test_a_loop_ends_once_its_value_settles(self):
+        halve = "json.dump({'x': (data or {'x': 16})['x'] / 2}, open(out, 'w'))"
+        nodes = [self.agent(0, "a", halve, json_fields={"x": "number"})]
+        edges = [edge(1, "AA", [0], [0], until={"field": "x", "settles_within": 1})]
+        code, output = self.run_workflow(nodes, edges, "--iterations", 50)
+        self.assertEqual(code, 0, output)
+        self.assertIn("-> Loop AA: 4 round(s), reached its goal with x = 1.0, which changed by 1", output)
 
     def test_a_failed_round_does_not_count(self):
         nodes = [self.agent(0, "a", "sys.exit(1)"), self.counter(1, "b")]
@@ -235,6 +259,21 @@ class TestNeo4jBackendGoals(LoopGoalTest):
         self.assertEqual({row["s"] for row in self.query("MATCH (n:ServiceNode) RETURN n.status AS s")}, {"COMPLETED"})
         run = next(e for e in get_provenance_neo4j(self.driver)["@graph"] if e["@id"] == "#run")
         self.assertEqual(run["actionStatus"], "http://schema.org/CompletedActionStatus")
+
+    def test_the_last_value_survives_a_resume_and_a_new_round_of_the_outer_loop(self):
+        halve = "json.dump({'x': (data or {'x': 16})['x'] / 2}, open(out, 'w'))"
+        nodes = [self.step(0, "a"), self.agent(1, "b", halve, json_fields={"x": "number"}), self.step(2, "c")]
+        edges = [edge(1, "AB", [0], [1]), edge(2, "BC", [1], [2]),
+                 edge(3, "INNER", [1], [1], until={"field": "x", "settles_within": 1}),
+                 edge(4, "OUTER", [2], [0], max_rounds=2)]
+        self.run_neo4j(nodes, edges, iterations=3)
+        self.assertEqual(self.order(), "abb")
+        self.assertEqual(self.loops()["INNER"], {"rounds": 2, "ended": None})
+        code, output = self.run_mojo("main.mojo", "--resume", "--iterations", 100)
+        self.assertEqual(code, 0, output)
+        # The second outer round needs two inner ones, because the first of them has no value to compare with.
+        self.assertEqual(self.order(), "abbbbcabbc")
+        self.assertIn("Loop INNER: 2 round(s), reached its goal with x = 0.25, which changed by 0.25", output)
 
     def test_a_loop_inside_a_loop_starts_counting_again(self):
         nodes = [self.step(i, name) for i, name in enumerate("abcde")]

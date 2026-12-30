@@ -874,7 +874,7 @@ struct Neo4jOrchestrator:
             "RETURN edge.id AS eid, edge.label AS label, edge.is_blocking AS is_blocking, "
             "       edge.is_feedback AS is_feedback, edge.ack_status AS ack_status, "
             "       coalesce(edge.until, '') AS until, coalesce(edge.max_rounds, 0) AS max_rounds, "
-            "       coalesce(edge.rounds, 0) AS rounds, $node_id AS source"
+            "       coalesce(edge.rounds, 0) AS rounds, coalesce(edge.last_value, '') AS last_value, $node_id AS source"
         )
         var parameters = Python.dict()
         parameters["node_id"] = node_id
