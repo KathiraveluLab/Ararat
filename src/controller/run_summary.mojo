@@ -11,9 +11,11 @@ struct NodeState(Copyable, Movable):
     var status: String  # PENDING, RUNNING, COMPLETED, FAILED or BLOCKED
     var runs: Int  # How often the node has completed.
     var ready: Bool  # It can start now, whatever failed before it.
+    var reused: Int  # How often it completed with a saved result, without starting its service.
 
     def __init__(
-        out self, id: Int, name: String, join_mode: String, status: String, runs: Int = 0, ready: Bool = False
+        out self, id: Int, name: String, join_mode: String, status: String, runs: Int = 0, ready: Bool = False,
+        reused: Int = 0,
     ):
         self.id = id
         self.name = name
@@ -21,6 +23,7 @@ struct NodeState(Copyable, Movable):
         self.status = status
         self.runs = runs
         self.ready = ready
+        self.reused = reused
 
     def label(self) -> String:
         return "Node " + String(self.id) + " (" + self.name + ")"
@@ -136,7 +139,11 @@ def describe_unfinished(
 
 def print_run_summary(title: String, lines: List[String], nodes: List[NodeState]):
     var completed = 0
+    var reused = 0
+    var runs = 0
     for k in range(len(nodes)):
+        reused += nodes[k].reused
+        runs += nodes[k].runs
         if nodes[k].runs > 0:
             completed += 1
     print("\n" + "="*40)
@@ -145,4 +152,6 @@ def print_run_summary(title: String, lines: List[String], nodes: List[NodeState]
         print("   -> " + lines[i])
     if len(nodes) > 0:
         print("   " + String(completed) + " of " + String(len(nodes)) + " nodes completed at least once")
+    if reused > 0:
+        print("   " + String(reused) + " of " + String(runs) + " results were reused from earlier executions")
     print("="*40)
