@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import tomllib
 import unittest
 import contextlib
 import io
@@ -1093,6 +1094,12 @@ class TestNorthboundAndBandwidth(unittest.TestCase):
         self.assertIn("Mojo", cm["programmingLanguage"])
         self.assertEqual(cm["author"][0]["@id"], "https://orcid.org/0000-0002-0335-0458")
         self.assertEqual(cm["author"][2]["@id"], "https://orcid.org/0000-0002-4351-4082")
+        # All three have to name the same release, or nobody knows which one to cite.
+        with open("pixi.toml", "rb") as f:
+            workspace = tomllib.load(f)["workspace"]
+        self.assertEqual({cff["version"], cm["version"], workspace["version"]}, {cff["version"]})
+        self.assertEqual(str(cff["date-released"]), cm["datePublished"])
+        self.assertTrue(cm["license"].endswith(cff["license"]))
 
     def test_fair_results_invariants(self):
         res_path = os.path.join("scripts", "fair_results.json")
