@@ -38,7 +38,7 @@ class TestFailureCauses(unittest.TestCase):
         )
 
     def launch(self, backend, image, platform="local", **environment):
-        process = self.run_mojo(ROOT / "tests" / "failure_cause_probe.mojo", backend, platform, image, **environment)
+        process = self.run_mojo(ROOT / "tests" / "launcher_probe.mojo", backend, platform, image, **environment)
         self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
         return process.stdout
 
@@ -52,7 +52,7 @@ class TestFailureCauses(unittest.TestCase):
         for backend in BACKENDS:
             with self.subTest(backend=backend):
                 output = self.launch(backend, image)
-                self.assertIn(f"\nCAUSE {cause}\n", output)
+                self.assertIn(f"\nRESULT False {cause}\n", output)
                 self.assertIn(f"ERROR: All 3 attempts failed for {image}: {cause}\n", output)
                 for attempt in (1, 2, 3):
                     self.assertIn(f"Attempt {attempt}/3 failed: {cause}\n", output)
@@ -67,7 +67,7 @@ class TestFailureCauses(unittest.TestCase):
         for backend in BACKENDS:
             with self.subTest(backend=backend):
                 output = self.launch(backend, image)
-                self.assertIn("\nCAUSE exit code 3\n", output)
+                self.assertIn("\nRESULT False exit code 3\n", output)
                 self.assertNotIn("Last lines of stderr", output)
 
     def test_killed_service_is_reported_by_its_signal(self):
@@ -80,7 +80,7 @@ class TestFailureCauses(unittest.TestCase):
         for backend in BACKENDS:
             with self.subTest(backend=backend):
                 output = self.launch(backend, image)
-                self.assertIn("\nCAUSE killed by signal 9 (SIGKILL): allocating the model\n", output)
+                self.assertIn("\nRESULT False killed by signal 9 (SIGKILL): allocating the model\n", output)
 
     def test_attempts_that_fail_differently_are_each_reported(self):
         count = self.scratch / "count"
@@ -115,7 +115,7 @@ class TestFailureCauses(unittest.TestCase):
             with self.subTest(backend=backend):
                 output = self.launch(backend, image)
                 self.assertIn("Attempt 1/3 failed: exit code 1: sensor is warming up\n", output)
-                self.assertIn("\nSUCCEEDED service output\n", output)
+                self.assertIn("\nRESULT True service output\n", output)
                 self.assertNotIn("Last lines of stderr", output)
 
     def test_stderr_that_is_not_utf8_does_not_hide_the_failure(self):
@@ -124,7 +124,7 @@ class TestFailureCauses(unittest.TestCase):
         for backend in BACKENDS:
             with self.subTest(backend=backend):
                 output = self.launch(backend, image)
-                self.assertIn("\nCAUSE exit code 4: temp\N{REPLACEMENT CHARACTER}rature too high\n", output)
+                self.assertIn("\nRESULT False exit code 4: temp\N{REPLACEMENT CHARACTER}rature too high\n", output)
 
     def test_stderr_that_is_not_utf8_does_not_fail_a_service_that_succeeds(self):
         code = "import sys\nsys.stderr.buffer.write(b'\\xff\\xfe\\n')\nprint('service output')\n"
@@ -132,7 +132,7 @@ class TestFailureCauses(unittest.TestCase):
         for backend in BACKENDS:
             with self.subTest(backend=backend):
                 output = self.launch(backend, image)
-                self.assertIn("\nSUCCEEDED service output\n", output)
+                self.assertIn("\nRESULT True service output\n", output)
                 self.assertNotIn("failed", output)
 
     def test_long_stderr_is_shortened(self):
@@ -146,7 +146,7 @@ class TestFailureCauses(unittest.TestCase):
         for backend in BACKENDS:
             with self.subTest(backend=backend):
                 output = self.launch(backend, image)
-                self.assertIn(f"\nCAUSE exit code 1: {'x' * 300}\n", output)
+                self.assertIn(f"\nRESULT False exit code 1: {'x' * 300}\n", output)
                 shown = self.shown_stderr(output)
                 self.assertEqual(shown[:-1], [f"line {number}" for number in range(81, 100)])
 
@@ -159,7 +159,7 @@ class TestFailureCauses(unittest.TestCase):
                 if shutil.which("docker", path=path):
                     self.skipTest("docker is installed next to Mojo")
                 output = self.launch(backend, "sensor-image", platform="docker", PATH=path)
-                self.assertRegex(output, r"\nCAUSE .*No such file or directory: 'docker'\n")
+                self.assertRegex(output, r"\nRESULT False .*No such file or directory: 'docker'\n")
 
     def test_stderr_of_a_long_running_service_does_not_fill_the_disk(self):
         # The service reports how large the file behind its own stderr is after writing 24 MiB to it.
@@ -172,7 +172,7 @@ class TestFailureCauses(unittest.TestCase):
             "raise SystemExit(f'size {os.fstat(2).st_size}')\n"
         )
         output = self.launch("neo4j", self.service(code))
-        size = int(output.rsplit("CAUSE exit code 1: size ", 1)[1])
+        size = int(output.rsplit("RESULT False exit code 1: size ", 1)[1].splitlines()[0])
         self.assertLess(size, 4 * 1024 * 1024)
 
     def test_cli_summary_names_the_cause(self):

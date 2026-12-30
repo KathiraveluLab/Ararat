@@ -35,8 +35,8 @@ class TestLaunchMonitorRenewal(unittest.TestCase):
 
     def run_probe(self, lease_ms, replies, script):
         process = subprocess.run(
-            [MOJO, "-I", str(ROOT), str(ROOT / "tests" / "launcher_monitor_probe.mojo"),
-             str(lease_ms), replies, str(script)],
+            [MOJO, "-I", str(ROOT), str(ROOT / "tests" / "launcher_probe.mojo"),
+             "neo4j", "local", str(script), str(lease_ms), replies],
             cwd=ROOT, capture_output=True, text=True, timeout=90,
         )
         self.assertEqual(process.returncode, 0, process.stdout + process.stderr)

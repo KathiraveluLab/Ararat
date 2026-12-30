@@ -1,10 +1,21 @@
 from std.python import Python, PythonObject
+from src.core.run_policy import RunPolicy, format_ms
 from src.infra.json_exchange import JsonExchange
 
 
 trait LaunchMonitor:
     def renew(self) raises -> Bool:
         ...
+
+
+struct Unclaimed(LaunchMonitor):
+    """For a service that no other worker can take over, as in the in-memory backend."""
+
+    def __init__(out self):
+        pass
+
+    def renew(self) raises -> Bool:
+        return True
 
 
 def is_claim_lost(message: String) -> Bool:
@@ -119,45 +130,23 @@ struct ServiceLauncher:
         return self.launch_container(platform, image, params, no_exchange)
 
     def launch_container(
-        mut self, platform: String, image: String, params: String, mut exchange: JsonExchange
+        mut self, platform: String, image: String, params: String, mut exchange: JsonExchange,
+        policy: RunPolicy = RunPolicy(),
     ) raises -> String:
         """The same for a service that exchanges JSON. An attempt without usable JSON counts as failed."""
-        var subprocess = Python.import_module("subprocess")
-        var cmd_list = self._command(platform, image, params, exchange)
-        var max_retries = 3
-        var attempt = 0
-        var success = False
-        var captured_out = String("")
-        
-        while attempt < max_retries and not success:
-            attempt += 1
-            var stderr = Python.import_module("builtins").bytes()
-            try:
-                if attempt > 1:
-                    print("   [Launcher] Retry attempt " + String(attempt) + "/" + String(max_retries) + " for " + image)
-                exchange.prepare_attempt()
-                var proc = subprocess.run(cmd_list, shell=False, capture_output=True)
-                stderr = proc.stderr
-                if Int(py=proc.returncode) != 0:
-                    raise Error(failure_cause(Int(py=proc.returncode), stderr))
-                exchange.collect_output()
-                var text = proc.stdout.decode("utf-8")
-                captured_out = self._report_output(text.replace("\r\n", "\n").replace("\r", "\n"))
-                success = True
-            except err:
-                print("   [Launcher] Attempt " + String(attempt) + "/" + String(max_retries) + " failed: " + String(err))
-                if attempt == max_retries:
-                    print_stderr(stderr)
-                    print("   [Launcher] ERROR: All " + String(max_retries) + " attempts failed for " + image + ": " + String(err))
-                    raise Error(String(err))
-        return output_summary(captured_out)
+        # The lease only sets how often Unclaimed is asked, which costs nothing.
+        var result = self._launch(platform, image, params, 60_000, Unclaimed(), exchange, policy)
+        if not result[0]:
+            raise Error(result[1])
+        return output_summary(result[1].replace("\r\n", "\n").replace("\r", "\n"))
 
     def launch_monitored[M: LaunchMonitor](
         self, platform: String, image: String, lease_ms: Int, monitor: M
-    ) raises -> Tuple[Bool, String]:
+    ) raises -> Tuple[Bool, String, String]:
         """
         Run the service with the usual retry limit while renewing its claim.
-        Returns True and its complete stdout, or False and why the last attempt failed.
+        Returns True and its complete stdout, or False, why the last attempt failed, and the
+        failure_reason to record: service_failed, invalid_json or timed_out.
         Raises an error that is_claim_lost recognizes if the claim is lost. The service is
         stopped by then.
         """
@@ -165,30 +154,57 @@ struct ServiceLauncher:
         return self.launch_monitored(platform, image, lease_ms, monitor, no_exchange)
 
     def launch_monitored[M: LaunchMonitor](
-        self, platform: String, image: String, lease_ms: Int, monitor: M, mut exchange: JsonExchange
-    ) raises -> Tuple[Bool, String]:
+        self, platform: String, image: String, lease_ms: Int, monitor: M, mut exchange: JsonExchange,
+        policy: RunPolicy = RunPolicy(),
+    ) raises -> Tuple[Bool, String, String]:
         """The same for a service that exchanges JSON. An attempt without usable JSON counts as failed."""
-        var command = self._command(platform, image, "", exchange)
+        return self._launch(platform, image, "", lease_ms, monitor, exchange, policy)
+
+    def _launch[M: LaunchMonitor](
+        self, platform: String, image: String, params: String, lease_ms: Int, monitor: M,
+        mut exchange: JsonExchange, policy: RunPolicy,
+    ) raises -> Tuple[Bool, String, String]:
+        policy.check()
+        var command = self._command(platform, image, params, exchange)
+        var limit = String(policy.max_attempts)
         var cause = String("")
-        for attempt in range(1, 4):
+        var reason = String("")
+        for attempt in range(1, policy.max_attempts + 1):
             if attempt > 1:
-                print("   [Launcher] Retry attempt " + String(attempt) + "/3 for " + image)
+                self._wait_before_retry(policy.delay_after(attempt - 1), lease_ms, monitor)
+                print("   [Launcher] Retry attempt " + String(attempt) + "/" + limit + " for " + image)
             exchange.prepare_attempt()
-            var result = self._monitored_attempt(command, lease_ms, monitor)
+            var result = self._monitored_attempt(command, lease_ms, monitor, policy.timeout_ms)
+            reason = result[3]
             if result[0]:
                 try:
                     exchange.collect_output()
+                    return (True, self._report_output(result[1]), String(""))
                 except error:
                     cause = String(error)
-                if not exchange.rejected:
-                    return (True, self._report_output(result[1]))
+                    reason = "invalid_json"
             else:
                 cause = String(result[1])
-            print("   [Launcher] Attempt " + String(attempt) + "/3 failed: " + cause)
-            if attempt == 3:
+            print("   [Launcher] Attempt " + String(attempt) + "/" + limit + " failed: " + cause)
+            if attempt == policy.max_attempts:
                 print_stderr(result[2])
-        print("   [Launcher] ERROR: All 3 attempts failed for " + image + ": " + cause)
-        return (False, cause^)
+        var failed = String("The only attempt") if policy.max_attempts == 1 else "All " + limit + " attempts"
+        print("   [Launcher] ERROR: " + failed + " failed for " + image + ": " + cause)
+        return (False, cause^, reason^)
+
+    def _wait_before_retry[M: LaunchMonitor](self, delay_ms: Int, lease_ms: Int, monitor: M) raises:
+        """Keep the claim while waiting, so that no other worker takes the node over in between."""
+        if delay_ms == 0:
+            return
+        print("   [Launcher] Waiting " + format_ms(delay_ms) + " before the next attempt")
+        var clock = Python.import_module("time")
+        var until = Int(py=clock.monotonic_ns()) + delay_ms * 1_000_000
+        while True:
+            _ = self._confirm_claim(lease_ms, monitor)
+            var left_ns = until - Int(py=clock.monotonic_ns())
+            if left_ns <= 0:
+                return
+            clock.sleep(Float64(min(left_ns, lease_ms * 1_000_000 // 3)) / 1e9)
 
     def _confirm_claim[M: LaunchMonitor](self, lease_ms: Int, monitor: M) raises -> Int:
         """
@@ -216,9 +232,12 @@ struct ServiceLauncher:
             return asked_ns
 
     def _monitored_attempt[M: LaunchMonitor](
-        self, command: PythonObject, lease_ms: Int, monitor: M
-    ) raises -> Tuple[Bool, PythonObject, PythonObject]:
-        """Returns whether the service succeeded, its stdout or the cause of the failure, and the end of its stderr."""
+        self, command: PythonObject, lease_ms: Int, monitor: M, timeout_ms: Int
+    ) raises -> Tuple[Bool, PythonObject, PythonObject, String]:
+        """
+        Returns whether the service succeeded, its stdout or the cause of the failure, the end of its
+        stderr, and the failure_reason.
+        """
         var subprocess = Python.import_module("subprocess")
         var clock = Python.import_module("time")
         var tempfile = Python.import_module("tempfile")
@@ -245,12 +264,18 @@ struct ServiceLauncher:
                     arguments, shell=False, stdout=output, stderr=errors, env=environment
                 )
             except error:
-                return (False, PythonObject("Could not start service: " + String(error)), read_tail(errors))
+                return (False, PythonObject("Could not start service: " + String(error)), read_tail(errors), String("service_failed"))
             var interval_ns = lease_ns // 3
             var retry_ns = interval_ns // 3
-            var next_heartbeat = Int(py=clock.monotonic_ns()) + interval_ns
+            var started_ns = Int(py=clock.monotonic_ns())
+            var next_heartbeat = started_ns + interval_ns
             while process.poll() is None:
                 var now = Int(py=clock.monotonic_ns())
+                if timeout_ms > 0 and now - started_ns >= timeout_ms * 1_000_000:
+                    # The service is stopped below, together with what it started.
+                    var tail = read_tail(errors)
+                    var cause = "timed out after " + format_ms(timeout_ms) + last_line(tail)
+                    return (False, PythonObject(cause), tail, String("timed_out"))
                 if now >= next_heartbeat:
                     var renewed: Bool
                     try:
@@ -268,18 +293,19 @@ struct ServiceLauncher:
                     confirmed_ns = now
                     next_heartbeat = now + interval_ns
                 keep_tail(errors)
-                clock.sleep(0.025)
+                # Look often at first, so that a short service is not held up.
+                clock.sleep(min(0.025, 0.001 + Float64(now - started_ns) / 2e10))
 
             var stderr = read_tail(errors)
             if Int(py=process.returncode) != 0:
-                return (False, PythonObject(failure_cause(Int(py=process.returncode), stderr)), stderr)
+                return (False, PythonObject(failure_cause(Int(py=process.returncode), stderr)), stderr, String("service_failed"))
             output.seek(0)
             var text: PythonObject
             try:
                 text = output.read()
             except error:
-                return (False, PythonObject("Could not read service output: " + String(error)), stderr)
-            return (True, text, stderr)
+                return (False, PythonObject("Could not read service output: " + String(error)), stderr, String("service_failed"))
+            return (True, text, stderr, String(""))
         finally:
             if process is not None and process.poll() is None:
                 process.kill()
@@ -332,10 +358,13 @@ def failure_cause(returncode: Int, stderr: PythonObject) raises -> String:
             cause += " (" + String(Python.import_module("signal").Signals(-returncode).name) + ")"
         except:
             pass  # Real-time signals have no name.
+    return cause + last_line(stderr)
+
+
+def last_line(stderr: PythonObject) raises -> String:
+    """The last line a service wrote to stderr after a colon, or nothing if it wrote none."""
     var lines = _stderr_lines(stderr)
-    if len(lines) > 0:
-        cause += ": " + String(lines[len(lines) - 1].strip()[:300])
-    return cause
+    return ": " + String(lines[len(lines) - 1].strip()[:300]) if len(lines) > 0 else String("")
 
 
 def print_stderr(stderr: PythonObject) raises:
