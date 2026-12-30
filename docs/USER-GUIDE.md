@@ -260,6 +260,18 @@ Node 5: stored output matches Radiometric Calibration (node 5, run 2)
 | `--format json` or `dot` | Print the lineage for a program or for Graphviz. |
 | `--verify` | Compare the stored outputs with their records. The exit code is 1 if one differs. |
 
+### Seeing the loops of a workflow
+
+When a workflow is loaded into Neo4j, the log has one line for each loop, however long it is:
+
+```text
+   [Cycle Warning] Loop of 3 nodes: Sense (ID: 0), Decide (ID: 1), Act (ID: 2). Closed by ACT_TO_SENSE
+```
+
+Loops that share a node, such as a loop inside another one, are listed together, with every hyperedge that closes one of them. A loop is not an error. If you did not expect one, check the hyperedges between these nodes. For a large loop only the first 12 nodes are named.
+
+In your own Mojo code, `check_cycles()` prints the same for the saved workflow and returns whether there is a loop. `find_loops` in `src/core/loops.mojo` returns the nodes of each loop, and needs no database.
+
 ### Ending a loop
 
 Without further settings a loop goes on until `--iterations` is used up. Set a goal on the hyperedge that closes it, and the loop ends by itself:
