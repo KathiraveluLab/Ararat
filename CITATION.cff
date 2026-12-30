@@ -18,6 +18,9 @@ authors:
     email: tgalinac@unipu.hr
     affiliation: "Juraj Dobrila University of Pula"
 repository-code: "https://github.com/kathiravelulab/ararat"
+license: Apache-2.0
+version: 0.0.2
+date-released: 2026-12-14
 keywords:
   - compute continuum
   - scientific workflows
