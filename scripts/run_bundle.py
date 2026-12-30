@@ -457,6 +457,25 @@ class Run:
                 self.failures[node_id] = execution.get("ararat:failureReason") or "unknown reason"
 
 
+    def records(self):
+        """The executions as scripts/trace_data.py reads them from Neo4j, oldest first."""
+        entities = by_id(self.crate)
+        actions = executions_of(self.crate)
+        writers = {output_id: action["identifier"] for _, action in actions for output_id in ref_ids(action.get("result"))}
+        records = []
+        for node_id, action in actions:
+            results = [entities[output_id] for output_id in ref_ids(action.get("result"))]
+            output = results[1] if len(results) > 1 else {}  # The first one is the printed text.
+            records.append({
+                "id": action["identifier"], "node_id": node_id, "node_name": entities[action["instrument"]["@id"]]["name"],
+                "status": "COMPLETED" if results else "FAILED", "worker_id": entities[action["agent"]["@id"]]["name"],
+                "timestamp_utc": action["endTime"], "json_sha256": output.get("sha256"), "json_bytes": output.get("contentSize"),
+                "failure_reason": action.get("ararat:failureReason"),
+                "used": [writers[output_id] for output_id in ref_ids(action.get("object"))],
+            })
+        return records
+
+
 # Comparing
 
 def label(run, key):

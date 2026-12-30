@@ -518,4 +518,6 @@ On another machine the last digits of a number can differ although nothing is wr
 
 It compares the JSON output of `json_io` nodes, and what other nodes print. Failed attempts do not count, so a node that was replayed after a lost worker still matches. The exit code is 0 if all results are the same, 1 if not, and 2 if a bundle cannot be read. `--format json` prints the report for a program. Instead of a bundle you can also give a file saved from `GET /provenance`, which has no values to show.
 
+`scripts/trace_data.py --node 5 --bundle run.zip` shows [which executions a result was computed from](#tracing-a-result-back), without Neo4j.
+
 To run a bundle again, unpack it into a checkout of Ararat and start its workflow file as usual.

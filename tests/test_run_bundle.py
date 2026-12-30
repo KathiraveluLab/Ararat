@@ -21,7 +21,7 @@ from test_neo4j_worker_recovery import MOJO, ROOT, URI
 
 try:
     import yaml  # noqa: F401
-    from scripts import run_bundle as bundles
+    from scripts import run_bundle as bundles, trace_data
     from scripts.northbound_api import build_rocrate_provenance
 except ImportError:
     bundles = None
@@ -276,6 +276,32 @@ class TestVerify(OfflineTest):
                 self.assertIn(message, err)
 
 
+class TestTraceFromBundle(OfflineTest):
+    """scripts/trace_data.py reads a bundle without Neo4j."""
+
+    def trace(self, *arguments):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), patch.dict(os.environ, {"NEO4J_PASSWORD": ""}):
+            code = trace_data.main([str(argument) for argument in arguments])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_lineage_is_read_from_a_bundle(self):
+        path = self.bundle("a", [(0, "worker_lost"), (0, {"x": 1}, []), (1, {"y": 2}, [1])])
+        code, out, _ = self.trace("--node", 1, "--bundle", path)
+        self.assertEqual((code, out), (0, (
+            f"Filter (node 1, run 1): 8 bytes, sha256 {digest({'y': 2})[:12]}\n"
+            f"<- Sensor (node 0, run 2): 8 bytes, sha256 {digest({'x': 1})[:12]}\n"
+        )))
+        self.assertIn("failed: worker_lost", self.trace("--node", 0, "--run", 1, "--bundle", path)[1])
+
+    def test_unreadable_bundle_is_reported(self):
+        path = self.scratch / "text.zip"
+        path.write_text("not a bundle", encoding="utf-8")
+        code, _, err = self.trace("--node", 1, "--bundle", path)
+        self.assertEqual(code, 2)
+        self.assertIn("does not describe an Ararat run", err)
+
+
 class TestPackedFiles(OfflineTest):
     def test_imports_of_the_bundled_services_are_found(self):
         found = bundles.collect_script(ROOT, "scripts/eo_agents/fusion.py")
@@ -372,6 +398,9 @@ class TestLiveRuns(BundleTest):
         self.assertIn("main.mojo", names)
         run = bundles.Run(first)
         self.assertIn("Python", run.software)
+        with patch.dict(os.environ, {"NEO4J_PASSWORD": ""}), contextlib.redirect_stdout(io.StringIO()) as traced:
+            self.assertEqual(trace_data.main(["--node", "4", "--bundle", str(first)]), 0)
+        self.assertIn("(node 4, run 2)", traced.getvalue())
         shutil.copytree(ROOT / "src", self.scratch / "unpacked" / "src")
         with patch(f"{__name__}.ROOT", self.scratch / "unpacked"):
             second, _ = self.run_and_pack("second", self.scratch / "unpacked" / "workflows" / workflow.name, iterations=12)
