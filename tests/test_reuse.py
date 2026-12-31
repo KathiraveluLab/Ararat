@@ -15,6 +15,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+import zipfile
 
 from test_json_data import COUNTER, MOJO, ROOT, URI, JsonDataTest
 
@@ -25,11 +26,30 @@ def edge(edge_id, sources, destinations, **fields):
     return {"id": edge_id, "label": f"E{edge_id}", "sources": sources, "destinations": destinations, **fields}
 
 
+# A package in which files share their names. Each number in it is one item of the result.
+PACKAGE = {
+    "eeg/__init__.py": "",
+    "eeg/values.py": "GAIN = 1\n",
+    "eeg/setup.py": "START = 2\n",
+    "eeg/late.py": "END = 3\n",
+    "eeg/filters/__init__.py": "from ..setup import START\n",
+    "eeg/filters/values.py": "OFFSET = 4\n",
+    "eeg/filters/fast/__init__.py": "",
+    "eeg/filters/fast/values.py": "STEP = 5\n",
+    "eeg/filters/fast/kernel.py":
+        "from ...values import GAIN\nfrom ..values import OFFSET\nfrom .values import STEP\nfrom .. import START\n\n\n"
+        "def result():\n    from ...late import END\n    return [GAIN, START, END, OFFSET, STEP]\n",
+    # Python loads none of these.
+    "eeg/filters/setup.py": "", "eeg/filters/fast/late.py": "", "values.py": "",
+}
+
+
 class CompiledTest(JsonDataTest):
     """Compiles main.mojo once, because these tests start it many times."""
 
     backend = ("--backend", "memory")
     program = None
+    directory = ROOT  # Where Ararat is started.
 
     @classmethod
     def setUpClass(cls):
@@ -50,10 +70,15 @@ class CompiledTest(JsonDataTest):
 
     def ararat(self, *arguments):
         process = subprocess.run(
-            [self.program, *map(str, arguments), *self.backend], cwd=ROOT, env=self.env, capture_output=True, text=True,
+            [self.program, *map(str, arguments), *self.backend], cwd=self.directory, env=self.env, capture_output=True, text=True,
             timeout=60,
         )
         return process.returncode, process.stdout + process.stderr
+
+    def files(self, files):
+        for path, text in files.items():
+            (self.scratch / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.scratch / path).write_text(text, encoding="utf-8")
 
     def write(self, nodes, edges=(), **document):
         self.workflow.write_text(json.dumps({**document, "nodes": nodes, "edges": list(edges)}), encoding="utf-8")
@@ -175,6 +200,52 @@ class Scenarios:
         self.write([counter], [loop])
         self.assertEqual(self.services(iterations=9), ["n"] * 2)
 
+    def test_relative_imports_count_as_python_resolves_them(self):
+        body = "from eeg.filters.fast import kernel; json.dump(kernel.result(), open(out, 'w'))"
+        changes = (
+            ("eeg/values.py", "GAIN"), ("eeg/setup.py", "START"), ("eeg/late.py", "END"),
+            ("eeg/filters/values.py", "OFFSET"), ("eeg/filters/fast/values.py", "STEP"),
+        )
+        # With the services inside of the working directory, and outside.
+        for directory, changed in ((self.scratch, changes), (ROOT, changes[:1])):
+            self.directory = directory
+            self.files(PACKAGE)
+            self.write([self.reusable(0, "n", body), self.reusable(1, "after", COPY)], [edge(1, [0], [1])])
+            self.ararat("--clear-results")
+            self.assertEqual(self.services(), ["n", "after"])
+            expected = [1, 2, 3, 4, 5]
+            for i, (path, name) in enumerate(changed):
+                with self.subTest(directory=directory, changed=path):
+                    self.files({path: f"{name} = {i + 60}\n"})
+                    expected[i] = i + 60
+                    self.assertRegex(" ".join(self.plan()["n"]), rf"^run (\S*/)?{path} changed$")
+                    self.assertEqual(self.services(), ["n", "after"])
+                    self.assertEqual(json.loads(self.received("after")[0]), expected)
+            with self.subTest(directory=directory, changed="only files that Python does not load"):
+                self.assertEqual(self.services(), [])
+                self.files({path: "CHANGED = 1\n" for path in ("eeg/filters/setup.py", "eeg/filters/fast/late.py", "values.py")})
+                self.assertEqual(self.services(), [])
+
+    def link(self):
+        """The package `radar` holds a link to radar/impl/track.py, which imports `.units`."""
+        self.directory = self.scratch
+        self.files({"radar/__init__.py": "", "radar/units.py": "SCALE = 1\n", "radar/impl/track.py": "from .units import SCALE\n"})
+        (self.scratch / "radar" / "track.py").symlink_to("impl/track.py")
+        self.write([self.reusable(0, "n", "from radar import track; json.dump(track.SCALE, open(out, 'w'))")])
+
+    def test_relative_imports_start_where_a_link_is(self):
+        self.link()
+        self.assertEqual(self.services(), ["n"])
+        for path, text, started in (
+            ("radar/units.py", "SCALE = 2\n", ["n"]),
+            ("radar/impl/track.py", "from .units import SCALE  # Changed\n", ["n"]),
+            ("radar/impl/units.py", "SCALE = 3\n", []),  # Next to the file, but Python looks next to the link.
+            ("radar/units.py", "SCALE = 4\n", ["n"]),
+        ):
+            with self.subTest(changed=path, text=text):
+                self.files({path: text})
+                self.assertEqual(self.services(), started)
+
     def test_a_damaged_result_is_replaced(self):
         self.write([self.reusable(0, "n", COUNTER)])
         self.assertEqual(self.services(), ["n"])
@@ -195,14 +266,14 @@ class Scenarios:
 
 
 class TestMemoryReuse(Scenarios, CompiledTest):
-    def files(self):
+    def saved(self):
         return sorted(self.results.glob("*.json"))
 
     def count(self):
-        return len(self.files())
+        return len(self.saved())
 
     def damage(self):
-        file, = self.files()
+        file, = self.saved()
         entry = json.loads(file.read_text(encoding="utf-8"))
         file.write_text(json.dumps({**entry, "output": '{"count": 7}'}), encoding="utf-8")
 
@@ -215,7 +286,7 @@ class TestMemoryReuse(Scenarios, CompiledTest):
             os.utime(file, (i, i))
         self.write([self.reusable(0, "n", COUNTER)])
         self.assertEqual(self.services(), ["n"])
-        self.assertEqual(len(self.files()), 501)  # 500 results and the notes
+        self.assertEqual(len(self.saved()), 501)  # 500 results and the notes
         self.assertFalse((self.results / f"{2:064x}.json").exists())
         self.assertTrue((self.results / f"{3:064x}.json").exists())
         self.ararat("--clear-results")
@@ -226,6 +297,19 @@ class TestMemoryReuse(Scenarios, CompiledTest):
         self.write([self.reusable(0, "n", COUNTER)])
         self.assertEqual(self.services(), ["n"])
         self.assertIn("Could not save the result", self.output)
+
+    def test_a_bundle_holds_the_files_that_a_result_depends_on(self):
+        from scripts.run_bundle import collect_script
+
+        self.link()
+        self.files({**PACKAGE, "eeg/loop.py": "def f():\n    from .again import loop\n"})
+        (self.scratch / "eeg" / "again").symlink_to(".")  # The search has to end in spite of it.
+        self.write([self.reusable(0, "n", "import eeg.loop, radar.track, eeg.filters.fast.kernel; " + COUNTER)])
+        self.assertEqual(self.services(), ["n"])
+        file, = self.saved()
+        packed = collect_script(self.scratch, "n.py")
+        self.assertEqual(json.loads(json.loads(file.read_text(encoding="utf-8"))["parts"])["code"],
+                         {path: hashlib.sha256(source).hexdigest() for path, source in packed.items()})
 
     def test_an_image_counts_with_its_content(self):
         docker = self.scratch / "docker"
@@ -357,6 +441,25 @@ class TestNeo4jReuse(Scenarios, CompiledTest):
         self.assertEqual((packed, traced), (0, 0), out.getvalue())
         self.assertIn("To repeat it, add --set label=tea", out.getvalue())
         self.assertIn(f"reused from execution {second['join']['id']}", out.getvalue())
+
+    def test_an_unpacked_bundle_with_relative_imports_runs_again(self):
+        from scripts import run_bundle
+
+        self.directory = self.scratch
+        self.files(PACKAGE)
+        body = "from eeg.filters.fast import kernel; json.dump(kernel.result(), open(out, 'w'))"
+        self.write([self.reusable(0, "n", body, image="n.py")])
+        self.assertEqual(self.services(), ["n"])
+        bundle, unpacked = self.scratch / "run.zip", self.scratch / "unpacked"
+        environment = {"NEO4J_URI": URI, "NEO4J_USER": self.auth[0], "NEO4J_PASSWORD": self.auth[1]}
+        with patch.dict(os.environ, environment), contextlib.redirect_stdout(io.StringIO()) as out:
+            code = run_bundle.main(["pack", str(self.workflow), "--output", str(bundle), "--root", str(self.scratch)])
+        self.assertEqual(code, 0, out.getvalue())
+        with zipfile.ZipFile(bundle) as archive:
+            archive.extractall(unpacked)
+        self.directory, self.workflow = unpacked, unpacked / self.workflow.name
+        self.assertEqual(self.services("--no-reuse"), ["n"])
+        self.assertEqual(self.query("MATCH (n:ServiceNode) RETURN n.json_output AS output"), [{"output": "[1, 2, 3, 4, 5]"}])
 
 
 if __name__ == "__main__":
