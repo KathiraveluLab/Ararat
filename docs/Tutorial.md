@@ -227,7 +227,7 @@ pixi run python scripts/northbound_api.py --port 8080
 
 Supported HTTP endpoints:
 - `GET /health` and `GET /topology`: inspect API health, auth state, and live `:ServiceNode` / `:Hyperedge` states.
-- `GET /policy` and `POST /policy`: inspect or atomically switch the active placement policy (`LATENCY_FIRST`, `ENERGY_AWARE`, `CARBON_AWARE`, `COST_AWARE`, `BALANCED_GREEN`).
+- `GET /policy` and `POST /policy`: inspect or atomically switch the active placement policy (`LATENCY_FIRST`, `ENERGY_AWARE`, `CARBON_AWARE`, `COST_AWARE`, `BALANCED_GREEN`). In a workflow started with `--place`, a switch also moves the nodes that have not started, and the reply lists them.
 - `GET /data/<node ID>`: read the latest JSON output of a node with `json_io: true` (needs the Bearer token if one is set).
 - `POST /hotswap`: atomically replace active `:Hyperedge` routing inside Neo4j without restarting running workers.
 - `GET /provenance`: export the live Workflow Run RO-Crate 1.1 JSON-LD / W3C PROV provenance bundle built from immutable `:ExecutionRecord` vertices (`scripts/export_rocrate.py` also exports it live via `--neo4j`, or offline from YAML via `--yaml`, which describes the workflow without a run as a Workflow RO-Crate).
