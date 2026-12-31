@@ -842,13 +842,19 @@ def build_rocrate_provenance(
     }
 
 
-def get_provenance_neo4j(driver, workflow_name="Ararat Workflow", workflow_sha256=""):
+class WorkflowReplaced(RuntimeError):
+    """Another workflow was loaded while one was read, so what was read is not from one run."""
+
+
+def get_provenance_neo4j(driver, workflow_name="Ararat Workflow", workflow_sha256="", *, attempts=3):
     """
     Queries live Neo4j topology, policy, and immutable :ExecutionRecord lineage and returns
-    a Workflow Run RO-Crate JSON-LD provenance bundle alongside query latency.
+    a Workflow Run RO-Crate JSON-LD provenance bundle alongside query latency. Reads again if
+    another workflow is loaded meanwhile, and raises WorkflowReplaced after the last attempt.
     """
     t0 = time.perf_counter_ns()
     nodes = []
+    loaded = set()
     run_is_active = False
     with driver.session() as session:
         # A PENDING node can be ready between claims. Match the scheduler's ALL and ANY rules.
@@ -863,10 +869,14 @@ def get_provenance_neo4j(driver, workflow_name="Ararat Workflow", workflow_sha25
             "           NOT EXISTS { MATCH (n)<-[:INFLOW]-(:Hyperedge) } "
             "           OR EXISTS { MATCH (n)<-[:INFLOW]-(:Hyperedge {status: 'ACTIVE'}) }"
             "         ))"
-            "       ))) AS has_active_work ORDER BY n.id"
+            "       ))) AS has_active_work, [elementId(n), n[$run_id]] AS identity ORDER BY n.id",
+            run_id="run_id",  # An older version saved none, which Neo4j would warn about.
         )
         for row in node_rows:
             node = dict(row)
+            identity = node.pop("identity", None)
+            if identity:
+                loaded.add(tuple(identity))
             if node.pop("has_active_work", False):
                 run_is_active = True
             nodes.append(node)
@@ -896,11 +906,20 @@ def get_provenance_neo4j(driver, workflow_name="Ararat Workflow", workflow_sha25
             "ORDER BY r.timestamp_utc, r.node_id",
             names=["arguments", "parameters", "reused_from", "reused_worker", "reused_time"],
         )]
-        pol_rec = session.run(
-            "MATCH (p:ControlPolicy {id: 'active'}) RETURN p.policy AS policy"
-        ).single()
+        # A workflow that is loaded deletes the nodes and records of the one before. Neo4j can give its nodes
+        # the element IDs of those, so compare the run as well.
+        now = session.run(
+            "OPTIONAL MATCH (n:ServiceNode) "
+            "WITH collect(CASE WHEN n IS NOT NULL THEN [elementId(n), n[$run_id]] END) AS loaded "
+            "OPTIONAL MATCH (p:ControlPolicy {id: 'active'}) RETURN p.policy AS policy, loaded",
+            run_id="run_id",
+        ).single() or {}
+    if {tuple(identity) for identity in now.get("loaded", ())} != loaded:
+        if attempts <= 1:
+            raise WorkflowReplaced("Another workflow was loaded while this one was read. Please retry.")
+        return get_provenance_neo4j(driver, workflow_name, workflow_sha256, attempts=attempts - 1)
     latency_ms = round((time.perf_counter_ns() - t0) / 1e6, 3)
-    pol_info = dict(pol_rec) if pol_rec is not None else {"policy": "LATENCY_FIRST"}
+    pol_info = {"policy": now.get("policy") or "LATENCY_FIRST"}
     crate = build_rocrate_provenance(
         nodes, edges, records, pol_info, workflow_name, workflow_sha256, run_is_active=run_is_active,
     )
@@ -1029,6 +1048,8 @@ def make_handler(driver, api_token=None, *, max_body_bytes=DEFAULT_LIMITS.max_bo
                 handle()
             except (ServiceUnavailable, SessionExpired) as exc:
                 self._send_503("Database unavailable", exc)
+            except WorkflowReplaced as exc:
+                self._send_503("The workflow is being replaced. Please retry.", exc)
             except AuthError as exc:
                 self._send_503("Cannot access database", exc)
             except ClientError as exc:

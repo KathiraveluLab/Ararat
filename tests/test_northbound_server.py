@@ -445,6 +445,42 @@ class TestNorthboundLiveNeo4j(NorthboundHTTPTestCase):
                 self.assertEqual(topology["edges"][0]["destinations"], [start + 1])
                 self.assertIs(topology["edges"][0]["is_feedback"], False)
 
+    def test_provenance_never_mixes_two_workflows(self):
+        from neo4j import Session
+
+        def load(name, same_ids=False):
+            if same_ids:  # Neo4j gives the IDs of deleted nodes to new ones.
+                self.driver.execute_query(
+                    "MATCH (n:ServiceNode)-[:EXECUTED]->(r) SET n.name = $name, n.run_id = $name, r.node_name = $name", name=name)
+                return
+            self.driver.execute_query("MATCH (n) DETACH DELETE n")
+            self.driver.execute_query(
+                "CREATE (n:ServiceNode {id: 0, name: $name, status: 'COMPLETED', platform: '', image: ''}) "
+                "CREATE (n)-[:EXECUTED]->(:ExecutionRecord {node_id: 0, node_name: $name, worker_id: 'w', "
+                "status: 'COMPLETED', timestamp_utc: '2026-01-01T00:00:00+00:00', output_sha256: '00', output_bytes: 0})", name=name)
+
+        run = Session.run
+        for times, expected, same_ids in ((1, 200, False), (1, 200, True), (3, 503, False)):
+            with self.subTest(replaced=times, same_ids=same_ids):
+                load("old")
+                left = times
+
+                def reload_before_records(session, query, *args, **kwargs):
+                    nonlocal left
+                    if left and query.startswith("MATCH (r:ExecutionRecord)"):
+                        left -= 1
+                        load(f"new {left}", same_ids)
+                    return run(session, query, *args, **kwargs)
+
+                with patch.object(Session, "run", reload_before_records):
+                    status, _, crate = self.request("/provenance")
+                self.assertEqual((status, left), (expected, 0))
+                if status == 200:
+                    self.assertIn("new 0", json.dumps(crate))
+                    self.assertNotIn("old", json.dumps(crate))
+                else:
+                    self.assertIn("is being replaced", crate["error"])
+
     def test_topology_keeps_isolated_nodes_and_handles_an_empty_graph(self):
         status, _, topology = self.request("/topology")
         self.assertEqual(status, 200)

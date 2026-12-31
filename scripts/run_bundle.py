@@ -29,7 +29,7 @@ from pathlib import Path
 import yaml
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from scripts.northbound_api import ARARAT_ENGINE, get_provenance_neo4j  # noqa: E402
+from scripts.northbound_api import ARARAT_ENGINE, WorkflowReplaced, get_provenance_neo4j  # noqa: E402
 
 METADATA = "ro-crate-metadata.json"
 NODES_QUERY = (
@@ -744,7 +744,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         return args.run(args)
-    except (BundleError, OSError) as error:
+    except (BundleError, WorkflowReplaced, OSError) as error:
         print(error, file=sys.stderr)
         return 2
 
