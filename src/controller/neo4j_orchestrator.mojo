@@ -312,7 +312,8 @@ struct Neo4jOrchestrator:
     def hot_swap_topology(self, new_edges: List[Hyperedge]) raises:
         """
         Atomically replaces active Hyperedge vertices and OUTFLOW/INFLOW links in Neo4j
-        and restores readiness from completed sources without resetting ServiceNode states.
+        and restores readiness from completed sources. Nodes that have started keep their state.
+        Whether a waiting node is BLOCKED is decided again, for the new hyperedges.
         """
         var feedback_ids = detect_feedback_edges(new_edges)
         var builtins = Python.import_module("builtins")
@@ -355,6 +356,7 @@ struct Neo4jOrchestrator:
                 "SET e.status = 'ACTIVE', "
                 "    e.ack_status = CASE WHEN e.is_blocking THEN 'CONFIRMED' ELSE 'ASYNC_EMITTED' END"
             ).consume()
+            self._update_blocked_nodes(tx)
             tx.commit()
         finally:
             session.close()
@@ -873,6 +875,25 @@ struct Neo4jOrchestrator:
             var name = String(record["name"])
             var node_id = String(record["id"])
             print("   [Fault Isolation] -> Blocked downstream Node " + name + " (ID: " + node_id + ")")
+
+    def _update_blocked_nodes(self, tx: PythonObject) raises:
+        """
+        Decides again which nodes are BLOCKED, since that follows from the hyperedges a hot-swap has
+        replaced. The caller holds the write locks of all nodes. Uses the same rules as prune_downstream.
+        """
+        tx.run("MATCH (n:ServiceNode {status: 'BLOCKED'}) SET n.status = 'PENDING'").consume()
+        var nodes = self._node_states(tx)
+        var graph = self._read_edges(tx)
+        var blockers = find_blockers(nodes, graph[0], graph[1])
+        var ids = Python.import_module("builtins").list()
+        for k in range(len(nodes)):
+            if len(blockers[k]) > 0:
+                ids.append(nodes[k].id)
+        if len(ids) == 0:
+            return
+        var parameters = Python.dict()
+        parameters["ids"] = ids
+        tx.run("MATCH (n:ServiceNode) WHERE n.id IN $ids SET n.status = 'BLOCKED'", parameters).consume()
 
     def _record_execution_provenance(
         self,

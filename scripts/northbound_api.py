@@ -473,10 +473,66 @@ def detect_feedback_edges(edges):
         feedback |= replacements
 
 
+def find_blocked_nodes(nodes, edges, feedback_ids):
+    """
+    Returns the ids of the waiting nodes that can no longer run because of a failed node.
+    `nodes` maps each node ID to its status, join_mode and ready flag. An ALL node is blocked once one
+    of its hyperedges is dead, an ANY node once all of them are. A hyperedge is dead if one of its
+    sources failed or is blocked. Feedback hyperedges never hold a node back.
+    Must stay consistent with find_blockers in src/controller/run_summary.mojo.
+    """
+    outgoing = {}
+    alive_in = {}
+    for edge in edges:
+        if edge["id"] in feedback_ids:
+            continue
+        for source in _edge_sources(edge):
+            outgoing.setdefault(source, []).append(edge)
+        for destination in edge["destinations"]:
+            alive_in[destination] = alive_in.get(destination, 0) + 1
+
+    blocked = set()
+    dead = set()
+    to_visit = [node_id for node_id, node in nodes.items() if node["status"] == "FAILED"]
+    while to_visit:
+        for edge in outgoing.get(to_visit.pop(), []):
+            if edge["id"] in dead:
+                continue
+            dead.add(edge["id"])
+            for destination in edge["destinations"]:
+                alive_in[destination] -= 1
+                node = nodes[destination]
+                if destination in blocked or node["ready"] or node["status"] != "PENDING":
+                    continue
+                if node["join_mode"] != "ANY" or alive_in[destination] == 0:
+                    blocked.add(destination)
+                    to_visit.append(destination)
+    return blocked
+
+
+def _update_blocked_nodes(tx, edges, feedback_ids):
+    """
+    Decides again which nodes are BLOCKED, since that follows from the hyperedges a swap has replaced.
+    The caller holds the write locks of all nodes. Nodes that have started keep their status.
+    """
+    tx.run("MATCH (n:ServiceNode {status: 'BLOCKED'}) SET n.status = 'PENDING'").consume()
+    # Only an ANY node can be ready while one of its sources has failed.
+    nodes = {row["id"]: row for row in tx.run(
+        "MATCH (n:ServiceNode) WHERE n.id IS NOT NULL "
+        "RETURN n.id AS id, n.status AS status, coalesce(n.join_mode, 'ALL') AS join_mode, "
+        "(n.join_mode = 'ANY' AND EXISTS { MATCH (n)<-[:INFLOW]-(:Hyperedge {status: 'ACTIVE'}) }) AS ready"
+    )}
+    blocked = find_blocked_nodes(nodes, edges, feedback_ids)
+    if blocked:
+        tx.run(
+            "MATCH (n:ServiceNode) WHERE n.id IN $ids SET n.status = 'BLOCKED'", ids=sorted(blocked)
+        ).consume()
+
+
 def apply_hotswap_neo4j(driver, edges):
     """
-    Atomically replaces the hyperedges and restores readiness from completed sources. A loop that
-    keeps the ID of its feedback hyperedge keeps its round count.
+    Atomically replaces the hyperedges, restores readiness from completed sources, and updates which
+    nodes are blocked by a failure. A loop that keeps the ID of its feedback hyperedge keeps its round count.
     """
     feedback_ids = detect_feedback_edges(edges)
     t0 = time.perf_counter_ns()
@@ -574,6 +630,7 @@ def apply_hotswap_neo4j(driver, edges):
             "SET e.status = 'ACTIVE', "
             "    e.ack_status = CASE WHEN e.is_blocking THEN 'CONFIRMED' ELSE 'ASYNC_EMITTED' END"
         ).consume()
+        _update_blocked_nodes(tx, edges, feedback_ids)
         tx.commit()
     return round((time.perf_counter_ns() - t0) / 1e6, 3)
 

@@ -515,12 +515,14 @@ class _FakeNeo4j:
                 self.writes.append((query, params))
             return _FakeResult([{"node_refs": [[node["id"], str(node["id"])] for node in self.nodes]}])
         if query.startswith(("MERGE", "MATCH (e:Hyperedge) DETACH DELETE")) or any(
-            marker in query for marker in ("CREATE (", "SET e.status = 'ACTIVE'")
+            marker in query for marker in ("CREATE (", "SET e.status = 'ACTIVE'", "SET n.status = 'BLOCKED'")
         ):
             self.writes.append((query, params))
             return _FakeResult([])
         if "coalesce(e.rounds, 0) > 0" in query:
             return _FakeResult(self.loops)
+        if " AS ready" in query:
+            return _FakeResult([{"status": "PENDING", "join_mode": "ALL", "ready": False, **node} for node in self.nodes])
         if "ControlPolicy" in query:
             return _FakeResult([self.policy] if self.policy else [])
         if "ExecutionRecord" in query:
@@ -674,6 +676,37 @@ class TestNorthboundEndpoints(_NorthboundServer):
         self.assertEqual(sorted(created), [1, 2])
         self.assertEqual((created[1]["is_blocking"], created[1]["is_feedback"]), (True, False))
         self.assertEqual((created[2]["is_blocking"], created[2]["is_feedback"]), (False, True))
+
+    def test_post_hotswap_blocks_nodes_that_depend_on_a_failed_node(self):
+        edges = [{"id": 1, "label": "E", "source": 0, "destinations": [1]}]
+        for status, expected in (("FAILED", [[1]]), ("COMPLETED", [])):
+            with self.subTest(status=status):
+                self.driver.nodes[0]["status"] = status
+                self.driver.writes.clear()
+                self.assertEqual(self._request("/hotswap", {"edges": edges})[0], 200)
+                blocked = [params["ids"] for query, params in self.driver.writes if "SET n.status = 'BLOCKED'" in query]
+                self.assertEqual(blocked, expected)
+
+    def test_find_blocked_nodes(self):
+        from scripts.northbound_api import find_blocked_nodes
+
+        def edge(edge_id, sources, *destinations):
+            return {"id": edge_id, "sources": sources, "destinations": list(destinations)}
+
+        chain = [edge(1, [0], 1), edge(2, [1], 2)]
+        backup = [edge(1, [0], 2), edge(2, [1], 2)]
+        for name, statuses, mode, edges, feedback_ids, expected in (
+            ("a chain", ["FAILED", "PENDING", "PENDING"], "ALL", chain, set(), {1, 2}),
+            ("nothing failed", ["COMPLETED", "PENDING", "PENDING"], "ALL", chain, set(), set()),
+            ("a node that has started", ["FAILED", "RUNNING", "PENDING"], "ALL", chain, set(), set()),
+            ("ALL with one failed source", ["FAILED", "PENDING", "PENDING"], "ALL", backup, set(), {2}),
+            ("ANY with one failed source", ["FAILED", "PENDING", "PENDING"], "ANY", backup, set(), set()),
+            ("ANY with only failed sources", ["FAILED", "FAILED", "PENDING"], "ANY", backup, set(), {2}),
+            ("a feedback hyperedge", ["PENDING", "PENDING", "FAILED"], "ALL", chain + [edge(3, [2], 0)], {3}, set()),
+        ):
+            with self.subTest(name):
+                nodes = {i: {"status": status, "join_mode": mode, "ready": False} for i, status in enumerate(statuses)}
+                self.assertEqual(find_blocked_nodes(nodes, edges, feedback_ids), expected)
 
     def test_post_hotswap_stores_loop_goals_and_keeps_the_count(self):
         self.driver.nodes[1]["json_fields"] = '{"error": "number"}'

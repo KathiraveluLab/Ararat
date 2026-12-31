@@ -681,6 +681,8 @@ When Neo4j is running, `scripts/northbound_api.py` exposes `GET /health`, `GET /
 
 `POST /hotswap` replaces the full hyperedge list. Send `{"edges": []}` to remove all hyperedges while keeping the service nodes.
 
+A hot-swap also decides again which waiting nodes are `BLOCKED`. A node that no longer depends on a failed node goes back to `PENDING`, so `--resume` can run it. A waiting node that now depends on a failed one becomes `BLOCKED`. Nodes that are running, completed or failed keep their status.
+
 `GET /topology` includes `is_feedback` on an edge when its workflow or hot-swap supplied an explicit `true` or `false`. Clients can pass those values back to `POST /hotswap` to preserve the choices. An omitted or `null` value in the request lets Ararat determine whether the edge closes a loop. Workflows stored by older versions must be reloaded from their source to recover explicit choices.
 
 An edge that sets `until` or `max_rounds` has these too, in the form `POST /hotswap` accepts, and `loop` with the `rounds` so far and why the loop has `ended` (`null` while it goes on). `POST /hotswap` ignores `loop` and keeps the stored count.
