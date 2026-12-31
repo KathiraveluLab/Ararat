@@ -646,6 +646,39 @@ pixi run --locked python -m unittest discover -s tests -p test_neo4j_worker_reco
 
 With the same variables, `-p test_worker_interruptions.py` runs the tests for lost claims and dropped connections, and `-p test_service_limits.py` those for timeouts and retries.
 
+### Running several workers
+
+Start the same command in several terminals, or on several machines, to run nodes in parallel. Load the workflow once, then let every worker join with `--resume`:
+
+```bash
+pixi run mojo main.mojo workflow.yaml --backend neo4j --iterations 0
+pixi run mojo main.mojo --resume --iterations 100 &
+pixi run mojo main.mojo --resume --iterations 100 &
+```
+
+A worker takes the first ready node. If another worker was faster, it moves to a random place among the first 16 ready nodes and keeps to that place from then on, so workers get out of each other's way after their first collision. One worker alone always takes the nodes in order.
+
+Most of the time of a short step is spent waiting for answers from Neo4j. A step therefore sends as few messages as it can:
+
+| Round trip | What it does |
+| --- | --- |
+| Claim | Finds a ready node, locks it, checks again that it is ready, and claims it. The reply also says whether claims of other workers have expired. Only then, or when no node is ready, the worker sends more queries to recover them. |
+| Begin | Opens the transaction for the result. |
+| Save | Checks that the claim still holds, and saves the result, the execution record and the hyperedges that become active, all in one query. |
+| Commit | Makes the result and its record visible together. |
+
+A service adds one for each renewal of its claim. The end of a round of a loop adds two, or up to four if the loop has a goal. `tests/test_round_trips.py` checks these numbers, so that a new query in a step does not go unnoticed:
+
+```bash
+ARARAT_RECOVERY_TEST_URI=bolt://localhost:7687 \
+ARARAT_RECOVERY_TEST_PASSWORD=your-test-password \
+pixi run --locked python -m unittest discover -s tests -p test_round_trips.py
+```
+
+If you add a query to a step, first see whether it fits into one of the four. With the same variables, `-p test_worker_contention.py` lets six workers fight for the same nodes and joins, and checks that each node runs once and each hyperedge is activated once.
+
+The order inside the save matters. The node is locked before its claim is checked, so no other worker can recover it in between. The node is marked `COMPLETED` before its hyperedges are locked, and a hyperedge is locked before the other sources are looked at. So of several sources that finish together, the last one sees all others and activates the hyperedge. The hyperedges are locked in the order of their IDs, so two workers never wait for each other.
+
 ## 2. Programmatic Initialization (Mojo API)
 
 You can construct `WorkflowNode` and `Hyperedge` primitives directly in Mojo using explicit ownership transfer (`^`):
@@ -854,7 +887,9 @@ Both versions run in turns on the same machine and database, and change places e
 | `same` | The whole interval is within `--margin`, 10% by default. |
 | `unclear` | Neither of the two. The difference may be real, but these rounds do not prove it. |
 
-The interval is wide on a busy machine. More `--rounds` make it narrower. A full run takes about 15 minutes. `4 workers` also checks that every task ran exactly once, and the script stops with an error if one did not.
+The interval is wide on a busy machine. More `--rounds` make it narrower. A full run takes about 15 minutes. `4 workers` also checks that every task ran exactly once, and the script stops with an error if one did not. With `4 workers in one slot`, all of them try to claim the same task first, like workers started with `main.mojo`.
+
+The second table shows how often an operation waits for an answer from Neo4j. For several workers this is per task, with the claims that another worker won. These numbers do not depend on how fast the machine is, so look there first if something got slower. They are counted in a round of their own, through a proxy, because it would falsify the times.
 
 The placement results are scores, chosen hosts, tier counts, and energy, carbon and cost figures. They do not depend on the machine, so both versions have to give exactly the same, and so do the result files in `scripts/` that the figures are drawn from. If one differs, its name is printed and the exit code is 1.
 
@@ -862,7 +897,7 @@ The placement results are scores, chosen hosts, tier counts, and energy, carbon 
 | --- | --- |
 | `--rounds <n>` | How often each version is measured. The default is 15, the minimum is 8. |
 | `--margin <x>` | The change that does not matter, `0.1` for 10%. |
-| `--only <name>` | Measure only this, such as `fork_join`, `load`, `workers` or `http`. Can be repeated. |
+| `--only <name>` | Measure only this, such as `fork_join`, `load`, `workers`, `workers_same_slot` or `http`. Can be repeated. |
 | `--results-only` | Compare only the placement results. This needs no database. |
 | `--fail-on-slower` | Exit with 1 also if something is slower. |
 | `--json <file>` | Save the report with every sample, the commits, and the versions of Mojo, Python and Neo4j. |
