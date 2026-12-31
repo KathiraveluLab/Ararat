@@ -587,15 +587,20 @@ class TestSweeps(ActiveRunTest):
         return self.start(path, "--sweep", "x=1,2,3", *arguments)
 
     def test_nothing_gets_between_the_runs_of_a_sweep(self):
-        self.hold("S3")
+        self.hold("S1", "S2", "S3")
         sweep = self.sweep()
-        self.wait_until_started("S1", sweep)
         other, second = self.program(), self.workflow("B", 1, services=False)
-        tries = 0
-        while "S3" not in self.started() and sweep.process.poll() is None:  # During several runs, and between them.
+
+        def refuse():
             self.assertIn(f"{REFUSED} 'Study S' is still running", other.ask("load", second))
-            tries += 1
-        self.assertGreater(tries, 3)
+
+        self.wait_until_started("S1", sweep)
+        for name, following in (("S1", "S2"), ("S2", "S3")):
+            refuse()  # During a run,
+            self.release(name)
+            while following not in self.started() and sweep.process.poll() is None:  # and until the next one has started.
+                refuse()
+        refuse()
         self.release("S3")
         code, output = sweep.end()
         self.assertEqual(code, 0, output)
