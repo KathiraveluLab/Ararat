@@ -1,6 +1,7 @@
 from src.core.node import Node
 from src.core.link import Link
 from src.core.service import Service
+from src.optimization.policy_weights import PolicyWeights
 from std.collections import List
 
 struct FineGrainedHeuristic:
@@ -142,7 +143,7 @@ struct FineGrainedHeuristic:
         and optional energy, carbon, and cost policy penalties.
         """
         var optimal_node_id: Int = -1
-        var highest_score: Float64 = -1e9
+        var highest_score: Float64 = 0.0
         
         for i in range(len(nodes)):
             var node = nodes[i].copy()
@@ -151,7 +152,8 @@ struct FineGrainedHeuristic:
                     var current_score = self.score_node_with_policy(
                         node, links, service, lambda_w, mu_w, eta_w, carbon_w, kappa_w
                     )
-                    if current_score > highest_score:
+                    # Large weights can push the score of every host that fits far below zero.
+                    if optimal_node_id == -1 or current_score > highest_score:
                         highest_score = current_score
                         optimal_node_id = node.id
         
@@ -168,15 +170,8 @@ struct FineGrainedHeuristic:
         Dispatches placement using one of Ararat's five named scheduling policies:
         LATENCY_FIRST, ENERGY_AWARE, CARBON_AWARE, COST_AWARE, or BALANCED_GREEN.
         """
-        if policy_name == "ENERGY_AWARE":
-            return self.allocate_service(nodes, links, service, 0.5, 0.01, 3.0, 0.0, 0.0)
-        elif policy_name == "CARBON_AWARE":
-            return self.allocate_service(nodes, links, service, 0.5, 0.01, 0.0, 10.0, 0.0)
-        elif policy_name == "COST_AWARE":
-            return self.allocate_service(nodes, links, service, 0.5, 0.01, 0.0, 0.0, 350.0)
-        elif policy_name == "BALANCED_GREEN":
-            return self.allocate_service(nodes, links, service, 0.5, 0.01, 2.5, 5.0, 120.0)
-        return self.allocate_service(nodes, links, service, 0.5, 0.01, 0.0, 0.0, 0.0)
+        var w = PolicyWeights.of(policy_name)
+        return self.allocate_service(nodes, links, service, w.lambda_w, w.mu_w, w.eta_w, w.carbon_w, w.kappa_w)
 
     def calculate_serving_time(mut self, transmission_time: Float64, processing_time: Float64) -> Float64:
         """

@@ -16,8 +16,8 @@ from src.core.loop_goal import check_loop_goals
 from src.core.loops import find_loops
 from src.controller.edge_store import check_endpoints, check_stored_goals, describe_loops, finish_round, reopen_ended_loops, replace_edges
 from src.sim.topology import EuropeanCoreTopology
-from src.optimization.placement import BANDWIDTH_SAFETY_FACTOR, place_services
-from src.core.service import Service
+from src.optimization.policy_weights import PolicyWeights
+from src.controller.placement_store import place_nodes, place_restarted_nodes, save_hosts, save_needs
 from src.core.run_policy import RunPolicy
 
 
@@ -184,28 +184,15 @@ struct Neo4jOrchestrator:
         Persists the active placement policy and default objective weights into Neo4j
         as a singleton :ControlPolicy vertex matching northbound_api.py and heuristics.mojo.
         """
-        var eta_w: Float64 = 0.0
-        var carbon_w: Float64 = 0.0
-        var kappa_w: Float64 = 0.0
-        if policy == "ENERGY_AWARE":
-            eta_w = 3.0
-        elif policy == "CARBON_AWARE":
-            carbon_w = 10.0
-        elif policy == "COST_AWARE":
-            kappa_w = 350.0
-        elif policy == "BALANCED_GREEN":
-            eta_w = 2.5
-            carbon_w = 5.0
-            kappa_w = 120.0
-
+        var weights = PolicyWeights.of(policy)
         var session = self.driver.session()
         var params = Python.dict()
         params["policy"] = policy
-        params["lambda_w"] = 0.5
-        params["mu_w"] = 0.01
-        params["eta_w"] = eta_w
-        params["carbon_w"] = carbon_w
-        params["kappa_w"] = kappa_w
+        params["lambda_w"] = weights.lambda_w
+        params["mu_w"] = weights.mu_w
+        params["eta_w"] = weights.eta_w
+        params["carbon_w"] = weights.carbon_w
+        params["kappa_w"] = weights.kappa_w
         session.run(
             "MERGE (p:ControlPolicy {id: 'active'}) "
             "SET p.policy = $policy, p.lambda_w = $lambda_w, p.mu_w = $mu_w, "
@@ -215,82 +202,34 @@ struct Neo4jOrchestrator:
         session.close()
         print("[Neo4j Orchestrator] Active placement policy set to: " + policy)
 
-    def place_workflow_on_topology(self, nodes: List[WorkflowNode], policy: String = "LATENCY_FIRST") raises:
+    def place_workflow_on_topology(self, nodes: List[WorkflowNode]) raises:
         """
         Places the workflow on EuropeanCoreTopology under the active placement policy, using the
         CPU, memory and bandwidth each node asks for. Saves the hosts (:NetworkNode) and links
         (:LINK) with what is left of them, and a :MAPPED_TO binding per placed node with what it
         reserved. Warns about each node that no host has room for.
         """
-        var topo = EuropeanCoreTopology()
-        var services = List[Service]()
-        for i in range(len(nodes)):
-            services.append(nodes[i].service())
-        var host_ids = place_services(topo.nodes, topo.links, services, policy)
-
         self.ensure_indexes()
+        var topology = EuropeanCoreTopology()
         var session = self.driver.session()
-        session.run("MATCH (n:NetworkNode) DETACH DELETE n")
-        var node_q = (
-            "CREATE (:NetworkNode {id: $id, name: $name, cpu_capacity: $cpu_cap, "
-            "memory_capacity: $mem_cap, available_cpu: $cpu_avail, available_memory: $mem_avail, "
-            "node_type: $type})"
-        )
-        for i in range(len(topo.nodes)):
-            var net_node = topo.nodes[i].copy()
-            var p = Python.dict()
-            p["id"] = net_node.id
-            p["name"] = net_node.node_type
-            p["cpu_cap"] = net_node.cpu_capacity
-            p["mem_cap"] = net_node.memory_capacity
-            p["cpu_avail"] = net_node.available_cpu
-            p["mem_avail"] = net_node.available_memory
-            p["type"] = "EDGE"
-            session.run(node_q, p)
-
-        var link_q = (
-            "MATCH (src:NetworkNode {id: $src}), (dst:NetworkNode {id: $dst}) "
-            "CREATE (src)-[:LINK {bandwidth: $bw, available_bandwidth: $bw_avail, latency: $lat}]->(dst)"
-        )
-        for i in range(len(topo.links)):
-            var lnk = topo.links[i].copy()
-            var lp = Python.dict()
-            lp["src"] = lnk.source_id
-            lp["dst"] = lnk.dest_id
-            lp["bw"] = lnk.bandwidth
-            lp["bw_avail"] = lnk.available_bandwidth
-            lp["lat"] = lnk.latency
-            session.run(link_q, lp)
-
-        var mapped_cnt: Int = 0
-        for i in range(len(services)):
-            var bandwidth = services[i].bandwidth_required * BANDWIDTH_SAFETY_FACTOR
-            if host_ids[i] == -1:
-                print(
-                    "   [Placement Warning] Node " + String(services[i].id) + " (" + services[i].service_type
-                    + ") was not placed: no host has " + String(services[i].cpu_required) + " CPU, "
-                    + String(services[i].memory_required) + " MB memory and " + String(bandwidth)
-                    + " Mbps on one link free"
-                )
-                continue
-            var mp = Python.dict()
-            mp["sid"] = services[i].id
-            mp["nid"] = host_ids[i]
-            mp["cpu"] = services[i].cpu_required
-            mp["memory"] = services[i].memory_required
-            mp["bandwidth"] = bandwidth
-            session.run(
-                "MATCH (s:ServiceNode {id: $sid}), (n:NetworkNode {id: $nid}) "
-                "CREATE (s)-[:MAPPED_TO {cpu: $cpu, memory: $memory, bandwidth: $bandwidth}]->(n)",
-                mp,
+        try:
+            var tx = session.begin_transaction()
+            # A policy switch locks the nodes as well, so it comes either before this or after it.
+            tx.run(
+                "MATCH (n:ServiceNode) WITH n ORDER BY n.id "
+                "SET n._placement_lock = true REMOVE n._placement_lock"
+            ).consume()
+            save_hosts(tx, topology.nodes, topology.links)
+            save_needs(tx, nodes)
+            var report = place_nodes(tx, only_waiting=False)
+            tx.commit()
+            report.print_warnings()
+            print(
+                "[Neo4j Orchestrator] Placed " + String(len(nodes) - len(report.unplaced)) + " of " + String(len(nodes))
+                + " ServiceNodes onto physical topology (policy=" + report.policy + ")."
             )
-            mapped_cnt += 1
-
-        session.close()
-        print(
-            "[Neo4j Orchestrator] Placed " + String(mapped_cnt) + " of " + String(len(services))
-            + " ServiceNodes onto physical topology (policy=" + policy + ")."
-        )
+        finally:
+            session.close()
 
     def initialize_workflow_from_yaml(
         self, yaml_path: String, place_topology: Bool = False, settings: Dict[String, String] = Dict[String, String]()
@@ -306,7 +245,7 @@ struct Neo4jOrchestrator:
         self.initialize_workflow(workflow[0], workflow[1])
         self.set_active_policy(policy)
         if place_topology:
-            self.place_workflow_on_topology(workflow[0], policy)
+            self.place_workflow_on_topology(workflow[0])
         _ = self.check_cycles()
 
     def hot_swap_topology(self, new_edges: List[Hyperedge]) raises:
@@ -463,6 +402,7 @@ struct Neo4jOrchestrator:
                         params,
                     ).consume()
                     self._record_execution_provenance(tx, node_id, worker, "FAILED", "", "worker_lost")
+                    place_restarted_nodes(tx)
                 else:
                     self._fail_claimed_node(tx, node_id, worker, "worker_lost")
                 tx.commit()
@@ -969,6 +909,10 @@ struct Neo4jOrchestrator:
                     "SET n.json_output = $json_output, n.json_execution_id = n.execution_id",
                     json_params,
                 ).consume()
+            for i in range(len(records)):
+                if Bool(records[i]["is_feedback"]):  # A new round. The record above still names the old host.
+                    place_restarted_nodes(tx)
+                    break
             tx.commit()
             print("   [Control Plane] Node " + String(node_id) + " marked COMPLETED.")
             for i in range(len(records)):
