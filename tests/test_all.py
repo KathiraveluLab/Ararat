@@ -317,6 +317,8 @@ class _Session:
             self.claimed = True
             return _Result([{"id": 0, "name": "Worker", "platform": "local", "image": IMAGE,
                              "claim_token": "test-claim", "json_io": False}])
+        if query.endswith("RETURN r.run_id AS run_id"):  # The run of this worker is still the one that is loaded.
+            return _Result([{"run_id": params["run_id"]}])
         if "SET n.claim_expires_ms = now + $lease_ms" in query:
             return _Result([{"id": 0}])
         if "RETURN n.claimed_by AS worker" in query:
@@ -343,7 +345,7 @@ class _Driver:
     def verify_connectivity(self):
         pass
 
-    def session(self):
+    def session(self, **config):
         return _Session()
 
     def close(self):

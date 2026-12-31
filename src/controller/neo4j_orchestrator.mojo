@@ -3,6 +3,7 @@ from std.collections import Dict, List
 from src.infra.launcher import ServiceLauncher, command_line, is_claim_lost, output_summary
 from src.infra.fingerprint import Fingerprint
 from src.infra.saved_results import SavedResult, try_find, try_save
+from src.controller.active_run import ActiveRun, is_run_lost
 from src.controller.neo4j_results import Neo4jResults
 from src.controller.run_summary import NodeState, describe_unfinished, find_blockers, print_run_summary
 from src.infra.json_exchange import JsonExchange, JsonProducer, add_producer, combine_inputs, describe_inputs
@@ -54,6 +55,7 @@ struct Neo4jOrchestrator:
     var failed_passes: Int    # Passes in a row that ended with a database error.
     var claiming_token: String  # Set while it is not known whether a claim was made.
     var use_saved: Bool       # Take saved results of nodes that set reuse.
+    var run: ActiveRun        # Which workflow this worker belongs to.
 
     def __init__(
         out self, uri: String, auth_user: String, auth_pass: String, lease_ms: Int = 30_000, reconnect_ms: Int = 60_000,
@@ -81,12 +83,14 @@ struct Neo4jOrchestrator:
         var auth = builtins.tuple(auth_list)
         self.driver = neo4j.GraphDatabase.driver(uri, auth=auth)
         self.launcher = ServiceLauncher()
+        self.run = ActiveRun(self.driver, lease_ms)
         print("[Neo4j Orchestrator] Connected to Neo4j database at: " + uri)
 
-    def close(self) raises:
+    def close(mut self) raises:
         """
-        Closes the active database connection.
+        Signs off from the workflow, so that another one can be loaded, and closes the database connection.
         """
+        self.run.close()
         self.driver.close()
         print("[Neo4j Orchestrator] Database connection closed.")
 
@@ -105,13 +109,17 @@ struct Neo4jOrchestrator:
         session.run("CREATE INDEX exec_record_id IF NOT EXISTS FOR (r:ExecutionRecord) ON (r.execution_id)")
         session.close()
 
-    def initialize_workflow(self, nodes: List[WorkflowNode], edges: List[Hyperedge]) raises:
+    def initialize_workflow(
+        mut self, nodes: List[WorkflowNode], edges: List[Hyperedge], replace: Bool = False, workflow_name: String = ""
+    ) raises:
         """
         Replaces the saved DHG workflow (ServiceNodes and intermediate Hyperedge vertices) in Neo4j
         in one transaction, so workers see either the old workflow or the complete new one.
         Initializes all ServiceNodes to PENDING, forward hyperedges to IDLE, and cycle-closing
         feedback hyperedges (see detect_feedback_edges) to ACTIVE (is_feedback=true) so closed-loop workflows
         bootstrap without deadlocking the entry node.
+        Raises an error if another process still works on the saved workflow, unless replace is set.
+        After this the orchestrator only works on the workflow that it loaded.
         """
         var declared_ids = List[Int]()
         var json_fields = Dict[Int, String]()
@@ -126,15 +134,11 @@ struct Neo4jOrchestrator:
             if nodes[i].reuse.enabled:
                 Neo4jResults(self.driver).prepare()
                 break
-        var session = self.driver.session()
+        var session = self.driver.session(notifications_min_severity="OFF")
         try:
-            var tx = session.begin_transaction()
-            # Workers must never see a node without its hyperedges. Lock the old nodes
-            # in the same order as a hot-swap, so a busy worker finishes its write first.
-            tx.run(
-                "MATCH (n:ServiceNode) WITH n ORDER BY n.id "
-                "SET n._load_lock = true REMOVE n._load_lock"
-            ).consume()
+            # Workers must never see a node without its hyperedges. This locks the old nodes,
+            # so a busy worker finishes its write first.
+            var tx = self.run.begin_load(session, len(nodes), workflow_name, replace)
             tx.run("MATCH (n:ServiceNode) DETACH DELETE n")
             tx.run("MATCH (e:Hyperedge) DETACH DELETE e")
             tx.run("MATCH (r:ExecutionRecord) DETACH DELETE r")
@@ -150,7 +154,7 @@ struct Neo4jOrchestrator:
                 "image: $image, join_mode: $join_mode, retry_on_worker_loss: $retry_on_worker_loss, "
                 "json_io: $json_io, json_input: $json_input, json_fields: $json_fields, status: 'PENDING', last_output: '', "
                 "timeout_ms: $timeout_ms, max_attempts: $max_attempts, retry_delay_ms: $retry_delay_ms, "
-                "arguments: $arguments, parameters: $parameters, reuse: $reuse, reuse_files: $reuse_files})"
+                "arguments: $arguments, parameters: $parameters, reuse: $reuse, reuse_files: $reuse_files, run_id: $run_id})"
             )
             for i in range(len(nodes)):
                 var node = nodes[i].copy()
@@ -171,10 +175,12 @@ struct Neo4jOrchestrator:
                 params["parameters"] = node.parameters
                 params["reuse"] = node.reuse.enabled
                 params["reuse_files"] = node.reuse.files
+                params["run_id"] = self.run.loading
                 tx.run(create_node_q, params)
 
             replace_edges(tx, edges, feedback_ids)
             tx.commit()
+            self.run.loaded(workflow_name)
         finally:
             session.close()
         print("[Neo4j Orchestrator] Initialized workflow in Neo4j (" + String(len(nodes)) + " nodes, " + String(len(edges)) + " hyperedges).")
@@ -199,6 +205,8 @@ struct Neo4jOrchestrator:
             kappa_w = 120.0
 
         var session = self.driver.session()
+        var tx = session.begin_transaction()
+        self.run.lock_in(tx)
         var params = Python.dict()
         params["policy"] = policy
         params["lambda_w"] = 0.5
@@ -206,12 +214,13 @@ struct Neo4jOrchestrator:
         params["eta_w"] = eta_w
         params["carbon_w"] = carbon_w
         params["kappa_w"] = kappa_w
-        session.run(
+        tx.run(
             "MERGE (p:ControlPolicy {id: 'active'}) "
             "SET p.policy = $policy, p.lambda_w = $lambda_w, p.mu_w = $mu_w, "
             "p.eta_w = $eta_w, p.carbon_w = $carbon_w, p.kappa_w = $kappa_w",
             params,
         )
+        tx.commit()
         session.close()
         print("[Neo4j Orchestrator] Active placement policy set to: " + policy)
 
@@ -230,7 +239,9 @@ struct Neo4jOrchestrator:
 
         self.ensure_indexes()
         var session = self.driver.session()
-        session.run("MATCH (n:NetworkNode) DETACH DELETE n")
+        var tx = session.begin_transaction()
+        self.run.lock_in(tx)
+        tx.run("MATCH (n:NetworkNode) DETACH DELETE n")
         var node_q = (
             "CREATE (:NetworkNode {id: $id, name: $name, cpu_capacity: $cpu_cap, "
             "memory_capacity: $mem_cap, available_cpu: $cpu_avail, available_memory: $mem_avail, "
@@ -246,7 +257,7 @@ struct Neo4jOrchestrator:
             p["cpu_avail"] = net_node.available_cpu
             p["mem_avail"] = net_node.available_memory
             p["type"] = "EDGE"
-            session.run(node_q, p)
+            tx.run(node_q, p)
 
         var link_q = (
             "MATCH (src:NetworkNode {id: $src}), (dst:NetworkNode {id: $dst}) "
@@ -260,7 +271,7 @@ struct Neo4jOrchestrator:
             lp["bw"] = lnk.bandwidth
             lp["bw_avail"] = lnk.available_bandwidth
             lp["lat"] = lnk.latency
-            session.run(link_q, lp)
+            tx.run(link_q, lp)
 
         var mapped_cnt: Int = 0
         for i in range(len(services)):
@@ -279,13 +290,14 @@ struct Neo4jOrchestrator:
             mp["cpu"] = services[i].cpu_required
             mp["memory"] = services[i].memory_required
             mp["bandwidth"] = bandwidth
-            session.run(
+            tx.run(
                 "MATCH (s:ServiceNode {id: $sid}), (n:NetworkNode {id: $nid}) "
                 "CREATE (s)-[:MAPPED_TO {cpu: $cpu, memory: $memory, bandwidth: $bandwidth}]->(n)",
                 mp,
             )
             mapped_cnt += 1
 
+        tx.commit()
         session.close()
         print(
             "[Neo4j Orchestrator] Placed " + String(mapped_cnt) + " of " + String(len(services))
@@ -293,17 +305,18 @@ struct Neo4jOrchestrator:
         )
 
     def initialize_workflow_from_yaml(
-        self, yaml_path: String, place_topology: Bool = False, settings: Dict[String, String] = Dict[String, String]()
+        mut self, yaml_path: String, place_topology: Bool = False, settings: Dict[String, String] = Dict[String, String](),
+        replace: Bool = False,
     ) raises:
         """
         Parses a YAML workflow definition and initializes nodes, hyperedges, and placement policy in Neo4j,
         optionally materializing physical :NetworkNode placement (:MAPPED_TO) bindings. The settings replace
-        the values of the file's parameters.
+        the values of the file's parameters. See initialize_workflow for replace.
         """
         var parser = WorkflowParser(settings)
         var workflow = parser.load_with_policy_from_yaml(yaml_path)
         var policy = workflow[2].copy()
-        self.initialize_workflow(workflow[0], workflow[1])
+        self.initialize_workflow(workflow[0], workflow[1], replace, parser.workflow_name)
         self.set_active_policy(policy)
         if place_topology:
             self.place_workflow_on_topology(workflow[0], policy)
@@ -329,6 +342,7 @@ struct Neo4jOrchestrator:
                 "SET n._hotswap_lock = true REMOVE n._hotswap_lock "
                 "RETURN collect([n.id, elementId(n)]) AS node_refs"
             ).single()["node_refs"])
+            self.run.check_in(tx)  # From here on, the locks keep the run from being replaced.
             if not Bool(observed_nodes.__eq__(locked_nodes)):
                 raise Error("[Neo4j Orchestrator Error] The workflow changed during the hot-swap. Refresh the topology and retry.")
             var locked_ids = builtins.list(locked_nodes)
@@ -398,7 +412,7 @@ struct Neo4jOrchestrator:
         For a json_io node, the same statement reads its inputs and notes the executions they came from.
         """
         var builtins = Python.import_module("builtins")
-        var ready = self._ready_condition()
+        var ready = self._ready_condition() + self.run.node_condition()
         var claim_query = (
             "MATCH (n:ServiceNode {status: 'PENDING'}) WHERE " + ready +
             "WITH collect(n)[0..$window] AS cands "
@@ -420,6 +434,7 @@ struct Neo4jOrchestrator:
         params["window"] = window
         params["claim_token"] = token if token != "" else _new_token()
         params["lease_ms"] = self.lease_ms
+        params["run_id"] = self.run.run_id
 
         for _attempt in range(3):
             var result = session.run(claim_query, params)
@@ -427,7 +442,7 @@ struct Neo4jOrchestrator:
             if len(records) > 0:
                 return records[0]
             var check_res = session.run(
-                "MATCH (n:ServiceNode {status: 'PENDING'}) WHERE " + ready + "RETURN count(n) AS cnt"
+                "MATCH (n:ServiceNode {status: 'PENDING'}) WHERE " + ready + "RETURN count(n) AS cnt", params
             )
             var cnt_list = builtins.list(check_res)
             if len(cnt_list) == 0 or atol(String(cnt_list[0]["cnt"])) == 0:
@@ -437,10 +452,13 @@ struct Neo4jOrchestrator:
     def recover_expired_claims(self, session: PythonObject) raises -> Int:
         """Reschedule opted-in nodes once, or fail the expired attempt and prune its dependents."""
         var builtins = Python.import_module("builtins")
+        var parameters = Python.dict()
+        parameters["run_id"] = self.run.run_id
         var candidates = builtins.list(session.run(
             "MATCH (n:ServiceNode {status: 'RUNNING'}) "
             "WHERE n.claim_token IS NOT NULL AND n.claim_expires_ms <= datetime.realtime().epochMillis "
-            "RETURN n.id AS id, n.claim_token AS token ORDER BY n.id"
+            + self.run.node_condition() + "RETURN n.id AS id, n.claim_token AS token ORDER BY n.id",
+            parameters,
         ))
         var recovered = 0
         for i in range(len(candidates)):
@@ -501,6 +519,13 @@ struct Neo4jOrchestrator:
         finally:
             session.close()
 
+    def join_workflow(mut self) raises -> Bool:
+        """
+        Work only on the workflow that is saved now, as a worker that did not load it. Returns False if there is none.
+        Without this, a worker that has not loaded a workflow takes the nodes of whichever one is loaded.
+        """
+        return self.run.join()
+
     def run_orchestration_loop(mut self, worker_id: String = "worker-0", worker_slot: Int = 0) raises -> Bool:
         """
         Recover expired claims, then execute and finalize at most one ready node. Returns True
@@ -509,13 +534,16 @@ struct Neo4jOrchestrator:
 
         A lost claim ends only that attempt, and a database error only this pass, once the
         database is back. Both return False and add to `interruptions`. The error is raised if
-        the database stays away for reconnect_ms, or if passes keep failing without that.
+        the database stays away for reconnect_ms, or if passes keep failing without that. It is also
+        raised, at once, if another workflow replaced the one that this worker loaded or joined.
         """
         try:
             var completed = self._run_pass(worker_id, worker_slot)
             self.failed_passes = 0
             return completed
         except error:
+            if is_run_lost(String(error)):
+                raise Error(String(error))
             self.interruptions += 1
             self.failed_passes += 1
             if self.failed_passes == MAX_DATABASE_ERRORS:
@@ -582,15 +610,19 @@ struct Neo4jOrchestrator:
     def _run_pass(mut self, worker_id: String, worker_slot: Int) raises -> Bool:
         var session = self.driver.session()
         try:
+            if self.run.run_id != "" or self.run.present:
+                self.run.stay(worker_id)
             _ = self.recover_expired_claims(session)
             var record = self._claim_or_take_up(session, worker_id, worker_slot)
             if record is None:
+                self.run.rest()
                 var message = self._describe_idle(session)
                 if message != self.idle_message:  # Polling workers get here many times a second.
                     print("   [Control Plane] " + message)
                     self.idle_message = message^
                 return False
             self.idle_message = ""
+            self.run.try_to_stay(worker_id)
 
             var node_id = Int(py=record["id"])
             var name = String(record["name"])
@@ -640,6 +672,7 @@ struct Neo4jOrchestrator:
                 finally:
                     exchange.close()
 
+            self.run.try_to_stay(worker_id)
             if not self._save_result(session, node_id, token, succeeded, output, reason, exchange.output):
                 self._give_up(node_id, name, "Worker claim expired before the result was saved")
                 return False
@@ -757,6 +790,7 @@ struct Neo4jOrchestrator:
             var graph = self._read_edges(session)
             var unfinished = describe_unfinished(nodes, graph[0], graph[1], ended_because)
             var loops = describe_loops(session)
+            self.run.check()  # Never report on a workflow that took the place of this one.
             for i in range(len(loops[0])):
                 unfinished.append(loops[0][i])
             if len(records) == 0:
@@ -858,8 +892,9 @@ struct Neo4jOrchestrator:
         # Take the write locks in ID order, then check again: another worker may have claimed one.
         var parameters = Python.dict()
         parameters["ids"] = ids
+        parameters["run_id"] = self.run.run_id
         var records = builtins.list(session.run(
-            "MATCH (downstream:ServiceNode) WHERE downstream.id IN $ids "
+            "MATCH (n:ServiceNode) WHERE n.id IN $ids " + self.run.node_condition() + "WITH n AS downstream "
             "WITH downstream ORDER BY downstream.id "
             "SET downstream._prune_lock = true REMOVE downstream._prune_lock "
             "WITH downstream WHERE downstream.status = 'PENDING' "
