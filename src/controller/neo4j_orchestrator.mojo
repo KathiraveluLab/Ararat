@@ -56,6 +56,7 @@ struct Neo4jOrchestrator:
     var failed_passes: Int    # Passes in a row that ended with a database error.
     var claiming_token: String  # Set while it is not known whether a claim was made.
     var use_saved: Bool       # Take saved results of nodes that set reuse.
+    var claim_offset: Int     # Added to the slot of this worker after another one was faster.
 
     def __init__(
         out self, uri: String, auth_user: String, auth_pass: String, lease_ms: Int = 30_000, reconnect_ms: Int = 60_000,
@@ -71,6 +72,7 @@ struct Neo4jOrchestrator:
         self.failed_passes = 0
         self.claiming_token = ""
         self.use_saved = use_saved
+        self.claim_offset = 0
         if lease_ms < 300 or lease_ms > 86_400_000:
             raise Error("Worker lease must be between 300 and 86400000 milliseconds")
         self.lease_ms = lease_ms
@@ -383,7 +385,7 @@ struct Neo4jOrchestrator:
         )
 
     def claim_next_ready_node(
-        self,
+        mut self,
         session: PythonObject,
         worker_id: String = "worker-0",
         worker_slot: Int = 0,
@@ -395,6 +397,8 @@ struct Neo4jOrchestrator:
         Cypher query. Collecting up to `window` ready candidates and indexing by
         `worker_slot % sz` prevents head-of-line collisions across concurrent workers,
         while the post-lock recheck accounts for other claims and concurrent hot-swaps.
+        A worker that still collides moves to another place in the window and stays there, so
+        workers with the same slot spread out, and a single worker keeps to the order of the nodes.
         Each claim receives a fresh token and an expiration from Neo4j's clock. A caller that
         passes its own token can still find the claim if the reply does not arrive.
         For a json_io node, the same statement reads its inputs and notes the executions they came from.
@@ -403,7 +407,7 @@ struct Neo4jOrchestrator:
         var ready = self._ready_condition()
         var claim_query = (
             "MATCH (n:ServiceNode {status: 'PENDING'}) WHERE " + ready +
-            "WITH collect(n)[0..$window] AS cands "
+            "WITH n LIMIT $window WITH collect(n) AS cands "
             "WITH cands, size(cands) AS sz "
             "WHERE sz > 0 "
             "WITH cands[$worker_slot % sz] AS n "
@@ -418,12 +422,12 @@ struct Neo4jOrchestrator:
         )
         var params = Python.dict()
         params["worker_id"] = worker_id
-        params["worker_slot"] = worker_slot
         params["window"] = window
         params["claim_token"] = token if token != "" else _new_token()
         params["lease_ms"] = self.lease_ms
 
         for _attempt in range(3):
+            params["worker_slot"] = worker_slot + self.claim_offset
             var result = session.run(claim_query, params)
             var records = builtins.list(result)
             if len(records) > 0:
@@ -434,6 +438,7 @@ struct Neo4jOrchestrator:
             var cnt_list = builtins.list(check_res)
             if len(cnt_list) == 0 or atol(String(cnt_list[0]["cnt"])) == 0:
                 break
+            self.claim_offset = Int(py=Python.import_module("random").randrange(1, max(window, 2)))
         return Python.none()
 
     def recover_expired_claims(self, session: PythonObject) raises -> Int:
@@ -538,14 +543,23 @@ struct Neo4jOrchestrator:
         """
         Claims a ready node. If the reply to the last claim was lost, first looks whether it was
         made: nobody else would run that node before the claim expires.
+
+        Also recovers expired claims. The claim itself says whether there are any, so looking for them
+        costs a query of its own only if no node was ready. Then one of them may be what this worker
+        can do next.
         """
+        var record = Python.none()
         if self.claiming_token != "":
-            var held = find_live_claim(session, self.claiming_token)
-            if held is not None:
-                self.claiming_token = ""
-                return held
-        self.claiming_token = _new_token()
-        var record = self.claim_next_ready_node(session, worker_id, worker_slot, token=self.claiming_token)
+            record = find_live_claim(session, self.claiming_token)
+        if record is None:
+            var token = _new_token()
+            self.claiming_token = token
+            record = self.claim_next_ready_node(session, worker_id, worker_slot, token=token)
+            if record is None and self.recover_expired_claims(session) > 0:
+                record = self.claim_next_ready_node(session, worker_id, worker_slot, token=token)
+        if record is not None and Bool(record.get("expired_claims", False)):
+            _ = self.recover_expired_claims(session)
+        # Only now: if the recovery fails, the next pass takes up the claim that was made here.
         self.claiming_token = ""
         return record
 
@@ -586,7 +600,6 @@ struct Neo4jOrchestrator:
     def _run_pass(mut self, worker_id: String, worker_slot: Int) raises -> Bool:
         var session = self.driver.session()
         try:
-            _ = self.recover_expired_claims(session)
             var record = self._claim_or_take_up(session, worker_id, worker_slot)
             if record is None:
                 var message = self._describe_idle(session)
