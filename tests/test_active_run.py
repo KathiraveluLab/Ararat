@@ -407,8 +407,8 @@ class TestRaces(ActiveRunTest):
     def test_one_of_several_starts_wins(self):
         programs = [self.program() for _ in range(5)]
         paths = [self.workflow(name, 3, services=False) for name in "ABCDE"]
-        for round_number in range(6):
-            if round_number == 0:  # The first starts ever: not even the constraints are there.
+        for round_number in range(10):
+            if round_number % 2 == 0:  # The first starts ever: not even the constraints are there.
                 self.query("MATCH (n) DETACH DELETE n")
                 for constraint in self.query("SHOW CONSTRAINTS YIELD name WHERE name STARTS WITH 'run_' RETURN name"):
                     self.query(f"DROP CONSTRAINT {constraint['name']}")

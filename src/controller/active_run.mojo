@@ -124,7 +124,7 @@ struct ActiveRun(Movable):
                     var message = String(error)
                     if attempt == 10 or not (_is_passing(message) or "EquivalentSchemaRuleAlreadyExists" in message):
                         raise Error(message)
-                clock.sleep(0.05 * attempt)
+                clock.sleep(0.05 * Float64(attempt))
                 attempt += 1
 
     def begin_load(mut self, session: PythonObject, nodes: Int, workflow_name: String, replace: Bool) raises -> PythonObject:
