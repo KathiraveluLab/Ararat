@@ -1,12 +1,14 @@
 from std.python import Python, PythonObject
 from std.collections import Dict, List
-from src.infra.launcher import ServiceLauncher, command_line, is_claim_lost, output_summary
+from src.infra.launcher import ServiceLauncher, command_line, is_claim_lost
 from src.infra.fingerprint import Fingerprint
 from src.infra.saved_results import SavedResult, try_find, try_save
 from src.controller.neo4j_results import Neo4jResults
 from src.controller.run_summary import NodeState, describe_unfinished, find_blockers, print_run_summary
 from src.infra.json_exchange import JsonExchange, JsonProducer, add_producer, combine_inputs, describe_inputs
+from src.controller.completion import save_completion
 from src.controller.database_wait import wait_for_database
+from src.controller.execution_record import create_execution_record, execution_record
 from src.controller.worker_lease import WorkerLease, claim_columns, find_live_claim, json_inputs, lock_claim, note_json_inputs, result_was_saved
 from src.infra.parser import WorkflowParser
 from src.core.workflow_node import WorkflowNode
@@ -456,13 +458,15 @@ struct Neo4jOrchestrator:
                 if Bool(claim["can_replay"]):
                     var params = Python.dict()
                     params["node_id"] = node_id
+                    params["worker"] = worker
+                    params["record"] = execution_record("FAILED", "", "worker_lost")
                     tx.run(
                         "MATCH (n:ServiceNode {id: $node_id}) "
                         "SET n.status = 'PENDING', n.crash_replays = 1 "
-                        "REMOVE n.claim_token, n.claim_expires_ms, n.claimed_by",
+                        "REMOVE n.claim_token, n.claim_expires_ms, n.claimed_by "
+                        "WITH n, $worker AS worker " + create_execution_record() + "RETURN n.id AS id",
                         params,
                     ).consume()
-                    self._record_execution_provenance(tx, node_id, worker, "FAILED", "", "worker_lost")
                 else:
                     self._fail_claimed_node(tx, node_id, worker, "worker_lost")
                 tx.commit()
@@ -874,79 +878,6 @@ struct Neo4jOrchestrator:
             var node_id = String(record["id"])
             print("   [Fault Isolation] -> Blocked downstream Node " + name + " (ID: " + node_id + ")")
 
-    def _record_execution_provenance(
-        self,
-        session: PythonObject,
-        node_id: Int,
-        worker_id: String,
-        status: String,
-        output: String,
-        failure_reason: String = "",
-        failure_detail: String = "",
-        json_output: Optional[String] = None,
-        reused: Optional[SavedResult] = None,
-    ) raises:
-        """
-        Appends an immutable :ExecutionRecord provenance vertex with the size and SHA-256 digest
-        of the complete output, UTC timestamp, worker identity, runtime image, and active
-        placement policy. A failed attempt has no output, so its record has no digest or size.
-        A json_io node's record also has the size and digest of its JSON output, and a :USED
-        relationship to each execution whose JSON output it read. A reused result has the digest of what
-        the service printed when it ran, and `reused_from` says which execution that was.
-        """
-        var hashlib = Python.import_module("hashlib")
-        var dt_mod = Python.import_module("datetime")
-        var builtins = Python.import_module("builtins")
-
-        var sha256_hex = Python.none()
-        var out_len = Python.none()
-        if reused:
-            sha256_hex = PythonObject(reused.value().stdout_sha256)
-            out_len = PythonObject(reused.value().stdout_bytes)
-        elif status == "COMPLETED":
-            var raw_bytes = builtins.str(output).encode("utf-8")
-            sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
-            out_len = builtins.len(raw_bytes)
-        var json_sha256 = Python.none()
-        var json_bytes = Python.none()
-        if json_output:
-            var raw_json = builtins.str(json_output.value()).encode("utf-8")
-            json_sha256 = hashlib.sha256(raw_json).hexdigest()
-            json_bytes = builtins.len(raw_json)
-        var ts_utc = dt_mod.datetime.now(dt_mod.timezone.utc).isoformat()
-
-        var prov_query = (
-            "MATCH (n:ServiceNode {id: $node_id}) "
-            "OPTIONAL MATCH (p:ControlPolicy {id: 'active'}) "
-            "CREATE (n)-[:EXECUTED]->(r:ExecutionRecord {"
-            "node_id: n.id, node_name: n.name, worker_id: $worker_id, "
-            "status: $status, timestamp_utc: $ts, output_sha256: $sha256, "
-            "output_bytes: $out_bytes, platform: n.platform, image: n.image, "
-            "policy: coalesce(p.policy, 'LATENCY_FIRST'), failure_reason: $failure_reason, "
-            "failure_detail: $failure_detail, "
-            "execution_id: n.execution_id, json_sha256: $json_sha256, json_bytes: $json_bytes, "
-            "arguments: coalesce(n.arguments, ''), parameters: coalesce(n.parameters, ''), "
-            "reused_from: $reused_from, reused_worker: $reused_worker, reused_time: $reused_time}) "
-            "WITH r, n.json_input_executions AS inputs WHERE inputs IS NOT NULL "
-            "MATCH (used:ExecutionRecord) WHERE used.execution_id IN inputs "
-            "CREATE (r)-[:USED]->(used)"
-        )
-        var params = Python.dict()
-        params["node_id"] = node_id
-        params["worker_id"] = worker_id
-        params["status"] = status
-        params["ts"] = ts_utc
-        params["sha256"] = sha256_hex
-        params["out_bytes"] = out_len
-        params["failure_reason"] = failure_reason
-        params["failure_detail"] = failure_detail
-        params["json_sha256"] = json_sha256
-        params["json_bytes"] = json_bytes
-        params["reused_from"] = reused.value().execution_id if reused else String("")
-        params["reused_worker"] = reused.value().worker_id if reused else String("")
-        params["reused_time"] = reused.value().finished_at if reused else String("")
-        session.run(prov_query, params).consume()
-
     def _mark_node_completed(
         self, session: PythonObject, node_id: Int, claim_token: String, output: String = "",
         json_output: Optional[String] = None, reused: Optional[SavedResult] = None,
@@ -954,21 +885,10 @@ struct Neo4jOrchestrator:
         """Finalize only the current attempt, together with its graph and provenance changes."""
         var tx = session.begin_transaction()
         try:
-            var claim = lock_claim(tx, node_id, claim_token, False)
-            if claim is None:
+            var records = save_completion(tx, node_id, claim_token, output, json_output, reused)
+            if records is None:
                 return False
-            var worker = String(claim["worker"])
-            var records = self._complete_and_activate(tx, node_id, output_summary(output), json_output)
-            self._record_execution_provenance(tx, node_id, worker, "COMPLETED", output, json_output=json_output, reused=reused)
-            if json_output:
-                var json_params = Python.dict()
-                json_params["node_id"] = node_id
-                json_params["json_output"] = json_output.value()
-                tx.run(
-                    "MATCH (n:ServiceNode {id: $node_id}) "
-                    "SET n.json_output = $json_output, n.json_execution_id = n.execution_id",
-                    json_params,
-                ).consume()
+            self._start_next_rounds(tx, records, node_id, json_output)
             tx.commit()
             print("   [Control Plane] Node " + String(node_id) + " marked COMPLETED.")
             for i in range(len(records)):
@@ -979,42 +899,14 @@ struct Neo4jOrchestrator:
         finally:
             tx.close()
 
-    def _complete_and_activate(
-        self, tx: PythonObject, node_id: Int, summary: String, json_output: Optional[String] = None
-    ) raises -> PythonObject:
+    def _start_next_rounds(
+        self, tx: PythonObject, records: PythonObject, node_id: Int, json_output: Optional[String]
+    ) raises:
         """
-        Activate ready outbound edges in the caller's transaction, and start the next round of each
-        loop that they close, unless the loop has reached its goal or its limit.
+        For each loop that one of the activated hyperedges closes, start its next round in the caller's
+        transaction, unless the loop has reached its goal or its limit.
         """
-        var complete_query = (
-            "MATCH (n:ServiceNode {id: $node_id}) "
-            "SET n.status = 'COMPLETED', n.last_output = $output, n.crash_replays = 0 "
-            "REMOVE n.claim_token, n.claim_expires_ms, n.claimed_by, n.failure_reason, n.failure_detail "
-            "WITH n "
-            "OPTIONAL MATCH (n)-[:OUTFLOW]->(edge:Hyperedge) "
-            "FOREACH (_ IN CASE WHEN edge IS NOT NULL THEN [1] ELSE [] END | "
-            "  SET edge._act_lock = $node_id REMOVE edge._act_lock"
-            ") "
-            "WITH edge "
-            "WHERE edge IS NOT NULL "
-            "  AND NOT EXISTS {"
-            "    MATCH (src:ServiceNode)-[:OUTFLOW]->(edge) "
-            "    WHERE coalesce(src.status, '') <> 'COMPLETED'"
-            "  } "
-            "SET edge.status = 'ACTIVE', "
-            "    edge.ack_status = CASE WHEN edge.is_blocking THEN 'CONFIRMED' ELSE 'ASYNC_EMITTED' END "
-            "RETURN edge.id AS eid, edge.label AS label, edge.is_blocking AS is_blocking, "
-            "       edge.is_feedback AS is_feedback, edge.ack_status AS ack_status, "
-            "       coalesce(edge.until, '') AS until, coalesce(edge.max_rounds, 0) AS max_rounds, "
-            "       coalesce(edge.rounds, 0) AS rounds, coalesce(edge.last_value, '') AS last_value, $node_id AS source"
-        )
-        var parameters = Python.dict()
-        parameters["node_id"] = node_id
-        parameters["output"] = summary
-
         var builtins = Python.import_module("builtins")
-        var result = tx.run(complete_query, parameters)
-        var records = builtins.list(result)
         var feedback_ids = builtins.list()
         for i in range(len(records)):
             var record = records[i]
@@ -1053,7 +945,6 @@ struct Neo4jOrchestrator:
             reset_params["feedback_ids"] = feedback_ids
             tx.run(reset_loop_q, reset_params).consume()
             reopen_ended_loops(tx)
-        return records^
 
     def _mark_node_failed(
         self, session: PythonObject, node_id: Int, claim_token: String,
@@ -1079,11 +970,13 @@ struct Neo4jOrchestrator:
         params["node_id"] = node_id
         params["reason"] = reason
         params["detail"] = detail
+        params["worker"] = worker
+        params["record"] = execution_record("FAILED", "", reason, detail)
         tx.run(
             "MATCH (n:ServiceNode {id: $node_id}) "
             "SET n.status = 'FAILED', n.failure_reason = $reason, n.failure_detail = $detail "
-            "REMOVE n.claim_token, n.claim_expires_ms, n.claimed_by",
+            "REMOVE n.claim_token, n.claim_expires_ms, n.claimed_by "
+            "WITH n, $worker AS worker " + create_execution_record() + "RETURN n.id AS id",
             params,
         ).consume()
-        self._record_execution_provenance(tx, node_id, worker, "FAILED", "", reason, detail)
         self.prune_downstream(tx, node_id)
