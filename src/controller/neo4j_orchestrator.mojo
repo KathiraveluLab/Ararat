@@ -328,11 +328,13 @@ struct Neo4jOrchestrator:
                 "MATCH (n:ServiceNode) WHERE n.id IS NOT NULL "
                 "RETURN collect([n.id, elementId(n)]) AS node_refs"
             ).single()["node_refs"])
-            var locked_nodes = builtins.dict(tx.run(
+            var locked = tx.run(
                 "MATCH (n:ServiceNode) WHERE n.id IS NOT NULL WITH n ORDER BY n.id "
                 "SET n._hotswap_lock = true REMOVE n._hotswap_lock "
-                "RETURN collect([n.id, elementId(n)]) AS node_refs"
-            ).single()["node_refs"])
+                "RETURN collect([n.id, elementId(n)]) AS node_refs, "
+                "collect([n.id, coalesce(n.json_fields, '')]) AS json_fields"
+            ).single()
+            var locked_nodes = builtins.dict(locked["node_refs"])
             if not Bool(observed_nodes.__eq__(locked_nodes)):
                 raise Error("[Neo4j Orchestrator Error] The workflow changed during the hot-swap. Refresh the topology and retry.")
             var locked_ids = builtins.list(locked_nodes)
@@ -340,7 +342,7 @@ struct Neo4jOrchestrator:
             for ri in range(len(locked_ids)):
                 existing_ids.append(atol(String(locked_ids[ri])))
             check_endpoints(new_edges, existing_ids)
-            check_stored_goals(tx, new_edges, feedback_ids)
+            check_stored_goals(new_edges, feedback_ids, locked["json_fields"])
 
             if len(existing_ids) == 0:
                 # An empty swap on an empty graph must not touch a concurrent first load.
@@ -348,17 +350,6 @@ struct Neo4jOrchestrator:
                 print("[Neo4j Orchestrator] Hot-swapped topology atomically (0 hyperedges).")
                 return
             replace_edges(tx, new_edges, feedback_ids)
-            # Feedback edges already start ACTIVE. Keep their bootstrap state.
-            tx.run(
-                "MATCH (e:Hyperedge {status: 'IDLE'}) "
-                "WHERE EXISTS { MATCH (:ServiceNode)-[:OUTFLOW]->(e) } "
-                "AND NOT EXISTS { "
-                "  MATCH (src:ServiceNode)-[:OUTFLOW]->(e) "
-                "  WHERE coalesce(src.status, '') <> 'COMPLETED' "
-                "} "
-                "SET e.status = 'ACTIVE', "
-                "    e.ack_status = CASE WHEN e.is_blocking THEN 'CONFIRMED' ELSE 'ASYNC_EMITTED' END"
-            ).consume()
             tx.commit()
         finally:
             session.close()

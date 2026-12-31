@@ -487,20 +487,18 @@ def apply_hotswap_neo4j(driver, edges):
             "MATCH (n:ServiceNode) WHERE n.id IS NOT NULL "
             "RETURN collect([n.id, elementId(n)]) AS node_refs"
         ).single()["node_refs"])
-        locked_nodes = dict(tx.run(
+        locked = tx.run(
             "MATCH (n:ServiceNode) WHERE n.id IS NOT NULL WITH n ORDER BY n.id "
             "SET n._hotswap_lock = true REMOVE n._hotswap_lock "
-            "RETURN collect([n.id, elementId(n)]) AS node_refs"
-        ).single()["node_refs"])
+            "RETURN collect([n.id, elementId(n)]) AS node_refs, "
+            "collect([n.id, coalesce(n.json_fields, '')]) AS json_fields"
+        ).single()
+        locked_nodes = dict(locked["node_refs"])
         if locked_nodes != observed_nodes:
             tx.rollback()
             raise ValueError("The workflow changed during the hot-swap. Refresh the topology and retry.")
         existing_ids = {int(node_id) for node_id in locked_nodes}
-        json_fields = {
-            int(row["id"]): json.loads(row.get("json_fields") or "{}")
-            for row in tx.run("MATCH (n:ServiceNode) WHERE n.id IS NOT NULL "
-                              "RETURN n.id AS id, coalesce(n.json_fields, '') AS json_fields")
-        }
+        json_fields = {int(node_id): json.loads(fields or "{}") for node_id, fields in locked["json_fields"]}
         for idx, edge in enumerate(edges):
             if "sources" in edge and edge["sources"] is not None:
                 sources = [int(s) for s in edge["sources"]]
@@ -521,58 +519,47 @@ def apply_hotswap_neo4j(driver, edges):
             tx.commit()
             return round((time.perf_counter_ns() - t0) / 1e6, 3)
         progress = {row["id"]: (row["rounds"], row["ended"]) for row in tx.run(
-            "MATCH (e:Hyperedge) WHERE coalesce(e.rounds, 0) > 0 "
-            "RETURN e.id AS id, e.rounds AS rounds, coalesce(e.loop_ended, '') AS ended"
+            "MATCH (e:Hyperedge) "
+            "WITH e, e.id AS id, coalesce(e[$names[0]], 0) AS rounds, coalesce(e[$names[1]], '') AS ended "
+            "DETACH DELETE e "
+            "WITH id, rounds, ended WHERE rounds > 0 RETURN id, rounds, ended",
+            names=["rounds", "loop_ended"],  # As parameters, so that Neo4j does not warn before the first loop.
         )}
-        tx.run("MATCH (e:Hyperedge) DETACH DELETE e")
+        rows = []
         for edge in edges:
-            if "sources" in edge and edge["sources"] is not None:
-                sources = [int(s) for s in edge["sources"]]
-            else:
-                sources = [int(edge["source"])]
-            dests = [int(d) for d in edge["destinations"]]
-            is_fb = edge["id"] in feedback_ids
-            init_status = "ACTIVE" if is_fb else "IDLE"
-            is_blocking = bool(edge.get("is_blocking", True))
-            rounds, ended = progress.get(edge["id"], (0, "")) if is_fb else (0, "")
-            tx.run(
-                "CREATE (:Hyperedge {id: $id, label: $label, status: $status, "
-                "is_blocking: $is_blocking, is_feedback: $is_feedback, "
-                "is_feedback_override: $is_feedback_override, ack_status: 'NONE', until: $until, "
-                "max_rounds: $max_rounds, rounds: $rounds, loop_ended: $loop_ended, last_value: ''})",
-                id=int(edge["id"]),
-                label=str(edge["label"]),
-                status=init_status,
-                is_blocking=is_blocking,
-                is_feedback=is_fb,
-                is_feedback_override=edge.get("is_feedback"),
-                until="" if edge.get("until") is None else json.dumps(edge["until"], ensure_ascii=False),
-                max_rounds=edge.get("max_rounds") or 0,
-                rounds=rounds,
-                loop_ended=ended,
-            )
-            for src in sources:
-                tx.run(
-                    "MATCH (s:ServiceNode {id: $src}), (e:Hyperedge {id: $eid}) CREATE (s)-[:OUTFLOW]->(e)",
-                    src=src,
-                    eid=int(edge["id"]),
-                )
-            for d in dests:
-                tx.run(
-                    "MATCH (e:Hyperedge {id: $eid}), (dst:ServiceNode {id: $dst}) CREATE (e)-[:INFLOW]->(dst)",
-                    eid=int(edge["id"]),
-                    dst=d,
-                )
-        # Feedback edges already start ACTIVE. Keep their bootstrap state.
+            sources = edge["sources"] if edge.get("sources") is not None else [edge["source"]]
+            is_feedback = edge["id"] in feedback_ids
+            rounds, ended = progress.get(edge["id"], (0, "")) if is_feedback else (0, "")
+            rows.append({
+                "id": int(edge["id"]),
+                "label": str(edge["label"]),
+                "status": "ACTIVE" if is_feedback else "IDLE",
+                "is_blocking": bool(edge.get("is_blocking", True)),
+                "is_feedback": is_feedback,
+                "override": edge.get("is_feedback"),
+                "until": "" if edge.get("until") is None else json.dumps(edge["until"], ensure_ascii=False),
+                "max_rounds": edge.get("max_rounds") or 0,
+                "rounds": rounds,
+                "ended": ended,
+                "sources": [int(node_id) for node_id in sources],
+                "destinations": [int(node_id) for node_id in edge["destinations"]],
+            })
+        # One statement for all hyperedges, the same as in replace_edges in src/controller/edge_store.mojo.
         tx.run(
-            "MATCH (e:Hyperedge {status: 'IDLE'}) "
-            "WHERE EXISTS { MATCH (:ServiceNode)-[:OUTFLOW]->(e) } "
-            "AND NOT EXISTS { "
-            "  MATCH (src:ServiceNode)-[:OUTFLOW]->(e) "
-            "  WHERE coalesce(src.status, '') <> 'COMPLETED' "
+            "UNWIND $edges AS edge "
+            "CREATE (e:Hyperedge {id: edge.id, label: edge.label, status: edge.status, "
+            "is_blocking: edge.is_blocking, is_feedback: edge.is_feedback, "
+            "is_feedback_override: edge.override, ack_status: 'NONE', until: edge.until, "
+            "max_rounds: edge.max_rounds, rounds: edge.rounds, loop_ended: edge.ended, last_value: ''}) "
+            "WITH e, edge UNWIND edge.sources AS id MATCH (n:ServiceNode {id: id}) CREATE (n)-[:OUTFLOW]->(e) "
+            "WITH DISTINCT e, edge UNWIND edge.destinations AS id MATCH (n:ServiceNode {id: id}) CREATE (e)-[:INFLOW]->(n) "
+            # Feedback edges already start ACTIVE. Keep their bootstrap state.
+            "WITH DISTINCT e WHERE e.status = 'IDLE' AND NOT EXISTS { "
+            "  MATCH (source:ServiceNode)-[:OUTFLOW]->(e) WHERE coalesce(source.status, '') <> 'COMPLETED' "
             "} "
             "SET e.status = 'ACTIVE', "
-            "    e.ack_status = CASE WHEN e.is_blocking THEN 'CONFIRMED' ELSE 'ASYNC_EMITTED' END"
+            "    e.ack_status = CASE WHEN e.is_blocking THEN 'CONFIRMED' ELSE 'ASYNC_EMITTED' END",
+            edges=rows,
         ).consume()
         tx.commit()
     return round((time.perf_counter_ns() - t0) / 1e6, 3)
