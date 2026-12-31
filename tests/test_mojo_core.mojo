@@ -14,6 +14,7 @@ from src.controller.run_summary import NodeState, describe_unfinished, find_bloc
 from src.controller.sdn import AraratOrchestrator
 from src.core.hyperedge import Hyperedge
 from src.core.link import Link
+from src.core.loops import find_loops
 from src.core.node import Node
 from src.core.run_policy import RunPolicy, format_ms
 from src.core.service import Service
@@ -401,6 +402,123 @@ def test_detect_feedback_edges_acyclic_and_cycles() raises:
     explicit_false.append(Hyperedge(1, "E1", _ids1(0), _ids1(1), True, None))
     explicit_false.append(Hyperedge(2, "E2", _ids1(1), _ids1(0), True, False))
     _assert_int_list_equal(detect_feedback_edges(explicit_false), _ids1(1))
+
+
+def _edge(id: Int, sources: List[Int], destinations: List[Int]) -> Hyperedge:
+    return Hyperedge(id, "E" + String(id), sources, destinations, True, None)
+
+
+def _describe_loops(edges: List[Hyperedge]) raises -> String:
+    """Each loop as its node IDs and, after a colon, the hyperedges inside it."""
+    var loops = find_loops(edges)
+    var text = String("")
+    for g in range(len(loops.groups)):
+        text += "[ "
+        for k in range(len(loops.groups[g])):
+            assert_equal(loops.group_of[loops.groups[g][k]], g)
+            text += String(loops.groups[g][k]) + " "
+        text += ": "
+        for i in range(len(edges)):
+            if loops.closed_by(edges[i]) == g:
+                text += String(edges[i].id) + " "
+        text += "]"
+    return text
+
+
+def test_find_loops() raises:
+    assert_equal(_describe_loops(List[Hyperedge]()), "")
+    # Two ways to the same node are not a loop, and neither is a path to lower IDs.
+    assert_equal(_describe_loops([_edge(1, [3], [1, 2]), _edge(2, [1], [0]), _edge(3, [2], [0])]), "")
+    assert_equal(_describe_loops([_edge(1, [7], [7]), _edge(2, [7], [8])]), "[ 7 : 1 ]")
+
+    # What leads into a loop or out of it is not part of it. A connection between two loops does not join them.
+    var separate = [
+        _edge(1, [9], [5]), _edge(2, [5], [6]), _edge(3, [6], [5]), _edge(4, [6], [2]), _edge(5, [2], [1]),
+        _edge(6, [1], [2]), _edge(7, [1], [0]),
+    ]
+    assert_equal(_describe_loops(separate), "[ 1 2 : 5 6 ][ 5 6 : 2 3 ]")
+
+    # A loop inside a loop, and two loops that share node 2.
+    var nested = [_edge(1, [0], [1]), _edge(2, [1], [2]), _edge(3, [2], [1]), _edge(4, [2], [3]), _edge(5, [3], [0])]
+    assert_equal(_describe_loops(nested), "[ 0 1 2 3 : 1 2 3 4 5 ]")
+    var eight = [_edge(1, [0], [2]), _edge(2, [2], [0]), _edge(3, [2], [4]), _edge(4, [4], [2])]
+    assert_equal(_describe_loops(eight), "[ 0 2 4 : 1 2 3 4 ]")
+
+    # Only some of the sources and destinations of a hyperedge are in the loop.
+    assert_equal(_describe_loops([_edge(1, [0, 1], [2, 3]), _edge(2, [2, 4], [1, 5])]), "[ 1 2 : 1 2 ]")
+    # Negative and very large IDs.
+    assert_equal(_describe_loops([_edge(1, [-5], [Int.MAX]), _edge(2, [Int.MAX], [-5])]), "[ -5 " + String(Int.MAX) + " : 1 2 ]")
+
+
+def test_find_loops_of_any_length() raises:
+    for size in [2, 10, 11, 5000]:
+        var ring = List[Hyperedge]()
+        for i in range(size - 1):
+            ring.append(_edge(i, [i], [i + 1]))
+        assert_equal(len(find_loops(ring).groups), 0)
+        ring.append(_edge(size - 1, [size - 1], [0]))
+        var loops = find_loops(ring)
+        assert_equal(len(loops.groups), 1)
+        assert_equal(len(loops.groups[0]), size)
+        _assert_int_list_equal(detect_feedback_edges(ring), [size - 1])
+
+
+def test_find_loops_agrees_with_reachability() raises:
+    """Compares 300 random hypergraphs with the definition: two nodes are in one loop if each one reaches the other."""
+    var state = 12345
+    var with_loops = 0
+    var several = 0
+    for _ in range(300):
+        state = (state * 1103515245 + 12345) % 2147483648
+        var n = 2 + (state >> 8) % 7
+        var edges = List[Hyperedge]()
+        var reaches = List[Bool](length=n * n, fill=False)
+        state = (state * 1103515245 + 12345) % 2147483648
+        for e in range(1 + (state >> 8) % (n + 1)):
+            var sources = List[Int]()
+            var destinations = List[Int]()
+            for k in range(4):  # One or two of each. The same node twice is not allowed.
+                state = (state * 1103515245 + 12345) % 2147483648
+                var node = (state >> 8) % n
+                if k < 2 and node not in sources and (k == 0 or (state >> 20) % 3 == 0):
+                    sources.append(node)
+                elif k >= 2 and node not in destinations and (k == 2 or (state >> 20) % 3 == 0):
+                    destinations.append(node)
+            for s in range(len(sources)):
+                for d in range(len(destinations)):
+                    reaches[sources[s] * n + destinations[d]] = True
+            edges.append(_edge(e, sources, destinations))
+        for via in range(n):
+            for a in range(n):
+                for b in range(n):
+                    if reaches[a * n + via] and reaches[via * n + b]:
+                        reaches[a * n + b] = True
+
+        var loops = find_loops(edges)
+        with_loops += 1 if len(loops.groups) > 0 else 0
+        several += 1 if len(loops.groups) > 1 else 0
+        for a in range(n):
+            assert_equal(a in loops.group_of, reaches[a * n + a])
+            for b in range(n):
+                if a in loops.group_of and b in loops.group_of:
+                    assert_equal(loops.group_of[a] == loops.group_of[b], reaches[a * n + b] and reaches[b * n + a])
+        # Marking a hyperedge as feedback is allowed exactly if it is inside a loop.
+        for e in range(len(edges)):
+            var inside = False
+            for s in range(len(edges[e].source_ids)):
+                for d in range(len(edges[e].destination_ids)):
+                    inside = inside or reaches[edges[e].destination_ids[d] * n + edges[e].source_ids[s]]
+                    inside = inside or edges[e].destination_ids[d] == edges[e].source_ids[s]
+            var marked = edges.copy()
+            marked[e] = Hyperedge(e, "E", edges[e].source_ids, edges[e].destination_ids, True, True)
+            var accepted = True
+            try:
+                _ = detect_feedback_edges(marked)
+            except:
+                accepted = False
+            assert_equal(accepted, inside)
+    # The comparison means something only if there are enough graphs of each kind.
+    assert_true(with_loops > 50 and with_loops < 290 and several > 10)
 
 
 def test_detect_feedback_edges_errors() raises:

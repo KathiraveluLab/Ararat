@@ -13,6 +13,7 @@ from src.core.workflow_node import WorkflowNode
 from src.core.hyperedge import Hyperedge
 from src.core.feedback import detect_feedback_edges
 from src.core.loop_goal import check_loop_goals
+from src.core.loops import find_loops
 from src.controller.edge_store import check_endpoints, check_stored_goals, describe_loops, finish_round, reopen_ended_loops, replace_edges
 from src.sim.topology import EuropeanCoreTopology
 from src.optimization.placement import BANDWIDTH_SAFETY_FACTOR, place_services
@@ -34,6 +35,8 @@ def _new_token() raises -> String:
 # A worker gives up after this many passes, or attempts to save one result, that fail in a row
 # while the database can be reached. Then the problem is not the connection.
 comptime MAX_DATABASE_ERRORS = 3
+# How many nodes of a loop check_cycles names.
+comptime MAX_LOOP_NODES = 12
 
 
 struct Neo4jOrchestrator:
@@ -805,27 +808,33 @@ struct Neo4jOrchestrator:
 
     def check_cycles(self) raises -> Bool:
         """
-        Runs a cycle detection query with a depth cap (1..20) to check for loop dependencies
-        in the workflow. Returns True if a cycle is detected, otherwise False.
+        Prints a line for each loop in the saved workflow, with its nodes and the feedback hyperedges that close
+        it. Loops that share nodes are one line. Returns True if there is a loop, otherwise False.
         """
         var session = self.driver.session()
-        var builtins = Python.import_module("builtins")
-        var cycle_query = (
-            "MATCH path = (n:ServiceNode)-[:OUTFLOW|INFLOW*1..20]->(n) "
-            "RETURN DISTINCT n.id AS id, n.name AS name, length(path) / 2 AS cycle_length"
-        )
-        var result = session.run(cycle_query)
-        var records = builtins.list(result)
-        var found_cycle = False
-        for i in range(len(records)):
-            var record = records[i]
-            found_cycle = True
-            var node_id = String(record["id"])
-            var name = String(record["name"])
-            var cycle_len = String(record["cycle_length"])
-            print("   [Cycle Warning] Node " + name + " (ID: " + node_id + ") is part of a cycle of length " + cycle_len)
-        session.close()
-        return found_cycle
+        try:
+            var graph = self._read_edges(session)
+            var loops = find_loops(graph[0])
+            if len(loops.groups) == 0:
+                return False
+            var names = Python.import_module("builtins").dict(session.run(
+                "MATCH (n:ServiceNode) RETURN collect([n.id, n.name]) AS names"
+            ).single()["names"])
+            for g in range(len(loops.groups)):
+                ref group = loops.groups[g]
+                var line = String(len(group)) + (" node: " if len(group) == 1 else " nodes: ")
+                for k in range(min(len(group), MAX_LOOP_NODES)):
+                    line += (", " if k > 0 else "") + String(names[group[k]]) + " (ID: " + String(group[k]) + ")"
+                if len(group) > MAX_LOOP_NODES:
+                    line += " and " + String(len(group) - MAX_LOOP_NODES) + " more"
+                var closing = String("")
+                for e in range(len(graph[0])):
+                    if graph[1][e] and loops.closed_by(graph[0][e]) == g:
+                        closing += (", " if closing != "" else "") + graph[0][e].label
+                print("   [Cycle Warning] Loop of " + line + ("" if closing == "" else ". Closed by " + closing))
+            return True
+        finally:
+            session.close()
 
     def prune_downstream(self, session: PythonObject, failed_node_id: Int) raises:
         """

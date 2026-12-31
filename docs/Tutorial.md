@@ -210,7 +210,7 @@ pixi run mojo run_use_cases.mojo
 1. **Programmatic Simulation (`run_neuromodulation_sim`)**: 20 closed-loop iterations defined directly with `WorkflowNode` and `Hyperedge` primitives.
 2. **YAML-Driven Simulation (`run_yaml_driven_sim`)**: Loads `workflows/neuromodulation.yaml` via `WorkflowParser` and runs via `run_workflow` in `src/controller/runner.mojo`.
 3. **Dynamic Hot-Swap (`run_hot_swap_sim`)**: Runs phase 1 synchronously, loads `workflows/dynamic_update.yaml`, calls `update_topology()`, and runs phase 2 with asynchronous thin-edge signaling (`THIN_EDGE_RECORDING`).
-4. **Neo4j-Native Simulation (`run_neo4j_sim`)**: Connects to Neo4j, loads the 12-node European Core topology, runs `FineGrainedHeuristic` + `BandwidthAllocator`, checks dicycles (`*1..20`), executes atomic task claims, hot-swaps edges atomically, and triggers downstream fault pruning.
+4. **Neo4j-Native Simulation (`run_neo4j_sim`)**: Connects to Neo4j, loads the 12-node European Core topology, runs `FineGrainedHeuristic` + `BandwidthAllocator`, reports the dicycles, executes atomic task claims, hot-swaps edges atomically, and triggers downstream fault pruning.
 5. **Performance and QoE Evaluation (`run_evaluation_sim`)**: Evaluates 50-trial QoE stability, measured 30 kHz LFP filtration (`>99%`), and `w_b/w_c` cost sensitivity.
 
 ---
