@@ -835,36 +835,31 @@ def get_provenance_neo4j(driver, workflow_name="Ararat Workflow", workflow_sha25
     a Workflow Run RO-Crate JSON-LD provenance bundle alongside query latency.
     """
     t0 = time.perf_counter_ns()
-    nodes = []
-    run_is_active = False
     with driver.session() as session:
-        # A PENDING node can be ready between claims. Match the scheduler's ALL and ANY rules.
-        node_rows = session.run(
-            "MATCH (n:ServiceNode) "
-            "RETURN n.id AS id, n.name AS name, n.platform AS platform, n.image AS image, "
-            "       coalesce(n.join_mode, 'ALL') AS join_mode, n.status AS status, "
-            "       (n.status = 'RUNNING' OR (n.status = 'PENDING' AND ("
-            "         (coalesce(n.join_mode, 'ALL') = 'ALL' "
-            "          AND NOT EXISTS { MATCH (n)<-[:INFLOW]-(:Hyperedge {status: 'IDLE'}) }) "
-            "         OR (n.join_mode = 'ANY' AND ("
-            "           NOT EXISTS { MATCH (n)<-[:INFLOW]-(:Hyperedge) } "
-            "           OR EXISTS { MATCH (n)<-[:INFLOW]-(:Hyperedge {status: 'ACTIVE'}) }"
-            "         ))"
-            "       ))) AS has_active_work ORDER BY n.id"
-        )
-        for row in node_rows:
-            node = dict(row)
-            if node.pop("has_active_work", False):
-                run_is_active = True
-            nodes.append(node)
-        edges = [dict(r) for r in session.run(
+        workflow = session.run(
             "MATCH (s:ServiceNode)-[:OUTFLOW]->(e:Hyperedge)-[:INFLOW]->(d:ServiceNode) "
-            "RETURN e.id AS id, e.label AS label, e.is_blocking AS is_blocking, "
-            "collect(DISTINCT s.id) AS sources, min(s.id) AS source, "
-            "collect(DISTINCT d.id) AS destinations, "
-            "e[$until] AS until, e[$max_rounds] AS max_rounds ORDER BY e.id",
+            "WITH e, collect(DISTINCT s.id) AS sources, min(s.id) AS source, "
+            "collect(DISTINCT d.id) AS destinations ORDER BY e.id "
+            "WITH collect({id: e.id, label: e.label, is_blocking: e.is_blocking, sources: sources, source: source, "
+            "destinations: destinations, until: e[$until], max_rounds: e[$max_rounds]}) AS edges "
+            "OPTIONAL MATCH (p:ControlPolicy {id: 'active'}) WITH edges, collect(p.policy)[0] AS policy "
+            "OPTIONAL MATCH (n:ServiceNode) WITH edges, policy, n ORDER BY n.id "
+            # A PENDING node can be ready between claims. Match the scheduler's ALL and ANY rules.
+            "WITH edges, policy, n, "
+            "     (n.status = 'RUNNING' OR (n.status = 'PENDING' AND ("
+            "       (coalesce(n.join_mode, 'ALL') = 'ALL' "
+            "        AND NOT EXISTS { MATCH (n)<-[:INFLOW]-(:Hyperedge {status: 'IDLE'}) }) "
+            "       OR (n.join_mode = 'ANY' AND ("
+            "         NOT EXISTS { MATCH (n)<-[:INFLOW]-(:Hyperedge) } "
+            "         OR EXISTS { MATCH (n)<-[:INFLOW]-(:Hyperedge {status: 'ACTIVE'}) }"
+            "       ))"
+            "     ))) AS has_active_work "
+            "RETURN edges, policy, collect(CASE WHEN n IS NOT NULL THEN {id: n.id, name: n.name, platform: n.platform, "
+            "image: n.image, join_mode: coalesce(n.join_mode, 'ALL'), status: n.status} END) AS nodes, "
+            "coalesce(max(CASE WHEN has_active_work THEN 1 END), 0) = 1 AS run_is_active",
             until="until", max_rounds="max_rounds",
-        )]
+        ).single()
+        nodes, edges = workflow["nodes"], workflow["edges"]
         for edge in edges:
             # Leave the digest of a workflow without goals as it was.
             for key in ("until", "max_rounds"):
@@ -883,13 +878,10 @@ def get_provenance_neo4j(driver, workflow_name="Ararat Workflow", workflow_sha25
             "ORDER BY r.timestamp_utc, r.node_id",
             names=["arguments", "parameters", "reused_from", "reused_worker", "reused_time"],
         )]
-        pol_rec = session.run(
-            "MATCH (p:ControlPolicy {id: 'active'}) RETURN p.policy AS policy"
-        ).single()
     latency_ms = round((time.perf_counter_ns() - t0) / 1e6, 3)
-    pol_info = dict(pol_rec) if pol_rec is not None else {"policy": "LATENCY_FIRST"}
+    pol_info = {"policy": workflow["policy"] or "LATENCY_FIRST"}
     crate = build_rocrate_provenance(
-        nodes, edges, records, pol_info, workflow_name, workflow_sha256, run_is_active=run_is_active,
+        nodes, edges, records, pol_info, workflow_name, workflow_sha256, run_is_active=workflow["run_is_active"],
     )
     crate["ararat:exportLatencyMs"] = latency_ms
     return crate
@@ -917,6 +909,14 @@ def get_json_output_neo4j(driver, node_id):
     return row["json_output"], None
 
 
+# The order of the fields in GET /topology.
+TOPOLOGY_NODE = ("id", "name", "join_mode", "status", "json_io", "last_output", "element_id")
+TOPOLOGY_EDGE = (
+    "id", "label", "status", "is_blocking", "is_feedback", "until", "max_rounds", "rounds", "loop_ended",
+    "sources", "source", "destinations", "element_id",
+)
+
+
 def _show_loop(edge):
     """Keeps the loop settings and progress only on an edge that sets them, in the form POST /hotswap accepts."""
     until, max_rounds = edge.pop("until", None), edge.pop("max_rounds", None)
@@ -930,6 +930,34 @@ def _show_loop(edge):
     edge["loop"] = {"rounds": rounds or 0, "ended": ended or None}
 
 
+def _read_workflow(tx):
+    """
+    The nodes and hyperedges for get_topology_neo4j, in one query, because each query costs a round trip. A replacement
+    can still commit while it runs, so the caller has to check what it returns.
+    """
+    row = tx.run(
+        "MATCH (s:ServiceNode)-[:OUTFLOW]->(e:Hyperedge)-[:INFLOW]->(d:ServiceNode) "
+        "WITH e, collect(DISTINCT s.id) AS sources, min(s.id) AS source, "
+        "collect(DISTINCT d.id) AS destinations ORDER BY e.id "
+        "WITH collect({id: e.id, label: e.label, status: e.status, is_blocking: e.is_blocking, "
+        "is_feedback: e[$feedback_override_key], until: e[$loop_keys[0]], max_rounds: e[$loop_keys[1]], "
+        "rounds: e[$loop_keys[2]], loop_ended: e[$loop_keys[3]], sources: sources, source: source, "
+        "destinations: destinations, element_id: elementId(e)}) AS edges "
+        "OPTIONAL MATCH (n:ServiceNode) WITH edges, n ORDER BY n.id "
+        "RETURN edges, collect(CASE WHEN n IS NOT NULL THEN {id: n.id, name: n.name, "
+        "join_mode: coalesce(n.join_mode, 'ALL'), status: n.status, json_io: coalesce(n.json_io, false), "
+        "last_output: n.last_output, element_id: elementId(n)} END) AS nodes",
+        # Edges stored by older versions lack these keys, which Neo4j would warn about.
+        feedback_override_key="is_feedback_override",
+        loop_keys=["until", "max_rounds", "rounds", "loop_ended"],
+    ).single()
+    # Neo4j does not keep the order of the keys in a map.
+    return [
+        [dict(sorted(item.items(), key=lambda pair: keys.index(pair[0]))) for item in row[name]]
+        for name, keys in (("nodes", TOPOLOGY_NODE), ("edges", TOPOLOGY_EDGE))
+    ]
+
+
 def get_topology_neo4j(driver):
     """Read the nodes and edges, retrying if a topology replacement overlaps the read."""
     from neo4j.exceptions import ClientError, TransientError
@@ -940,23 +968,7 @@ def get_topology_neo4j(driver):
                 # A reload or hot-swap can commit between reads. Compare both sets
                 # of database elements in one transaction to detect reused workflow IDs.
                 with session.begin_transaction() as tx:
-                    nodes = [dict(row) for row in tx.run(
-                        "MATCH (n:ServiceNode) RETURN n.id AS id, n.name AS name, "
-                        "coalesce(n.join_mode, 'ALL') AS join_mode, n.status AS status, "
-                        "coalesce(n.json_io, false) AS json_io, n.last_output AS last_output, elementId(n) AS element_id ORDER BY n.id"
-                    )]
-                    edges = [dict(row) for row in tx.run(
-                        "MATCH (s:ServiceNode)-[:OUTFLOW]->(e:Hyperedge)-[:INFLOW]->(d:ServiceNode) "
-                        "WITH e, collect(DISTINCT s.id) AS sources, min(s.id) AS source, "
-                        "collect(DISTINCT d.id) AS destinations "
-                        "RETURN e.id AS id, e.label AS label, e.status AS status, e.is_blocking AS is_blocking, "
-                        "e[$feedback_override_key] AS is_feedback, e[$loop_keys[0]] AS until, "
-                        "e[$loop_keys[1]] AS max_rounds, e[$loop_keys[2]] AS rounds, e[$loop_keys[3]] AS loop_ended, "
-                        "sources, source, destinations, elementId(e) AS element_id ORDER BY e.id",
-                        # Edges stored by older versions lack these keys, which Neo4j would warn about.
-                        feedback_override_key="is_feedback_override",
-                        loop_keys=["until", "max_rounds", "rounds", "loop_ended"],
-                    )]
+                    nodes, edges = _read_workflow(tx)
                     current = tx.run(
                         "MATCH (n:ServiceNode) WITH collect(elementId(n)) AS node_elements "
                         "OPTIONAL MATCH (e:Hyperedge) "

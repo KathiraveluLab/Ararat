@@ -521,6 +521,9 @@ class _FakeNeo4j:
         if query.startswith("MERGE") or "CREATE (" in query:
             self.writes.append((query, params))
             return _FakeResult([])
+        if "AS run_is_active" in query:
+            return _FakeResult([{"nodes": [dict(node) for node in self.nodes], "edges": [dict(edge) for edge in self.edges],
+                                 "policy": self.policy and self.policy["policy"], "run_is_active": False}])
         if "ControlPolicy" in query:
             return _FakeResult([self.policy] if self.policy else [])
         if "ExecutionRecord" in query:
@@ -528,12 +531,9 @@ class _FakeNeo4j:
         if " AS edge_elements" in query:
             return _FakeResult([{"node_elements": [str(node["id"]) for node in self.nodes],
                                  "edge_elements": [str(edge["id"]) for edge in self.edges]}])
-        if "(e:Hyperedge)-[:INFLOW]" in query:
-            if "elementId(e) AS element_id" in query:
-                return _FakeResult([dict(edge, element_id=str(edge["id"])) for edge in self.edges])
-            return _FakeResult(self.edges)
-        if "elementId(n) AS element_id" in query:
-            return _FakeResult([dict(node, element_id=str(node["id"])) for node in self.nodes])
+        if "elementId(e)}) AS edges" in query:
+            return _FakeResult([{"nodes": [dict(node, element_id=str(node["id"])) for node in self.nodes],
+                                 "edges": [dict(edge, element_id=str(edge["id"])) for edge in self.edges]}])
         return _FakeResult(self.nodes)
 
 
