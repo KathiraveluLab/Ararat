@@ -1,3 +1,4 @@
+from std.collections import List
 from std.python import Python, PythonObject
 from src.core.run_policy import RunPolicy, format_ms
 from src.infra.json_exchange import JsonExchange
@@ -59,6 +60,30 @@ def _remove_container(name: String) raises:
     )
     if Int(py=result.returncode) != 0 and "No such container" not in String(result.stderr):
         raise Error(String(result.stderr.strip()))
+
+
+def stop_marked_services(marker: String) raises:
+    """
+    Stop the services of a worker that ended without stopping them itself. All their processes
+    inherited `marker` from it.
+    """
+    var pathlib = Python.import_module("pathlib")
+    var needle = PythonObject(marker).encode()
+    var containers = List[String]()
+    for entry in pathlib.Path("/proc").glob("[0-9]*"):
+        try:
+            if needle in entry.joinpath("environ").read_bytes():
+                for argument in entry.joinpath("cmdline").read_bytes().decode("utf-8", "replace").split("\0"):
+                    if String(argument).startswith("--name=ararat-"):
+                        containers.append(String(argument.removeprefix("--name=")))
+        except:
+            pass  # The process has exited or belongs to another user.
+    _kill_marked_processes(marker)
+    for i in range(len(containers)):
+        try:
+            _remove_container(containers[i])
+        except error:
+            print("   [Launcher] Could not remove container " + containers[i] + ": " + String(error))
 
 
 def output_summary(output: String) raises -> String:
