@@ -112,6 +112,8 @@ def run_neo4j() raises:
     neo.close()
 ```
 
+Call `close()` when the program is done. It frees the database for [the next workflow](#starting-a-workflow-while-another-one-runs).
+
 ### Placing services on hosts
 
 With `--place`, the Neo4j backend also assigns each node to a host of the European Core topology, following `placement_policy`:
@@ -444,6 +446,7 @@ Together with `reuse: true`, a combination only starts the services that its val
 - Mistakes in the options are reported before the first service starts.
 - With `--backend memory`, `--iterations` applies to each combination, so use `1` for a workflow without loops. With `neo4j`, it has to be at least the number of nodes.
 - On Neo4j each combination loads the workflow again, so the database holds the records of the last one only.
+- On Neo4j no other workflow can start between two combinations. Workers that you add with `--resume` help with the current combination, and the sweep waits for them before it loads the next one.
 
 ### Finding out why a service failed
 
@@ -573,6 +576,61 @@ def drain(mut neo: Neo4jOrchestrator) raises -> Bool:
 
 This drains a workflow without loops, or one whose loops all [end by themselves](#ending-a-loop). Any other loop always has a next round, so count the completed nodes and stop at your own limit.
 
+### Starting a workflow while another one runs
+
+A Neo4j database holds one workflow at a time. Loading the next one deletes the nodes, hyperedges and execution records of the one before. While a workflow is still running, a second start is therefore refused:
+
+```
+[Run Error] Not started, because 'Cloud Threshold Study' is still running: Node 1 (Cloud Masking Branch) is
+claimed by cli-worker-5a3305c1, cli-worker-5a3305c1 (lab-pc, process 4211) is working on it. Wait until it has
+ended, or use --replace (replace=True in Mojo) to stop it and delete its results. If its workers were killed, it
+no longer counts as running in 27 s.
+```
+
+You have three choices:
+
+- Wait until it has ended.
+- Use another database.
+- Add `--replace`. The running workflow is deleted with its results. Its workers stop their services at the next renewal of their claims, which is after a third of `--lease-ms`, and exit with an error that names the new workflow.
+
+```bash
+pixi run mojo main.mojo workflows/neuromodulation.yaml --backend neo4j --replace
+```
+
+A workflow counts as running while
+
+- a claim on one of its nodes has not expired, no matter which version of Ararat made it, or
+- a worker or program that loaded or joined it has not ended. Each of them renews that in the database, also between two nodes and while it waits.
+
+A worker that was killed or stopped with Ctrl+C cannot sign off, so its workflow counts as running until its lease ends. That is 30 seconds unless you set `--lease-ms`. A workflow that ended without completing every node does not count as running. The next start replaces it, so `--resume` it first if you still need it.
+
+`--explain`, the HTTP API and hot-swaps work as usual while a workflow runs.
+
+#### In your own programs
+
+| Call | Meaning |
+|---|---|
+| `initialize_workflow_from_yaml(path, replace=True)`, `initialize_workflow(nodes, edges, replace=True)` | Load a workflow even if another one is running. Without `replace` this raises an error. |
+| `join_workflow()` | Work on the workflow that is loaded now, like `--resume`. Returns `False` if there is none. |
+| `close()` | Sign off. The workflow stops counting as running once everybody has. |
+
+Each call of `run_orchestration_loop` renews the lease. If your program pauses for longer than `lease_ms` between two calls, another workflow can be started meanwhile.
+
+After loading or joining a workflow, an orchestrator only works on that one. If it is replaced, `run_orchestration_loop`, `report_failed_nodes`, `hot_swap_topology` and `set_active_policy` raise an error that starts with `[Run Error] The workflow of this worker`.
+
+A daemon that calls neither takes the nodes of whichever workflow is loaded, one after the other. It counts as working on a workflow from its first claim until it finds nothing to do.
+
+#### In the database
+
+`:WorkflowRun` stands for the loaded workflow, with its `run_id`, its `workflow_name` and when it was started. The `:ServiceNode`s carry the same `run_id`. Each `:RunWorker` is a program that works on it until `expires_ms`:
+
+```cypher
+MATCH (r:WorkflowRun) OPTIONAL MATCH (w:RunWorker {run_id: r.run_id})
+RETURN r.workflow_name, w.worker_id, w.place, w.expires_ms > datetime.realtime().epochMillis AS is_alive
+```
+
+A workflow that an older version loaded has no run. `--resume` gives it one and keeps its records. Older versions do not look for a run, so they still replace a workflow without asking. Workers of this version notice that and stop.
+
 ### Recovering after a Neo4j worker exits
 
 Each claim has a unique token and a deadline stored in Neo4j. Workers renew the deadline while their service process runs. An expired token cannot renew a claim, save output, activate edges, or write a successful execution record after the attempt is recovered.
@@ -644,7 +702,7 @@ ARARAT_RECOVERY_TEST_PASSWORD=your-test-password \
 pixi run --locked python -m unittest discover -s tests -p test_neo4j_worker_recovery.py
 ```
 
-With the same variables, `-p test_worker_interruptions.py` runs the tests for lost claims and dropped connections, and `-p test_service_limits.py` those for timeouts and retries.
+With the same variables, `-p test_active_run.py` runs the tests for starting and replacing workflows, `-p test_worker_interruptions.py` runs the tests for lost claims and dropped connections, and `-p test_service_limits.py` those for timeouts and retries.
 
 ## 2. Programmatic Initialization (Mojo API)
 
@@ -707,7 +765,7 @@ Send POST bodies as UTF-8 JSON with one `Content-Length` header. The size limit 
 | `400 Bad Request` | Invalid body framing, incomplete body, or invalid JSON. |
 | `408 Request Timeout` | Reading a POST body timed out. |
 | `413 Content Too Large` | The declared body exceeds the configured size limit. |
-| `503 Service Unavailable` | All worker slots are in use or the database is unavailable. The JSON response identifies the cause when the connection can still carry a reply. |
+| `503 Service Unavailable` | All worker slots are in use, the database is unavailable, or another workflow is being loaded. The JSON response identifies the cause when the connection can still carry a reply. |
 
 ### Live concurrency test
 
