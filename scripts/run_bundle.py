@@ -501,6 +501,8 @@ class Run:
                 "status": "COMPLETED" if results else "FAILED", "worker_id": entities[action["agent"]["@id"]]["name"],
                 "timestamp_utc": action["endTime"], "json_sha256": output.get("sha256"), "json_bytes": output.get("contentSize"),
                 "failure_reason": action.get("ararat:failureReason"), "reused_from": action.get("ararat:reusedFrom"),
+                "host": entities[action["location"]["@id"]]["name"] if "location" in action else None,
+                "policy": action.get("ararat:policy"),
                 "used": [writers[output_id] for output_id in ref_ids(action.get("object"))],
             })
         return records

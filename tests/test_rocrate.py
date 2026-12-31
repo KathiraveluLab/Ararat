@@ -257,6 +257,30 @@ class TestRunProvenance(unittest.TestCase):
         self.assertEqual([a["ararat:policy"] for a in self.executions()],
                          ["LATENCY_FIRST", "LATENCY_FIRST", "CARBON_AWARE"])
 
+    def test_host_is_the_location_of_the_execution(self):
+        # schema.org: the location of an Action is a Place. Provenance Run Crate 0.5 has no term of its own for it.
+        weights = [0.5, 0.01, 0.0, 10.0, 0.0]
+        records = [
+            dict(RECORDS[0], host="Paris"),
+            dict(RECORDS[1], host="Frankfurt am Main", policy_weights=weights),
+            dict(RECORDS[2], host="Paris", policy_weights=weights),
+            dict(RECORDS[0], host=None, policy_weights=None),
+        ]
+        crate = crate_with_runs(records)
+        graph = by_id(crate)
+        execs = [graph[f"#exec-{i}-{record['node_id']}"] for i, record in enumerate(records)]
+        places = [graph[action["location"]["@id"]] for action in execs[:3]]
+        self.assertEqual([place["name"] for place in places], ["Paris", "Frankfurt am Main", "Paris"])
+        self.assertEqual({place["@type"] for place in places}, {"Place"})
+        self.assertEqual(sum(e["@type"] == "Place" for e in crate["@graph"]), 2)
+        self.assertNotIn(" ", places[1]["@id"])
+        self.assertEqual(execs[1]["ararat:policyWeights"],
+                         ["lambda_w=0.5", "mu_w=0.01", "eta_w=0.0", "carbon_w=10.0", "kappa_w=0.0"])
+        # A node that was not placed says so by having no location. Records of older versions look the same.
+        self.assertNotIn("location", execs[3])
+        self.assertNotIn("ararat:policyWeights", execs[3])
+        self.assertEqual(self.of_type("Place"), [])
+
     def test_execution_carries_plain_properties_and_its_record_id(self):
         # RO-Crate is flattened JSON-LD: an object without an @id must not be nested in an entity.
         action = by_id(crate_with_runs([dict(RECORDS[0], execution_id="e1")]))["#exec-0-0"]

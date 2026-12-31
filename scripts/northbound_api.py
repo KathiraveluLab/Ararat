@@ -22,8 +22,10 @@ import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import cast
+from urllib.parse import quote
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from scripts.placement import WEIGHTS  # noqa: E402
 from scripts.policy_switch import policy_weights, switch_policy  # noqa: E402
 
 
@@ -619,6 +621,7 @@ def build_rocrate_provenance(
     ServiceNode is a tool in the workflow's hasPart with a HowToStep, each :ExecutionRecord is
     a CreateAction of that tool with a ControlAction linking it to its step, one CreateAction
     stands for the whole run, and an OrganizeAction ties the run to the Ararat engine.
+    The host that a node was placed on is the location of its action, next to the policy that chose it.
     Without records it describes only the workflow, as a Workflow RO-Crate 1.0.
     """
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -633,6 +636,7 @@ def build_rocrate_provenance(
     executions = []
     controls = []
     outputs = []
+    hosts = {}
     # execution id -> the JSON output of that execution, which others may have read
     json_ids = {
         rec["execution_id"]: f"#json-{idx}-{rec.get('node_id', idx)}"
@@ -693,6 +697,14 @@ def build_rocrate_provenance(
                 f"execution {rec['reused_from']}, which {rec['reused_worker']} finished at {rec['reused_time']}."
             )
             execution["ararat:reusedFrom"] = rec["reused_from"]
+        if rec.get("host"):
+            host_id = "#host-" + quote(rec["host"], safe="")
+            hosts[host_id] = {"@id": host_id, "@type": "Place", "name": rec["host"]}
+            execution["location"] = {"@id": host_id}
+        if rec.get("policy_weights"):
+            execution["ararat:policyWeights"] = [
+                f"{name}={weight}" for name, weight in zip(WEIGHTS, rec["policy_weights"], strict=True)
+            ]
         executions.append(execution)
         used = set(rec.get("used_executions") or [])
         inputs = [json_id for execution_id, json_id in json_ids.items() if execution_id in used]
@@ -819,7 +831,7 @@ def build_rocrate_provenance(
         ],
         "@graph": [metadata_desc, root_dataset, workflow_entity, WORKFLOW_LANGUAGE, CRATE_LICENSE]
         + profiles + list(tools.values()) + steps + list(agents.values())
-        + run_entities + controls + executions + outputs,
+        + run_entities + controls + executions + list(hosts.values()) + outputs,
     }
 
 
@@ -873,9 +885,10 @@ def get_provenance_neo4j(driver, workflow_name="Ararat Workflow", workflow_sha25
             "r.json_sha256 AS json_sha256, r.json_bytes AS json_bytes, "
             "r[$names[0]] AS arguments, r[$names[1]] AS parameters, "
             "r[$names[2]] AS reused_from, r[$names[3]] AS reused_worker, r[$names[4]] AS reused_time, "
+            "r[$names[5]] AS host, r[$names[6]] AS policy_weights, "
             "[(r)-[:USED]->(used:ExecutionRecord) | used.execution_id] AS used_executions "
             "ORDER BY r.timestamp_utc, r.node_id",
-            names=["arguments", "parameters", "reused_from", "reused_worker", "reused_time"],
+            names=["arguments", "parameters", "reused_from", "reused_worker", "reused_time", "host", "policy_weights"],
         )]
         pol_rec = session.run(
             "MATCH (p:ControlPolicy {id: 'active'}) RETURN p.policy AS policy"

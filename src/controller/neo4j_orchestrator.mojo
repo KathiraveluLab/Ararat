@@ -828,8 +828,11 @@ struct Neo4jOrchestrator:
     ) raises:
         """
         Appends an immutable :ExecutionRecord provenance vertex with the size and SHA-256 digest
-        of the complete output, UTC timestamp, worker identity, runtime image, and active
-        placement policy. A failed attempt has no output, so its record has no digest or size.
+        of the complete output, UTC timestamp, worker identity, and runtime image. A failed attempt
+        has no output, so its record has no digest or size.
+        The record names the host the node was placed on, and the policy that chose it. That is not always
+        the active one, because a running node keeps its host when the policy is switched. A node that was
+        not placed has no host, and gets the active policy. A reused result has no host either: nothing ran.
         A json_io node's record also has the size and digest of its JSON output, and a :USED
         relationship to each execution whose JSON output it read. A reused result has the digest of what
         the service printed when it ran, and `reused_from` says which execution that was.
@@ -862,7 +865,8 @@ struct Neo4jOrchestrator:
             "node_id: n.id, node_name: n.name, worker_id: $worker_id, "
             "status: $status, timestamp_utc: $ts, output_sha256: $sha256, "
             "output_bytes: $out_bytes, platform: n.platform, image: n.image, "
-            "policy: coalesce(p.policy, 'LATENCY_FIRST'), failure_reason: $failure_reason, "
+            "policy: coalesce(n[$placement[0]], p.policy, 'LATENCY_FIRST'), policy_weights: n[$placement[1]], "
+            "host: CASE WHEN $reused_from = '' THEN n[$placement[2]] END, failure_reason: $failure_reason, "
             "failure_detail: $failure_detail, "
             "execution_id: n.execution_id, json_sha256: $json_sha256, json_bytes: $json_bytes, "
             "arguments: coalesce(n.arguments, ''), parameters: coalesce(n.parameters, ''), "
@@ -882,6 +886,8 @@ struct Neo4jOrchestrator:
         params["failure_detail"] = failure_detail
         params["json_sha256"] = json_sha256
         params["json_bytes"] = json_bytes
+        # A graph that was never placed lacks these keys, which Neo4j would warn about.
+        params["placement"] = Python.list("placement_policy", "placement_weights", "placement_host")
         params["reused_from"] = reused.value().execution_id if reused else String("")
         params["reused_worker"] = reused.value().worker_id if reused else String("")
         params["reused_time"] = reused.value().finished_at if reused else String("")
