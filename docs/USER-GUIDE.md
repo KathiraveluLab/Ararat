@@ -606,7 +606,7 @@ Several runs can still work on the same graph, also from other machines: start e
 
 | What happens | What the run does |
 | --- | --- |
-| Ctrl-C, SIGTERM, or the terminal is closed | Kills the workers with their services, the processes these started, and their Docker containers. Then it ends by the same signal. The interrupted nodes stay claimed until the claims expire. |
+| Ctrl-C, SIGTERM, or the terminal is closed | Kills the workers with their services, the processes these started, and their Docker containers. Then it ends by the same signal. If the database does not answer at that moment, this takes about five seconds. The interrupted nodes stay claimed until the claims expire. |
 | A worker crashes or is killed | Stops its service in the same way and goes on with the other workers. The node is [recovered](#recovering-after-a-neo4j-worker-exits) when its claim expires. If no worker is left, the run fails. |
 | The main process is killed with SIGKILL | Each worker finishes its service, saves the result, and ends. |
 

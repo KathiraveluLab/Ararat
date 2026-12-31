@@ -3,7 +3,8 @@
 from std.python import Python, PythonObject
 
 
-comptime PATIENCE = 3  # Seconds.
+comptime PATIENCE = 3  # Seconds until a call that does not return is broken off.
+comptime NEXT_CALL = 1  # The same for each call after that, for example to close the database session.
 
 
 struct Interrupts(Movable):
@@ -12,7 +13,7 @@ struct Interrupts(Movable):
     noted, so that they cannot break off a database call half way: closing its session would then wait
     for an answer that was already read. The program has to look at `arrived` or call `check()`. If it
     still has not reacted after a few seconds, for example because the database host does not answer,
-    the Python call that is running raises an error, and does so again every few seconds.
+    the Python call that is running raises an error, and then every second the one that is running by then.
     """
 
     var arrived: PythonObject  # A socket that can be read once there was a signal, and from then on.
@@ -31,7 +32,7 @@ struct Interrupts(Movable):
         _ = signal.set_wakeup_fd(self._writer.fileno(), warn_on_full_buffer=False)
         _ = signal.signal(signal.SIGALRM, signal.default_int_handler)
         var start_timer = Python.evaluate(
-            "lambda number, frame: __import__('signal').setitimer(0, {0}, {0})".format(PATIENCE)
+            "lambda number, frame: __import__('signal').setitimer(0, {}, {})".format(PATIENCE, NEXT_CALL)
         )
         for number in Python.list(signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             if signal.getsignal(number) is not signal.SIG_IGN:

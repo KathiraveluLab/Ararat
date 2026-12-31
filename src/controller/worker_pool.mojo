@@ -244,6 +244,7 @@ struct WorkerPool(Movable):
                 self._settle_lost(neo, workload)
                 return workload^
             except error:
+                interrupts.check()
                 errors += 1
                 if errors == MAX_DATABASE_ERRORS:
                     raise Error(String(error))
