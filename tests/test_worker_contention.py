@@ -63,26 +63,50 @@ class TestWorkerContention(unittest.TestCase):
             self.query("MATCH (n:ServiceNode {id: $node}), (e:Hyperedge {id: $edge}) CREATE (e)-[:INFLOW]->(n)",
                        node=destination, edge=edge_id)
 
+    def start(self, program, *arguments, **options):
+        """
+        Starts a worker without waiting for its end. It writes to a file, because a pipe that nobody reads fills up, and
+        then the worker stops in the middle of a task.
+        """
+        log = self.programs / f"log-{time.monotonic_ns()}"
+        with log.open("w") as output:
+            process = subprocess.Popen(
+                [str(self.programs / program), *map(str, arguments)], cwd=ROOT, env=self.environment(), text=True,
+                stdout=output, stderr=subprocess.STDOUT, **options,
+            )
+        process.log = log
+        self.addCleanup(self.end, process)
+        return process
+
+    @staticmethod
+    def end(process):
+        recovery.TestWorkerRecovery.stop(process)
+        if process.stdin:
+            process.stdin.close()
+
+    def finish(self, process, timeout=30):
+        """What the worker printed. Fails if it does not end by itself."""
+        process.wait(timeout=timeout)
+        output = process.log.read_text()
+        self.assertEqual(process.returncode, 0, output[-2000:])
+        return output
+
     def drain(self, workers=WORKERS):
         """Lets workers that all use the same slot do the whole workflow. Returns what each printed and its tasks."""
         files = [self.programs / f"worker-{i}" for i in range(workers)]
-        processes = [subprocess.Popen(
-            [str(self.programs / "version_probe"), "drain", "0", str(file), f"worker-{i}"], cwd=ROOT, text=True,
-            env=self.environment(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        ) for i, file in enumerate(files)]
-        try:
-            for process in processes:
-                while (line := process.stdout.readline()) != "READY\n":
-                    self.assertNotEqual(line, "", "a worker ended before it was ready")
-            for process in processes:
-                process.stdin.write("go\n")
-                process.stdin.flush()
-            outputs = [process.communicate(timeout=120)[0] for process in processes]
-        finally:
-            for process in processes:
-                recovery.TestWorkerRecovery.stop(process)
-        for process, output in zip(processes, outputs):
-            self.assertEqual(process.returncode, 0, output[-2000:])
+        processes = [
+            self.start("version_probe", "drain", 0, file, f"worker-{i}", stdin=subprocess.PIPE) for i, file in enumerate(files)
+        ]
+        for process in processes:
+            deadline = time.monotonic() + 60
+            while "READY\n" not in process.log.read_text():
+                self.assertIsNone(process.poll(), "a worker ended before it was ready")
+                self.assertLess(time.monotonic(), deadline, "a worker did not get ready")
+                time.sleep(0.05)
+        for process in processes:
+            process.stdin.write("go\n")
+            process.stdin.flush()
+        outputs = [self.finish(process, timeout=120) for process in processes]
         return outputs, [int(file.read_text().split()[2]) for file in files]
 
     def assert_ran_once(self, count):
@@ -129,15 +153,6 @@ class TestWorkerContention(unittest.TestCase):
         # Workers that lock shared hyperedges in different orders would run into a deadlock and save again.
         self.assertNotIn("Could not save", text)
 
-    def start_probe(self, command, *arguments):
-        """Starts one operation of worker_lease_probe.mojo without waiting for its end."""
-        process = subprocess.Popen(
-            [str(self.programs / "worker_lease_probe"), command, "30000", *map(str, arguments)], cwd=ROOT, text=True,
-            env=self.environment(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        )
-        self.addCleanup(recovery.TestWorkerRecovery.stop, process)
-        return process
-
     def hold(self, cypher, **parameters):
         """Another worker that has changed something and not committed yet. Its locks are held until then."""
         session = self.driver.session()
@@ -152,11 +167,6 @@ class TestWorkerContention(unittest.TestCase):
             self.assertIsNone(process.poll(), "the worker did not wait for the lock")
             self.assertLess(time.monotonic(), deadline, "the worker did not reach the lock")
             time.sleep(0.05)
-
-    def finish(self, process):
-        output, _ = process.communicate(timeout=30)
-        self.assertEqual(process.returncode, 0, output)
-        return output
 
     def running(self, node_id, token):
         self.query(
@@ -184,7 +194,7 @@ class TestWorkerContention(unittest.TestCase):
         self.tasks(1)
         self.running(0, "old")
         replacement = self.hold("MATCH (n:ServiceNode {id: 0}) SET n.claim_token = 'new', n.claimed_by = 'new'")
-        worker = self.start_probe("complete", 0, "old")
+        worker = self.start("worker_lease_probe", "complete", 30000, 0, "old")
         self.wait_until_blocked(worker)
         replacement.commit()
         self.assertIn("COMPLETED False", self.finish(worker))
@@ -201,7 +211,7 @@ class TestWorkerContention(unittest.TestCase):
         # What the save of node 1 does. It cannot activate the hyperedge, because node 0 is still running.
         other = self.hold("MATCH (n:ServiceNode {id: 1})-[:OUTFLOW]->(e) SET n.status = 'COMPLETED' SET e._act_lock = 1 "
                           "REMOVE e._act_lock")
-        worker = self.start_probe("complete", 0, "first")
+        worker = self.start("worker_lease_probe", "complete", 30000, 0, "first")
         self.wait_until_blocked(worker)
         other.commit()
         self.assertIn("COMPLETED True", self.finish(worker))
@@ -213,7 +223,7 @@ class TestWorkerContention(unittest.TestCase):
             self.edge(edge_id, [0], [edge_id])
         self.running(0, "mine")
         other = self.hold("MATCH (e:Hyperedge {id: 3}) SET e._probe = true")
-        worker = self.start_probe("complete", 0, "mine")
+        worker = self.start("worker_lease_probe", "complete", 30000, 0, "mine")
         self.wait_until_blocked(worker)
         self.assertEqual([edge_id for edge_id in (1, 2, 4) if self.is_free(edge_id)], [4])
         other.rollback()
@@ -224,7 +234,7 @@ class TestWorkerContention(unittest.TestCase):
         self.tasks(40)
         order = self.ready_order()
         faster = self.hold("MATCH (n:ServiceNode {id: $id}) SET n.status = 'RUNNING'", id=order[0])
-        worker = self.start_probe("claim", "slower")
+        worker = self.start("worker_lease_probe", "claim", 30000, "slower")
         self.wait_until_blocked(worker)
         faster.commit()
         claimed = int(self.finish(worker).split("CLAIM ")[1].split()[0])
