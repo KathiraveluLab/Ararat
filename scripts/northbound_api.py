@@ -23,6 +23,9 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import cast
 
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from scripts.policy_switch import policy_weights, switch_policy  # noqa: E402
+
 
 @dataclass(frozen=True)
 class NorthboundLimits:
@@ -184,36 +187,14 @@ def get_policy_neo4j(driver):
 
 def set_policy_neo4j(driver, policy, weights=None):
     """
-    Persists the active placement policy in Neo4j in a single atomic transaction.
+    Stores the active placement policy and chooses new hosts for the waiting nodes, in one transaction.
+    Returns the policy with its weights, and which nodes moved.
     """
-    w = weights or {}
-    defaults = {
-        "LATENCY_FIRST": (0.5, 0.01, 0.0, 0.0, 0.0),
-        "ENERGY_AWARE": (0.5, 0.01, 3.0, 0.0, 0.0),
-        "CARBON_AWARE": (0.5, 0.01, 0.0, 10.0, 0.0),
-        "COST_AWARE": (0.5, 0.01, 0.0, 0.0, 350.0),
-        "BALANCED_GREEN": (0.5, 0.01, 2.5, 5.0, 120.0),
-    }[policy]
-    params = {
-        "policy": policy,
-        "lambda_w": float(w.get("lambda_w", defaults[0])),
-        "mu_w": float(w.get("mu_w", defaults[1])),
-        "eta_w": float(w.get("eta_w", defaults[2])),
-        "carbon_w": float(w.get("carbon_w", defaults[3])),
-        "kappa_w": float(w.get("kappa_w", defaults[4])),
-    }
+    params = policy_weights(policy, weights)
     t0 = time.perf_counter_ns()
-    with driver.session() as session:
-        session.run(
-            "MERGE (p:ControlPolicy {id: 'active'}) "
-            "SET p.policy = $policy, p.lambda_w = $lambda_w, p.mu_w = $mu_w, "
-            "p.eta_w = $eta_w, p.carbon_w = $carbon_w, p.kappa_w = $kappa_w",
-            **params,
-        ).consume()
+    changes = switch_policy(driver, policy, params)
     latency_ms = round((time.perf_counter_ns() - t0) / 1e6, 3)
-    params["latency_ms"] = latency_ms
-    params["status"] = "updated"
-    return params
+    return {"policy": policy, **params, "latency_ms": latency_ms, "status": "updated", **changes}
 
 
 INT64_MIN, INT64_MAX = -(2 ** 63), 2 ** 63 - 1
@@ -1023,12 +1004,14 @@ def make_handler(driver, api_token=None, *, max_body_bytes=DEFAULT_LIMITS.max_bo
             self._reply_or_503(self._handle_post)
 
         def _reply_or_503(self, handle):
-            from neo4j.exceptions import AuthError, ClientError, ServiceUnavailable, SessionExpired
+            from neo4j.exceptions import AuthError, ClientError, ServiceUnavailable, SessionExpired, TransientError
 
             try:
                 handle()
             except (ServiceUnavailable, SessionExpired) as exc:
                 self._send_503("Database unavailable", exc)
+            except TransientError as exc:
+                self._send_503("Database busy. Please retry", exc)
             except AuthError as exc:
                 self._send_503("Cannot access database", exc)
             except ClientError as exc:
