@@ -1,0 +1,88 @@
+:root {
+  --ink: #1d1d1f;
+  --muted: #6e6e73;
+  --page: #f5f5f7;
+  --fill: #e8e8ed;
+  --blue: #0071e3;
+  --red: #c8102e;
+  --shadow: 0 1px 2px rgb(0 0 0 / 6%), 0 8px 24px rgb(0 0 0 / 8%);
+  color-scheme: light;
+  color: var(--ink);
+  background: var(--page);
+  font: 15px/1.45 system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+body { margin: 0; }
+#root { height: 100vh; display: flex; flex-direction: column; }
+
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 14px 24px; background: #fff; box-shadow: 0 1px 0 rgb(0 0 0 / 8%); }
+h1 { flex: 1 1 280px; margin: 0; font-size: 21px; font-weight: 600; line-height: 1.2; letter-spacing: -0.02em; }
+h2 { margin: 0 0 14px; font-size: 24px; font-weight: 600; letter-spacing: -0.02em; }
+
+button, select, .button {
+  padding: 8px 16px; border: 0; border-radius: 999px;
+  background: var(--fill); color: inherit; font: inherit; font-size: 14px; cursor: pointer; transition: background 0.2s;
+}
+button:hover:enabled, select:hover, .button:hover { background: #dcdce1; }
+button:disabled { opacity: 0.45; cursor: default; }
+.primary { background: var(--blue); color: #fff; }
+.primary:hover:enabled { background: #0062c4; }
+.button input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+:focus-visible, .button:focus-within { outline: 3px solid var(--blue); outline-offset: 3px; }
+
+.message { align-self: center; margin: 16px 24px 0; padding: 8px 20px; border-radius: 20px; background: #fff; box-shadow: var(--shadow); font-size: 14px; }
+.message.error { background: #ffeceb; color: var(--red); }
+.help { margin: 0; padding: 12px 24px 16px; color: var(--muted); font-size: 13px; text-align: center; }
+.help b { color: var(--ink); font-weight: 600; }
+kbd { padding: 1px 6px; border-radius: 5px; background: var(--fill); color: var(--ink); font: inherit; font-size: 12px; }
+
+.canvas { flex: 1; min-height: 0; position: relative; }
+.failures { position: absolute; top: 8px; right: 24px; margin: 0; color: var(--muted); font-size: 13px; }
+.failures button { margin-left: 6px; padding: 3px 12px; font-size: 13px; color: var(--ink); }
+
+.service {
+  box-sizing: border-box; height: 100%; display: flex; align-items: center; gap: 9px; padding: 0 12px;
+  border: 1.5px solid transparent; border-radius: 18px; background: #fff; box-shadow: var(--shadow); cursor: pointer; transition: background 0.2s;
+}
+.service-id { min-width: 28px; border-radius: 14px; background: var(--page); font-size: 15px; font-weight: 600; line-height: 28px; text-align: center; }
+.service-text { display: grid; min-width: 0; font-size: 14px; line-height: 1.25; }
+.service-text strong { font-weight: 600; letter-spacing: -0.01em; }
+.service-text small { color: var(--muted); font-size: 12px; }
+.badge {
+  position: absolute; top: -10px; right: 16px; padding: 2px 10px; border-radius: 999px;
+  background: #ffcc00; font-size: 11px; font-weight: 700; letter-spacing: 0.04em;
+}
+.service.failed { border-color: var(--red); background: #ffeceb; }
+.service.failed small { color: var(--red); font-weight: 600; }
+.service.blocked { border: 1.5px dashed #86868b; background: var(--fill); box-shadow: none; }
+.service.blocked small { color: var(--ink); font-weight: 600; }
+
+.junction { width: 100%; height: 100%; border-radius: 50%; box-shadow: 0 0 0 4px #fff, 0 2px 10px 3px rgb(0 0 0 / 18%); }
+.junction-label {
+  position: absolute; bottom: 100%; left: 50%; transform: translateX(-50%); margin-bottom: 7px; padding: 0 5px;
+  border-radius: 6px; background: rgb(245 245 247 / 80%); font-size: 11px; font-weight: 600; white-space: nowrap; pointer-events: none;
+}
+
+.react-flow { color-scheme: light; }
+.react-flow__controls { overflow: hidden; border-radius: 12px; box-shadow: var(--shadow); }
+.react-flow__controls-button { padding: 6px; border-radius: 0; background: #fff; }
+.react-flow__node:focus-visible, .react-flow__node.picked { outline: 3px solid var(--blue); outline-offset: 5px; border-radius: 18px; }
+.react-flow__edge:focus-visible { outline: none; }
+.react-flow__edge .react-flow__edge-path { stroke-width: 2; }
+.react-flow__edge:hover .react-flow__edge-path, .react-flow__edge:focus-visible .react-flow__edge-path { stroke-width: 5; }
+.react-flow__edge.dead { opacity: 0.3; }
+
+.service .react-flow__handle { width: 12px; height: 12px; border: 2px solid #fff; background: #6e6e73; }
+.service .react-flow__handle:hover { background: var(--blue); box-shadow: 0 0 0 5px rgb(0 113 227 / 20%); }
+.junction .react-flow__handle { top: 0; width: 24px; height: 24px; min-width: 0; border: 0; border-radius: 0; background: transparent; transform: none; }
+
+dialog { box-sizing: border-box; width: min(640px, 90vw); padding: 28px; border: 0; border-radius: 22px; color: inherit; box-shadow: 0 24px 80px rgb(0 0 0 / 25%); }
+dialog::backdrop { background: rgb(0 0 0 / 25%); backdrop-filter: blur(8px); }
+dialog footer { display: flex; justify-content: flex-end; gap: 10px; margin-top: 22px; }
+.connections { margin: 0 0 14px; padding-left: 20px; }
+.changes { max-height: 50vh; margin: 0; padding: 0; overflow: auto; border-radius: 12px; list-style: none; font: 13px/1.8 ui-monospace, monospace; }
+.changes li { display: flex; gap: 10px; padding: 0 12px; white-space: pre-wrap; }
+.changes li > span:first-child { min-width: 3ch; text-align: right; color: var(--muted); }
+.added { background: #e3f6e7; }
+.removed { background: #ffeceb; }

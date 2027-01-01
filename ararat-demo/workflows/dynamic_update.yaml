@@ -1,0 +1,35 @@
+workflow_name: Updated Closed-Loop Neuromodulation
+nodes:
+  - id: 0
+    name: Plant Model (PM)
+  - id: 1
+    name: Feature Extractor
+  - id: 2
+    name: Controller (CTL)
+  - id: 3
+    name: Stimulator Agent
+edges:
+  - id: 1
+    label: THIN_EDGE_RECORDING
+    source: 0
+    destinations:
+      - 1
+    is_blocking: 0
+  - id: 2
+    label: BIOMARKERS
+    source: 1
+    destinations:
+      - 2
+    is_blocking: 1
+  - id: 3
+    label: STIMULATION_COMMAND
+    source: 2
+    destinations:
+      - 3
+    is_blocking: 1
+  - id: 4
+    label: FEEDBACK_LOOP
+    source: 3
+    destinations:
+      - 0
+    is_blocking: 1

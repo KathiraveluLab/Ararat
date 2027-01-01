@@ -1,0 +1,55 @@
+# The loop of neuromodulation.yaml with data in it: with json_io, each service reads the JSON its
+# predecessor wrote. It runs without Docker, so the plant model is a local script here.
+workflow_name: Closed-Loop Neuromodulation with Data
+nodes:
+  - id: 0
+    name: Plant Model (PM)
+    platform: local
+    image: scripts/neuromod-pm/plant_model.py
+    json_io: true
+    json_fields: {raw_lfp_b64: string, sample_rate_hz: number}
+    json_input:  # stimulation of the first round, before the loop has produced any
+      delivered_frequency_hz: 60.0
+      stimulation_amplitude_ma: 1.0
+  - id: 1
+    name: Feature Extractor
+    platform: local
+    image: scripts/feature_extractor.py
+    json_io: true
+    json_fields: {gamma_band_power: number}
+  - id: 2
+    name: Controller (CTL)
+    platform: local
+    image: scripts/bayesian_optimizer.py
+    json_io: true
+    json_fields: {stimulation_frequency_hz: number, stimulation_amplitude_ma: number}
+  - id: 3
+    name: Stimulator Agent
+    platform: local
+    image: scripts/stimulator.py
+    json_io: true
+    json_fields: {delivered_frequency_hz: number, stimulation_amplitude_ma: number}
+edges:
+  - id: 1
+    label: NEURAL_RECORDING
+    source: 0
+    destinations: [1]
+    is_blocking: 1
+  - id: 2
+    label: BIOMARKERS
+    source: 1
+    destinations: [2]
+    is_blocking: 1
+  - id: 3
+    label: STIMULATION_COMMAND
+    source: 2
+    destinations: [3]
+    is_blocking: 1
+  - id: 4
+    label: FEEDBACK_LOOP
+    source: 3
+    destinations: [0]
+    is_blocking: 1
+    # The recording is noisy, so the frequency never stands still. Less than 0.5 Hz of change is settled.
+    until: {field: delivered_frequency_hz, settles_within: 0.5}
+    max_rounds: 20
