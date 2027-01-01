@@ -473,12 +473,35 @@ def detect_feedback_edges(edges):
         feedback |= replacements
 
 
+def _hotswap_feedback_ids(tx, edges):
+    """Reuse feedback choices when the routing and explicit overrides are unchanged."""
+    if not edges:
+        return set()
+    saved = list(tx.run(
+        "MATCH (e:Hyperedge) RETURN e.id AS id, e[$override] AS override, e[$effective] AS effective, "
+        "[(s:ServiceNode)-[:OUTFLOW]->(e) | s.id] AS sources, "
+        "[(e)-[:INFLOW]->(d:ServiceNode) | d.id] AS destinations",
+        override="is_feedback_override", effective="is_feedback",
+    ))
+    if len(saved) == len(edges) and all(edge["effective"] is not None for edge in saved):
+        previous = {
+            edge["id"]: (sorted(edge["sources"]), sorted(edge["destinations"]), edge["override"])
+            for edge in saved
+        }
+        requested = {
+            edge["id"]: (sorted(_edge_sources(edge)), sorted(edge["destinations"]), edge.get("is_feedback"))
+            for edge in edges
+        }
+        if len(previous) == len(saved) and previous == requested:
+            return {edge["id"] for edge in saved if edge["effective"]}
+    return detect_feedback_edges(edges)
+
+
 def apply_hotswap_neo4j(driver, edges):
     """
     Atomically replaces the hyperedges and restores readiness from completed sources. A loop that
     keeps the ID of its feedback hyperedge keeps its round count.
     """
-    feedback_ids = detect_feedback_edges(edges)
     t0 = time.perf_counter_ns()
     with driver.session() as session:
         tx = session.begin_transaction()
@@ -515,6 +538,7 @@ def apply_hotswap_neo4j(driver, edges):
                 if d not in existing_ids:
                     tx.rollback()
                     raise ValueError(f"Edge at index {idx} references unknown destination node ID: {d}.")
+        feedback_ids = _hotswap_feedback_ids(tx, edges)
         check_loop_goals(edges, feedback_ids, json_fields)
         if not existing_ids:
             # An empty swap on an empty graph must not touch a concurrent first load.

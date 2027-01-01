@@ -14,7 +14,9 @@ from src.core.hyperedge import Hyperedge
 from src.core.feedback import detect_feedback_edges
 from src.core.loop_goal import check_loop_goals
 from src.core.loops import find_loops
-from src.controller.edge_store import check_endpoints, check_stored_goals, describe_loops, finish_round, reopen_ended_loops, replace_edges
+from src.controller.edge_store import (
+    check_endpoints, check_stored_goals, describe_loops, finish_round, hotswap_feedback_ids, reopen_ended_loops, replace_edges,
+)
 from src.sim.topology import EuropeanCoreTopology
 from src.optimization.placement import BANDWIDTH_SAFETY_FACTOR, place_services
 from src.core.service import Service
@@ -314,7 +316,6 @@ struct Neo4jOrchestrator:
         Atomically replaces active Hyperedge vertices and OUTFLOW/INFLOW links in Neo4j
         and restores readiness from completed sources without resetting ServiceNode states.
         """
-        var feedback_ids = detect_feedback_edges(new_edges)
         var builtins = Python.import_module("builtins")
         var session = self.driver.session()
         try:
@@ -336,6 +337,7 @@ struct Neo4jOrchestrator:
             for ri in range(len(locked_ids)):
                 existing_ids.append(atol(String(locked_ids[ri])))
             check_endpoints(new_edges, existing_ids)
+            var feedback_ids = hotswap_feedback_ids(tx, new_edges)
             check_stored_goals(tx, new_edges, feedback_ids)
 
             if len(existing_ids) == 0:

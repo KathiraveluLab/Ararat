@@ -164,6 +164,28 @@ class TestLiveHotSwap(unittest.TestCase):
                     ).data()
                 self.assertEqual(overrides, [{"id": 16, "value": False}, {"id": 17, "value": True}])
 
+    def test_swap_keeps_auto_feedback_when_endpoint_order_changes(self):
+        fanout = self.edge(10, [0, 3], 1, 2)
+        forward = self.edge(30, [1], 2)
+        back = self.edge(40, [2], 1, max_rounds=3)
+        feedback_at_back = {10: ("IDLE", "NONE"), 30: ("IDLE", "NONE"), 40: ("ACTIVE", "NONE")}
+        for backend in ("python", "mojo"):
+            with self.subTest(backend=backend):
+                self.seed(["PENDING"] * 4, [fanout, forward, back])
+                reordered = self.edge(10, [3, 0], 2, 1)
+                self.swap(backend, [back, forward, reordered])
+                self.assertEqual(self.edge_states(), feedback_at_back)
+
+                rerouted = self.edge(10, [0, 3], 2)
+                back_without_limit = self.edge(40, [2], 1)
+                self.swap(backend, [rerouted, forward, back_without_limit])
+                self.assertEqual(
+                    self.edge_states(), {10: ("IDLE", "NONE"), 30: ("ACTIVE", "NONE"), 40: ("IDLE", "NONE")},
+                )
+
+                self.swap(backend, [rerouted, forward, dict(back_without_limit, is_feedback=True)])
+                self.assertEqual(self.edge_states(), feedback_at_back)
+
     def test_waits_for_source_completion_before_reconciling(self):
         edge = self.edge(10, [1, 0], 2)
         for backend in ("python", "mojo"):
