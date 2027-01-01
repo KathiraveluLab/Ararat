@@ -520,10 +520,26 @@ def apply_hotswap_neo4j(driver, edges):
             # An empty swap on an empty graph must not touch a concurrent first load.
             tx.commit()
             return round((time.perf_counter_ns() - t0) / 1e6, 3)
-        progress = {row["id"]: (row["rounds"], row["ended"]) for row in tx.run(
-            "MATCH (e:Hyperedge) WHERE coalesce(e.rounds, 0) > 0 "
-            "RETURN e.id AS id, e.rounds AS rounds, coalesce(e.loop_ended, '') AS ended"
+        previous_edges = {row["id"]: row for row in tx.run(
+            "MATCH (e:Hyperedge) RETURN e.id AS id, coalesce(e[$keys[0]], 0) AS rounds, "
+            "coalesce(e[$keys[1]], '') AS ended, coalesce(e[$keys[2]], '') AS until, "
+            "coalesce(e[$keys[3]], '') AS last_value, coalesce(e[$keys[4]], false) AS feedback, "
+            "[(s:ServiceNode)-[:OUTFLOW]->(e) | s.id] AS sources, "
+            "[(e)-[:INFLOW]->(d:ServiceNode) | d.id] AS destinations",
+            keys=["rounds", "loop_ended", "until", "last_value", "is_feedback"],
         )}
+        # Even an upstream reroute can change the input to the node that supplies the reading.
+        same_routing = (
+            any(edge["last_value"] for edge in previous_edges.values())
+            and len(previous_edges) == len(edges)
+            and all(
+                (saved := previous_edges.get(edge["id"])) is not None
+                and saved["feedback"] == (edge["id"] in feedback_ids)
+                and sorted(saved["sources"]) == sorted(_edge_sources(edge))
+                and sorted(saved["destinations"]) == sorted(edge["destinations"])
+                for edge in edges
+            )
+        )
         tx.run("MATCH (e:Hyperedge) DETACH DELETE e")
         for edge in edges:
             if "sources" in edge and edge["sources"] is not None:
@@ -534,22 +550,29 @@ def apply_hotswap_neo4j(driver, edges):
             is_fb = edge["id"] in feedback_ids
             init_status = "ACTIVE" if is_fb else "IDLE"
             is_blocking = bool(edge.get("is_blocking", True))
-            rounds, ended = progress.get(edge["id"], (0, "")) if is_fb else (0, "")
+            previous = previous_edges.get(edge["id"], {}) if is_fb else {}
+            goal = edge.get("until")
+            last_value = ""
+            if same_routing and previous.get("last_value") and previous["until"] and goal is not None:
+                # For a single source, an omitted "node" means that source.
+                if {"node": sources[0], **json.loads(previous["until"])} == {"node": sources[0], **goal}:
+                    last_value = previous["last_value"]
             tx.run(
                 "CREATE (:Hyperedge {id: $id, label: $label, status: $status, "
                 "is_blocking: $is_blocking, is_feedback: $is_feedback, "
                 "is_feedback_override: $is_feedback_override, ack_status: 'NONE', until: $until, "
-                "max_rounds: $max_rounds, rounds: $rounds, loop_ended: $loop_ended, last_value: ''})",
+                "max_rounds: $max_rounds, rounds: $rounds, loop_ended: $loop_ended, last_value: $last_value})",
                 id=int(edge["id"]),
                 label=str(edge["label"]),
                 status=init_status,
                 is_blocking=is_blocking,
                 is_feedback=is_fb,
                 is_feedback_override=edge.get("is_feedback"),
-                until="" if edge.get("until") is None else json.dumps(edge["until"], ensure_ascii=False),
+                until="" if goal is None else json.dumps(goal, ensure_ascii=False),
                 max_rounds=edge.get("max_rounds") or 0,
-                rounds=rounds,
-                loop_ended=ended,
+                rounds=previous.get("rounds", 0),
+                loop_ended=previous.get("ended", ""),
+                last_value=last_value,
             )
             for src in sources:
                 tx.run(

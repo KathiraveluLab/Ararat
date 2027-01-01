@@ -27,17 +27,24 @@ def replace_edges(tx: PythonObject, edges: List[Hyperedge], feedback_ids: List[I
     """
     Replace all hyperedges in the caller's transaction. Forward hyperedges start IDLE. Feedback
     hyperedges start ACTIVE, so that a loop can begin. A loop that keeps the ID of its feedback
-    hyperedge keeps its round count, so a hot-swap does not give it more rounds than it may have. The value
-    of its last round is not kept, because the new goal may check another field.
+    hyperedge keeps its round count, so a hot-swap does not give it more rounds than it may have.
+    The last reading is kept when the routing and convergence goal still match.
     """
     var builtins = Python.import_module("builtins")
     var progress = Python.dict()
+    var keys = Python.dict()
+    keys["properties"] = Python.list("rounds", "loop_ended", "until", "last_value", "is_feedback")
+    var has_readings = False
     for row in builtins.list(tx.run(
-        "MATCH (e:Hyperedge) WHERE coalesce(e.rounds, 0) > 0 "
-        "RETURN e.id AS id, e.rounds AS rounds, coalesce(e.loop_ended, '') AS ended"
+        "MATCH (e:Hyperedge) RETURN e.id AS id, coalesce(e[$properties[0]], 0) AS rounds, "
+        "coalesce(e[$properties[1]], '') AS ended, coalesce(e[$properties[2]], '') AS until, "
+        "coalesce(e[$properties[3]], '') AS last_value, coalesce(e[$properties[4]], false) AS feedback, "
+        "[(s:ServiceNode)-[:OUTFLOW]->(e) | s.id] AS sources, "
+        "[(e)-[:INFLOW]->(d:ServiceNode) | d.id] AS destinations",
+        keys,
     )):
         progress[row["id"]] = row
-    tx.run("MATCH (e:Hyperedge) DETACH DELETE e").consume()
+        has_readings = has_readings or String(row["last_value"]) != ""
 
     var rows = builtins.list()
     for i in range(len(edges)):
@@ -56,6 +63,7 @@ def replace_edges(tx: PythonObject, edges: List[Hyperedge], feedback_ids: List[I
         row["max_rounds"] = edge.max_rounds
         row["rounds"] = 0
         row["ended"] = ""
+        row["last_value"] = ""
         if is_feedback and row["id"] in progress:
             row["rounds"] = progress[row["id"]]["rounds"]
             row["ended"] = progress[row["id"]]["ended"]
@@ -68,6 +76,9 @@ def replace_edges(tx: PythonObject, edges: List[Hyperedge], feedback_ids: List[I
         row["sources"] = sources
         row["destinations"] = destinations
         rows.append(row)
+    if has_readings and _same_routing(progress, rows):
+        _keep_loop_readings(progress, rows)
+    tx.run("MATCH (e:Hyperedge) DETACH DELETE e").consume()
     var parameters = Python.dict()
     parameters["edges"] = rows
     tx.run(
@@ -75,7 +86,7 @@ def replace_edges(tx: PythonObject, edges: List[Hyperedge], feedback_ids: List[I
         "CREATE (:Hyperedge {id: edge.id, label: edge.label, status: edge.status, "
         "is_blocking: edge.is_blocking, is_feedback: edge.is_feedback, "
         "is_feedback_override: edge.override, ack_status: 'NONE', until: edge.until, "
-        "max_rounds: edge.max_rounds, rounds: edge.rounds, loop_ended: edge.ended, last_value: ''})",
+        "max_rounds: edge.max_rounds, rounds: edge.rounds, loop_ended: edge.ended, last_value: edge.last_value})",
         parameters,
     ).consume()
     tx.run(
@@ -88,6 +99,41 @@ def replace_edges(tx: PythonObject, edges: List[Hyperedge], feedback_ids: List[I
         "UNWIND edge.destinations AS id MATCH (n:ServiceNode {id: id}) CREATE (e)-[:INFLOW]->(n)",
         parameters,
     ).consume()
+
+
+def _same_routing(previous: PythonObject, requested: PythonObject) raises -> Bool:
+    """Compare memberships and effective feedback flags without relying on list order."""
+    if len(previous) != len(requested):
+        return False
+    var builtins = Python.import_module("builtins")
+    for edge in requested:
+        if edge["id"] not in previous:
+            return False
+        var saved = previous[edge["id"]]
+        if Bool(saved["feedback"]) != Bool(edge["is_feedback"]):
+            return False
+        if not Bool(builtins.sorted(saved["sources"]).__eq__(builtins.sorted(edge["sources"]))):
+            return False
+        if not Bool(builtins.sorted(saved["destinations"]).__eq__(builtins.sorted(edge["destinations"]))):
+            return False
+    return True
+
+
+def _keep_loop_readings(previous: PythonObject, requested: PythonObject) raises:
+    """Carry over readings for the same goal, including an implicit single source."""
+    var json = Python.import_module("json")
+    for edge in requested:
+        var saved = previous[edge["id"]]
+        if not Bool(edge["is_feedback"]) or String(saved["last_value"]) == "":
+            continue
+        if String(saved["until"]) == "" or String(edge["until"]) == "":
+            continue
+        var old_goal = json.loads(saved["until"])
+        var new_goal = json.loads(edge["until"])
+        old_goal.setdefault("node", edge["sources"][0])
+        new_goal.setdefault("node", edge["sources"][0])
+        if Bool(old_goal.__eq__(new_goal)):
+            edge["last_value"] = saved["last_value"]
 
 
 def check_stored_goals(tx: PythonObject, edges: List[Hyperedge], feedback_ids: List[Int]) raises:

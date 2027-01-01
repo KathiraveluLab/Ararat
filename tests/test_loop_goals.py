@@ -307,6 +307,28 @@ class TestNeo4jBackendGoals(LoopGoalTest):
             apply_hotswap_neo4j(self.driver, [edges[0], {**edges[1], "until": {"field": "x", "at_most": 1}}])
         self.assertEqual(self.loops()["BA"]["rounds"], 3, "a rejected hot-swap changed the graph")
 
+    def test_unchanged_hot_swap_keeps_the_reading_used_to_end_a_loop(self):
+        sensor = "json.dump({'x': 5, 'round': (data or {'round': 0})['round'] + 1}, open(out, 'w'))"
+        fields = {"x": "number", "round": "number"}
+        nodes = [self.agent(0, "sensor", sensor, json_fields=fields),
+                 self.agent(1, "report", "json.dump(data, open(out, 'w'))", json_fields=fields)]
+        edges = [
+            edge(1, "SETTLE", [0], [0], is_feedback=True, until={"field": "x", "settles_within": 0}, max_rounds=2),
+            edge(2, "REPORT", [0], [1]),
+        ]
+        self.run_neo4j(nodes, edges, iterations=1)
+        self.assertEqual(self.loops()["SETTLE"], {"rounds": 1, "ended": None})
+
+        topology = get_topology_neo4j(self.driver)
+        apply_hotswap_neo4j(self.driver, topology["edges"])
+
+        code, output = self.run_mojo("main.mojo", "--resume", "--iterations", 10)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.loops()["SETTLE"], {
+            "rounds": 2, "ended": "reached its goal with x = 5, which changed by 0",
+        })
+        self.assertEqual([json.loads(value) for value in self.received("report")], [{"x": 5, "round": 2}])
+
     def test_loading_reports_each_loop_once_whatever_its_length(self):
         def warnings(size, edges):
             nodes = [{"id": i, "name": f"S{i}"} for i in range(size)]
