@@ -88,15 +88,18 @@ class TestResults(unittest.TestCase):
     def test_report_and_exit_code(self):
         def report(different, head):
             times = {"Step": ([10.0] * 10, [head] * 10)}
+            trips = {"Step": [3, 4.25], "In memory": [0, 0]}
             checks = {"0.0.2 and HEAD": (different, 30)}
             base, new = (type("Version", (), {"ref": ref, "commit": "c" * 40}) for ref in ("0.0.2", "HEAD"))
             with patch.object(versions, "run", return_value="Mojo"):
-                return versions.build_report(base, new, times, checks, 10, 0.1, "5.26")
+                return versions.build_report(base, new, times, trips, checks, 10, 0.1, "5.26")
 
         text = versions.format_report(report([], 13.0))
         self.assertRegex(text, r"Step +10\.000 +13\.000 +\+30% +\+30% to \+30%  slower\n")
         self.assertIn("Placement results in 0.0.2 and HEAD: all 30 equal\n", text)
         self.assertNotIn("unclear", text)
+        self.assertRegex(text, r"\nRound trips to Neo4j +base +head\nStep +3 +4\.25\n\n")
+        self.assertNotIn("In memory", text)
         text = versions.format_report(report([f"x.{i}: 1 -> 2" for i in range(12)], 10.0))
         self.assertIn("12 of 30 differ\n   x.0: 1 -> 2\n", text)
         self.assertIn("   ... and 2 more\n", text)
@@ -149,9 +152,11 @@ class TestLive(unittest.TestCase):
                 service.write_text("print('done')")
                 self.addCleanup(database.reset)
                 times = {}
-                for workload, repeats in [(key, 3) for _, key, _ in versions.WORKLOADS] + [("workers", 0), ("http", 0)]:
+                jobs = [(key, 3) for _, key, _ in versions.WORKLOADS]
+                jobs += [(key, 0) for key in (*versions.WORKER_WORKLOADS, "http")]
+                for workload, repeats in jobs:
                     times.update(versions.one_round(version, database, workload, repeats, service))
-            self.assertEqual(len(times), len(versions.WORKLOADS) + 4)
+            self.assertEqual(len(times), len(versions.WORKLOADS) + len(versions.WORKER_WORKLOADS) + 3)
             self.assertGreater(min(times.values()), 0)
             self.query("CREATE CONSTRAINT left_behind IF NOT EXISTS FOR (n:Other) REQUIRE n.id IS UNIQUE")
             self.assertGreater(len(database.indexes()), 5)
@@ -167,6 +172,7 @@ class TestLive(unittest.TestCase):
             code, text, error = self.compare("HEAD", "HEAD", "--rounds", 8, "--only", "cycle_check", "--margin", 9, "--json", output)
             self.assertEqual(code, 0, text + error)
             report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["round_trips"], {"Check for cycles": {"base": 2, "head": 2}})
         row, = report["times"].values()
         self.assertEqual((row["verdict"], len(row["samples"]["base"]), len(row["samples"]["head"])), ("same", 8, 8))
         self.assertTrue(all(check["compared"] and not check["different"] for check in report["results"].values()), text)

@@ -213,14 +213,14 @@ class TestLiveHotSwap(unittest.TestCase):
 
             def run_with_worker(tx, query, *args, **kwargs):
                 nonlocal job
-                if query.startswith("MATCH (e:Hyperedge {status: 'IDLE'})"):
+                if "SET e.status = 'ACTIVE'" in query:
                     job = pool.submit(self.mojo, operation)
                     self.wait_for_blocked_query(worker_query, job)
                 return run(tx, query, *args, **kwargs)
 
             with patch.object(Transaction, "run", run_with_worker):
                 self.swap("python", edges)
-            self.assertIsNotNone(job, "The readiness query never ran inside the swap")
+            self.assertIsNotNone(job, "The query that activates hyperedges never ran inside the swap")
             return job.result(timeout=20)
 
     def test_worker_completes_against_the_new_edge_after_swap_commits(self):

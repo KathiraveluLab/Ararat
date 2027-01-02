@@ -509,7 +509,7 @@ The settings work the same on both backends and on every platform. When an attem
 If the last attempt times out as well, the node fails with `failure_reason: timed_out`, and the nodes that do not depend on it run on.
 
 - The time to start a container counts, and so does pulling an image that is not there yet.
-- On Neo4j the worker keeps its claim while it waits, so no other worker runs the node in between. The worker does not run other nodes during that time. Start a second worker if they should not have to wait.
+- On Neo4j the worker keeps its claim while it waits, so no other worker runs the node in between. The worker does not run other nodes during that time. Use [`--workers`](#running-independent-services-at-the-same-time) if they should not have to wait.
 - `max_attempts` counts attempts of one claim. `retry_on_worker_loss` is separate: a replay after a lost worker starts with the full number of attempts again.
 - A service runs until its timeout even if it has already failed inside. If it can notice this itself, let it exit with an error.
 
@@ -574,13 +574,52 @@ def drain(mut neo: Neo4jOrchestrator) raises -> Bool:
 
 This drains a workflow without loops, or one whose loops all [end by themselves](#ending-a-loop). Any other loop always has a next round, so count the completed nodes and stop at your own limit.
 
+### Running independent services at the same time
+
+By default a run starts one service after the other. With `--workers <N>` and the Neo4j backend, up to N services run at the same time, as far as the hyperedges allow it:
+
+```bash
+pixi run mojo main.mojo workflows/<your_workflow>.yaml --backend neo4j --iterations 20 --workers 4
+pixi run mojo main.mojo --resume --iterations 20 --workers 4
+```
+
+It is still one run, with one summary and one exit code. Lines that come from a worker start with its number:
+
+```
+[Workers] Started 4 workers, cli-worker-3f9a1c07-1 to cli-worker-3f9a1c07-4
+[worker 2]    [Control Plane] Claimed Node 5 :: Statistics (worker=cli-worker-3f9a1c07-2)
+[worker 2]    [Control Plane] Executing on platform: local with image: scripts/statistics.py
+```
+
+- `--iterations` is one limit for all workers together. It is never exceeded, so no more workers are started than it allows services, 5 by default.
+- `--stop-on-failure` starts no further service after the first failed node. Services that are already running still finish.
+- Retries, time limits, loops, JSON data, `reuse` and `--place` work as with one worker. A worker that waits before a retry does not hold up the others.
+- A node with `join_mode: ANY` starts as soon as one of its hyperedges is active. With several workers, that depends on which services are faster. In `workflows/multisource_fusion.yaml`, the backup cohort can finish before the primary one, and the fusion then uses its data.
+- A service cannot read from the terminal, because several of them would compete for what you type.
+- N can be up to 256. Each worker is a process of its own with its own connection to Neo4j. The services run on this machine, so choose N by what they need, for example the number of CPU cores divided by the threads of one service.
+- `--sweep` and the in-memory backend run one service at a time.
+
+Workers that have nothing to do wait without asking the database. The main process asks for all of them, and at most about once a second while nothing changes. It gives a worker its turn when a node is ready, or when a claim has expired.
+
+Several runs can still work on the same graph, also from other machines: start each with `--resume`. Each has its own `--iterations` and its own summary.
+
+#### When a run with several workers ends early
+
+| What happens | What the run does |
+| --- | --- |
+| Ctrl-C, SIGTERM, or the terminal is closed | Kills the workers with their services, the processes these started, and their Docker containers. Then it ends by the same signal. If the database does not answer at that moment, this takes about five seconds. The interrupted nodes stay claimed until the claims expire. |
+| A worker crashes or is killed | Stops its service in the same way and goes on with the other workers. The node is [recovered](#recovering-after-a-neo4j-worker-exits) when its claim expires. If no worker is left, the run fails. |
+| The main process is killed with SIGKILL | Each worker finishes its service, saves the result, and ends. |
+
+Processes that a service moved to another process group, and containers, are found through `/proc`, so on macOS they are not stopped.
+
 ### Recovering after a Neo4j worker exits
 
 Each claim has a unique token and a deadline stored in Neo4j. Workers renew the deadline while their service process runs. An expired token cannot renew a claim, save output, activate edges, or write a successful execution record after the attempt is recovered.
 
 The next worker pass checks for expired claims. If the node opted in with `retry_on_worker_loss: true`, it becomes ready for one replay when its dependencies permit. Otherwise, or if the replay also loses its worker, Ararat marks the node failed and applies downstream fault isolation. Each expired attempt has a failed execution record with reason `worker_lost`.
 
-A worker that finds its claim expired stops the running service. This includes every process the service started and, for `platform: docker`, its container. A worker that is killed cannot do this, so its service may keep running.
+A worker that finds its claim expired stops the running service. This includes every process the service started and, for `platform: docker`, its container. A worker that is killed cannot do this, so its service may keep running. With [`--workers`](#running-independent-services-at-the-same-time), the main process does it instead.
 
 A lost claim ends only that attempt. The worker prints `Gave up Node <id>` with the reason, and goes on with the next ready node. It also waits until the lost claim is settled as described above, so it can run the replay itself.
 
@@ -592,7 +631,7 @@ To continue a graph already stored in Neo4j, use the same connection settings an
 pixi run --locked mojo main.mojo --resume --iterations 20
 ```
 
-The resume command waits while a worker claim can still complete or expire. It prints which node and worker it is waiting for, and prints again only when that changes. `--iterations` limits the number of successful steps this process performs. The default lease is 30,000 milliseconds and can be set with `--lease-ms`. Set a duration that allows for scheduler and database pauses. A worker renews roughly every third of the duration. Embedded daemons can pass `lease_ms` when creating a `Neo4jOrchestrator` and keep polling while `has_pending_worker_activity()` returns true.
+The resume command waits while a worker claim can still complete or expire. It prints which node and worker it is waiting for, and prints again only when that changes. `--iterations` limits the number of successful steps of this run. The default lease is 30,000 milliseconds and can be set with `--lease-ms`. Set a duration that allows for scheduler and database pauses. A worker renews roughly every third of the duration. Embedded daemons can pass `lease_ms` when creating a `Neo4jOrchestrator` and keep polling while `has_pending_worker_activity()` returns true.
 
 #### When Neo4j is not reachable for a while
 
@@ -645,7 +684,40 @@ ARARAT_RECOVERY_TEST_PASSWORD=your-test-password \
 pixi run --locked python -m unittest discover -s tests -p test_neo4j_worker_recovery.py
 ```
 
-With the same variables, `-p test_worker_interruptions.py` runs the tests for lost claims and dropped connections, and `-p test_service_limits.py` those for timeouts and retries.
+With the same variables, `-p test_worker_interruptions.py` runs the tests for lost claims and dropped connections, `-p test_service_limits.py` those for timeouts and retries, and `-p test_workers.py` those for `--workers`.
+
+### Running several workers
+
+Start the same command in several terminals, or on several machines, to run nodes in parallel. Load the workflow once, then let every worker join with `--resume`:
+
+```bash
+pixi run mojo main.mojo workflow.yaml --backend neo4j --iterations 0
+pixi run mojo main.mojo --resume --iterations 100 &
+pixi run mojo main.mojo --resume --iterations 100 &
+```
+
+A worker takes the first ready node. If another worker was faster, it moves to a random place among the first 16 ready nodes and keeps to that place from then on, so workers get out of each other's way after their first collision. One worker alone always takes the nodes in order.
+
+Most of the time of a short step is spent waiting for answers from Neo4j. A step therefore sends as few messages as it can:
+
+| Round trip | What it does |
+| --- | --- |
+| Claim | Finds a ready node, locks it, checks again that it is ready, and claims it. The reply also says whether claims of other workers have expired. Only then, or when no node is ready, the worker sends more queries to recover them. |
+| Begin | Opens the transaction for the result. |
+| Save | Checks that the claim still holds, and saves the result, the execution record and the hyperedges that become active, all in one query. |
+| Commit | Makes the result and its record visible together. |
+
+A service adds one for each renewal of its claim. The end of a round of a loop adds two, or up to four if the loop has a goal. `tests/test_round_trips.py` checks these numbers, so that a new query in a step does not go unnoticed:
+
+```bash
+ARARAT_RECOVERY_TEST_URI=bolt://localhost:7687 \
+ARARAT_RECOVERY_TEST_PASSWORD=your-test-password \
+pixi run --locked python -m unittest discover -s tests -p test_round_trips.py
+```
+
+If you add a query to a step, first see whether it fits into one of the four. With the same variables, `-p test_worker_contention.py` lets six workers fight for the same nodes and joins, and checks that each node runs once and each hyperedge is activated once.
+
+The order inside the save matters. The node is locked before its claim is checked, so no other worker can recover it in between. The node is marked `COMPLETED` before its hyperedges are locked, and a hyperedge is locked before the other sources are looked at. So of several sources that finish together, the last one sees all others and activates the hyperedge. The hyperedges are locked in the order of their IDs, so two workers never wait for each other.
 
 ## 2. Programmatic Initialization (Mojo API)
 
@@ -743,7 +815,7 @@ sha256sum output.txt
 
 The node itself keeps only the first 256 characters, in `last_output`. Records written by earlier versions hold the digest of that shortened text, so for longer outputs it does not match the full output.
 
-Each run of `main.mojo` on Neo4j uses its own worker ID, such as `cli-worker-3f9a1c07`, and prints it when it claims a node. The records therefore show which run lost a node and which one took over.
+Each run of `main.mojo` on Neo4j uses its own worker ID, such as `cli-worker-3f9a1c07`, and prints it when it claims a node. With `--workers`, each worker adds its number to it, as in `cli-worker-3f9a1c07-2`. The records therefore show which run lost a node and which one took over.
 
 ### Sharing and comparing runs
 
@@ -855,7 +927,9 @@ Both versions run in turns on the same machine and database, and change places e
 | `same` | The whole interval is within `--margin`, 10% by default. |
 | `unclear` | Neither of the two. The difference may be real, but these rounds do not prove it. |
 
-The interval is wide on a busy machine. More `--rounds` make it narrower. A full run takes about 15 minutes. `4 workers` also checks that every task ran exactly once, and the script stops with an error if one did not.
+The interval is wide on a busy machine. More `--rounds` make it narrower. A full run takes about 15 minutes. `4 workers` also checks that every task ran exactly once, and the script stops with an error if one did not. With `4 workers in one slot`, all of them try to claim the same task first, like workers started with `main.mojo`.
+
+The second table shows how often an operation waits for an answer from Neo4j. For several workers this is per task, with the claims that another worker won. These numbers do not depend on how fast the machine is, so look there first if something got slower. They are counted in a round of their own, through a proxy, because it would falsify the times.
 
 The placement results are scores, chosen hosts, tier counts, and energy, carbon and cost figures. They do not depend on the machine, so both versions have to give exactly the same, and so do the result files in `scripts/` that the figures are drawn from. If one differs, its name is printed and the exit code is 1.
 
@@ -863,7 +937,7 @@ The placement results are scores, chosen hosts, tier counts, and energy, carbon 
 | --- | --- |
 | `--rounds <n>` | How often each version is measured. The default is 15, the minimum is 8. |
 | `--margin <x>` | The change that does not matter, `0.1` for 10%. |
-| `--only <name>` | Measure only this, such as `fork_join`, `load`, `workers` or `http`. Can be repeated. |
+| `--only <name>` | Measure only this, such as `fork_join`, `load`, `workers`, `workers_same_slot` or `http`. Can be repeated. |
 | `--results-only` | Compare only the placement results. This needs no database. |
 | `--fail-on-slower` | Exit with 1 also if something is slower. |
 | `--json <file>` | Save the report with every sample, the commits, and the versions of Mojo, Python and Neo4j. |
