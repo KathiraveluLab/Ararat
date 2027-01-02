@@ -724,7 +724,7 @@ Most of the time of a short step is spent waiting for answers from Neo4j. A step
 | Save | Checks that the claim still holds, and saves the result, the execution record and the hyperedges that become active, all in one query. |
 | Commit | Makes the result and its record visible together. |
 
-A service adds one for each renewal of its claim. The end of a round of a loop adds two, or up to four if the loop has a goal. `tests/test_round_trips.py` checks these numbers, so that a new query in a step does not go unnoticed:
+A service adds one for each renewal of its claim. The end of a round of a loop adds two, or up to four if the loop has a goal. With `--place` it adds two more, to see whether the policy was switched. `tests/test_round_trips.py` checks these numbers, so that a new query in a step does not go unnoticed:
 
 ```bash
 ARARAT_RECOVERY_TEST_URI=bolt://localhost:7687 \

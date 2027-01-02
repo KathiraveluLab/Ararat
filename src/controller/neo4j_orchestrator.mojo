@@ -883,13 +883,19 @@ struct Neo4jOrchestrator:
                 "MATCH (n)-[:OUTFLOW]->(e:Hyperedge) "
                 "WHERE coalesce(e.is_feedback, false) = false "
                 "WITH DISTINCT e "
-                "SET e.status = 'IDLE', e.ack_status = 'NONE'"
+                "SET e.status = 'IDLE', e.ack_status = 'NONE' "
+                # Only a workflow that was started with --place says what its nodes need.
+                "WITH count(e) AS edges "
+                "RETURN EXISTS { MATCH (n:ServiceNode {id: $node_id}) WHERE n[$need] IS NOT NULL } AS is_placed"
             )
             var reset_params = Python.dict()
             reset_params["feedback_ids"] = feedback_ids
-            tx.run(reset_loop_q, reset_params).consume()
+            reset_params["node_id"] = node_id
+            reset_params["need"] = "cpu"
+            var is_placed = Bool(tx.run(reset_loop_q, reset_params).single()["is_placed"])
             reopen_ended_loops(tx)
-            place_restarted_nodes(tx)
+            if is_placed:
+                place_restarted_nodes(tx)
 
     def _mark_node_failed(
         self, session: PythonObject, node_id: Int, claim_token: String,
