@@ -14,6 +14,8 @@ class DatabaseProxy:
         self.connections = set()
         self.lose_reply_to = None  # Cut the connection instead of answering a request with these bytes.
         self.replies_lost = 0
+        self.requests = 0  # Roughly: what arrived from the worker in one piece.
+        self.answers = True  # While this is False, replies are held back but the connections stay open.
         self.listener = None
         self.port = 0
         self.restore()
@@ -61,6 +63,7 @@ class DatabaseProxy:
     def _copy(self, source, sink, asks, state):
         try:
             while data := source.recv(65536):
+                self.requests += asks
                 if asks and self.lose_reply_to is not None and self.lose_reply_to in data:
                     self.lose_reply_to = None
                     state["swallow"] = True
@@ -70,6 +73,8 @@ class DatabaseProxy:
                     time.sleep(0.5)
                     self.replies_lost += 1
                     break
+                while not asks and not self.answers:
+                    time.sleep(0.01)
                 sink.sendall(data)
         except OSError:
             pass

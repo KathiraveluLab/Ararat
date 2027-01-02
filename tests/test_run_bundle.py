@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -345,6 +346,56 @@ class TestPackedFiles(OfflineTest):
             (self.scratch / path).write_text(text, encoding="utf-8")
         found = bundles.collect_script(self.scratch, "services/run.py")
         self.assertEqual(sorted(found), ["services/run.py", "tools/__init__.py", "tools/scale.py"])
+
+    def test_relative_imports_are_found_where_python_finds_them(self):
+        """The packed files have to be the ones that Python loads from the folder, no more and no less."""
+        package = {"run.py": "import a.b.c\n", "a/__init__.py": "", "a/b/__init__.py": "", "util.py": "",
+                   "a/util.py": "", "a/b/util.py": ""}
+        loaded = "; import json, os, sys; print(json.dumps([os.path.realpath(m.__file__) for m in " \
+                 "list(sys.modules.values()) if getattr(m, '__file__', None)]))"
+        for name, files, link in (
+            ("one dot", {"a/b/c.py": "from .util import __name__\n"}, None),
+            ("two dots", {"a/b/c.py": "from ..util import __name__\n"}, None),
+            ("no module name", {"a/b/c.py": "from .. import util\n"}, None),
+            ("both", {"a/b/c.py": "from . import util\nfrom ..util import __name__\n"}, None),
+            ("package initializer", {"a/b/__init__.py": "from ..util import __name__\n", "a/b/c.py": ""}, None),
+            ("function", {"a/b/c.py": "def f():\n    from ..util import __name__\n\n\nf()\n"}, None),
+            ("three dots", {"run.py": "import a.b.c.d\n", "a/b/c/__init__.py": "", "a/b/c/util.py": "",
+                            "a/b/c/d.py": "from ...util import __name__\n"}, None),
+            ("a package before a module",
+             {"a/b/c.py": "from ..data import __name__\n", "a/data.py": "", "a/data/__init__.py": ""}, None),
+            ("a link into the package", {"a/b/impl/c.py": "from .util import __name__\n"}, ("a/b/c.py", "impl/c.py")),
+            ("a link out of the package", {"impl/c.py": "from ..util import __name__\n"}, ("a/b/c.py", "../../impl/c.py")),
+            ("a link next to the same name", {"impl/c.py": "from .util import __name__\n", "impl/util.py": ""},
+             ("a/b/c.py", "../../impl/c.py")),
+            ("a linked package", {"impl/b/__init__.py": "", "impl/b/c.py": "from ..data import __name__\n", "a/data.py": "",
+                                  "impl/data.py": "", "run.py": "import a.e.c\n"}, ("a/e", "../impl/b")),
+            ("a link to its own folder", {"a/b/c.py": "def f():\n    from .again import c\n"}, ("a/b/again", ".")),
+        ):
+            with self.subTest(name), TemporaryDirectory() as folder:
+                root = Path(folder).resolve()
+                for path, text in {**package, **files}.items():
+                    (root / path).parent.mkdir(parents=True, exist_ok=True)
+                    (root / path).write_text(text, encoding="utf-8")
+                if link:
+                    (root / link[0]).symlink_to(link[1])
+                process = subprocess.run([sys.executable, "-c", "import run" + loaded], cwd=root, capture_output=True, text=True)
+                self.assertEqual(process.returncode, 0, process.stderr)
+                paths = [Path(path) for path in json.loads(process.stdout)]
+                expected = [path.relative_to(root).as_posix() for path in paths if path.is_relative_to(root)]
+                self.assertEqual(sorted(bundles.collect_script(root, "run.py")), sorted(expected))
+
+    def test_relative_imports_do_not_leave_the_root(self):
+        root = self.scratch / "root"
+        (root / "tools").mkdir(parents=True)
+        (self.scratch / "secret.py").write_text("KEY = 1\n", encoding="utf-8")
+        (root / "run.py").write_text("import tools.a\n", encoding="utf-8")
+        (root / "tools" / "a.py").write_text("from ...secret import KEY\nfrom ....secret import KEY\n", encoding="utf-8")
+        self.assertEqual(sorted(bundles.collect_script(root, "run.py")), ["run.py", "tools/a.py"])
+
+    def test_a_relative_import_is_not_an_installed_package(self):
+        self.assertIn("PyYAML", bundles.collect_software({"run.py": b"import yaml\n"}))
+        self.assertNotIn("PyYAML", bundles.collect_software({"tools/a.py": b"from .yaml import load\n"}))
 
     def test_files_outside_the_root_are_left_out(self):
         root = self.scratch / "root"

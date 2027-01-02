@@ -31,18 +31,12 @@ def _python_ids(ids: List[Int]) raises -> PythonObject:
     return values
 
 
-def hotswap_feedback_ids(tx: PythonObject, edges: List[Hyperedge]) raises -> List[Int]:
+def hotswap_feedback_ids(saved: PythonObject, edges: List[Hyperedge]) raises -> List[Int]:
     """Reuse feedback choices when the routing and explicit overrides are unchanged."""
     var feedback = List[Int]()
     if len(edges) == 0:
         return feedback^
     var builtins = Python.import_module("builtins")
-    var saved = builtins.list(tx.run(
-        "MATCH (e:Hyperedge) RETURN e.id AS id, e[$override] AS override, e[$effective] AS effective, "
-        "[(s:ServiceNode)-[:OUTFLOW]->(e) | s.id] AS sources, "
-        "[(e)-[:INFLOW]->(d:ServiceNode) | d.id] AS destinations",
-        override="is_feedback_override", effective="is_feedback",
-    ))
     if len(saved) != len(edges):
         return detect_feedback_edges(edges)
     var previous = Python.dict()
@@ -70,19 +64,27 @@ def hotswap_feedback_ids(tx: PythonObject, edges: List[Hyperedge]) raises -> Lis
 
 def replace_edges(tx: PythonObject, edges: List[Hyperedge], feedback_ids: List[Int]) raises:
     """
-    Replace all hyperedges in the caller's transaction. Forward hyperedges start IDLE. Feedback
-    hyperedges start ACTIVE, so that a loop can begin. A loop that keeps the ID of its feedback
+    Replace all hyperedges in the caller's transaction, with two queries however many there are. Forward
+    hyperedges start IDLE, or ACTIVE if all their sources have completed. Feedback hyperedges start
+    ACTIVE, so that a loop can begin. A loop that keeps the ID of its feedback
     hyperedge keeps its round count, so a hot-swap does not give it more rounds than it may have. The value
     of its last round is not kept, because the new goal may check another field.
     """
     var builtins = Python.import_module("builtins")
     var progress = Python.dict()
+    var names = builtins.list()  # As parameters, so that Neo4j does not warn before the first loop.
+    names.append("rounds")
+    names.append("loop_ended")
+    var stored = Python.dict()
+    stored["names"] = names
     for row in builtins.list(tx.run(
-        "MATCH (e:Hyperedge) WHERE coalesce(e.rounds, 0) > 0 "
-        "RETURN e.id AS id, e.rounds AS rounds, coalesce(e.loop_ended, '') AS ended"
+        "MATCH (e:Hyperedge) "
+        "WITH e, e.id AS id, coalesce(e[$names[0]], 0) AS rounds, coalesce(e[$names[1]], '') AS ended "
+        "DETACH DELETE e "
+        "WITH id, rounds, ended WHERE rounds > 0 RETURN id, rounds, ended",
+        stored,
     )):
         progress[row["id"]] = row
-    tx.run("MATCH (e:Hyperedge) DETACH DELETE e").consume()
 
     var rows = builtins.list()
     for i in range(len(edges)):
@@ -111,38 +113,34 @@ def replace_edges(tx: PythonObject, edges: List[Hyperedge], feedback_ids: List[I
     parameters["edges"] = rows
     tx.run(
         "UNWIND $edges AS edge "
-        "CREATE (:Hyperedge {id: edge.id, label: edge.label, status: edge.status, "
+        "CREATE (e:Hyperedge {id: edge.id, label: edge.label, status: edge.status, "
         "is_blocking: edge.is_blocking, is_feedback: edge.is_feedback, "
         "is_feedback_override: edge.override, ack_status: 'NONE', until: edge.until, "
-        "max_rounds: edge.max_rounds, rounds: edge.rounds, loop_ended: edge.ended, last_value: ''})",
-        parameters,
-    ).consume()
-    tx.run(
-        "UNWIND $edges AS edge MATCH (e:Hyperedge {id: edge.id}) "
-        "UNWIND edge.sources AS id MATCH (n:ServiceNode {id: id}) CREATE (n)-[:OUTFLOW]->(e)",
-        parameters,
-    ).consume()
-    tx.run(
-        "UNWIND $edges AS edge MATCH (e:Hyperedge {id: edge.id}) "
-        "UNWIND edge.destinations AS id MATCH (n:ServiceNode {id: id}) CREATE (e)-[:INFLOW]->(n)",
+        "max_rounds: edge.max_rounds, rounds: edge.rounds, loop_ended: edge.ended, last_value: ''}) "
+        "WITH e, edge UNWIND edge.sources AS id MATCH (n:ServiceNode {id: id}) CREATE (n)-[:OUTFLOW]->(e) "
+        "WITH DISTINCT e, edge UNWIND edge.destinations AS id MATCH (n:ServiceNode {id: id}) CREATE (e)-[:INFLOW]->(n) "
+        # Feedback edges already start ACTIVE. Keep their bootstrap state.
+        "WITH DISTINCT e WHERE e.status = 'IDLE' AND NOT EXISTS { "
+        "  MATCH (source:ServiceNode)-[:OUTFLOW]->(e) WHERE coalesce(source.status, '') <> 'COMPLETED' "
+        "} "
+        "SET e.status = 'ACTIVE', "
+        "    e.ack_status = CASE WHEN e.is_blocking THEN 'CONFIRMED' ELSE 'ASYNC_EMITTED' END",
         parameters,
     ).consume()
 
 
-def check_stored_goals(tx: PythonObject, edges: List[Hyperedge], feedback_ids: List[Int]) raises:
-    """Check the goals of new hyperedges against the nodes that are already in the graph."""
+def check_stored_goals(edges: List[Hyperedge], feedback_ids: List[Int], json_fields: PythonObject) raises:
+    """Check the goals of new hyperedges against the [id, json_fields] of the nodes that are already in the graph."""
     var declared = Dict[Int, String]()
-    for row in Python.import_module("builtins").list(tx.run(
-        "MATCH (n:ServiceNode) WHERE n.id IS NOT NULL RETURN n.id AS id, coalesce(n.json_fields, '') AS json_fields"
-    )):
-        declared[Int(py=row["id"])] = String(row["json_fields"])
+    for i in range(len(json_fields)):
+        declared[Int(py=json_fields[i][0])] = String(json_fields[i][1])
     check_loop_goals(edges, feedback_ids, declared)
 
 
 def finish_round(tx: PythonObject, edge: PythonObject, node_id: Int, json_output: Optional[String]) raises -> LoopProgress:
     """
     Count a round of the loop that this feedback hyperedge closes, and save whether it was the last.
-    `node_id` is the source that completed just now and whose output is not stored yet.
+    `node_id` is the source that completed just now, with `json_output`.
     """
     var until = String(edge["until"])
     var progress = LoopProgress(Int(py=edge["rounds"]), "", String(edge["last_value"]))

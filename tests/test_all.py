@@ -513,16 +513,18 @@ class _FakeNeo4j:
         if " AS node_refs" in query:
             if "SET n._hotswap_lock" in query:
                 self.writes.append((query, params))
-            return _FakeResult([{"node_refs": [[node["id"], str(node["id"])] for node in self.nodes]}])
-        if query.startswith(("MERGE", "MATCH (e:Hyperedge) DETACH DELETE")) or any(
-            marker in query for marker in ("CREATE (", "SET e.status = 'ACTIVE'")
-        ):
+            return _FakeResult([{"node_refs": [[node["id"], str(node["id"])] for node in self.nodes],
+                                 "json_fields": [[node["id"], node.get("json_fields", "")] for node in self.nodes],
+                                 "saved_edges": []}])
+        if "DETACH DELETE e" in query:
+            self.writes.append((query, params))
+            return _FakeResult(self.loops)
+        if query.startswith("MERGE") or "CREATE (" in query:
             self.writes.append((query, params))
             return _FakeResult([])
-        if "coalesce(e.rounds, 0) > 0" in query:
-            return _FakeResult(self.loops)
-        if "e[$effective] AS effective" in query:
-            return _FakeResult([])
+        if "AS run_is_active" in query:
+            return _FakeResult([{"nodes": [dict(node) for node in self.nodes], "edges": [dict(edge) for edge in self.edges],
+                                 "policy": self.policy and self.policy["policy"], "run_is_active": False}])
         if "ControlPolicy" in query:
             return _FakeResult([self.policy] if self.policy else [])
         if "ExecutionRecord" in query:
@@ -530,12 +532,9 @@ class _FakeNeo4j:
         if " AS edge_elements" in query:
             return _FakeResult([{"node_elements": [str(node["id"]) for node in self.nodes],
                                  "edge_elements": [str(edge["id"]) for edge in self.edges]}])
-        if "(e:Hyperedge)-[:INFLOW]" in query:
-            if "elementId(e) AS element_id" in query:
-                return _FakeResult([dict(edge, element_id=str(edge["id"])) for edge in self.edges])
-            return _FakeResult(self.edges)
-        if "elementId(n) AS element_id" in query:
-            return _FakeResult([dict(node, element_id=str(node["id"])) for node in self.nodes])
+        if "elementId(e)}) AS edges" in query:
+            return _FakeResult([{"nodes": [dict(node, element_id=str(node["id"])) for node in self.nodes],
+                                 "edges": [dict(edge, element_id=str(edge["id"])) for edge in self.edges]}])
         return _FakeResult(self.nodes)
 
 
@@ -577,7 +576,9 @@ class TestNorthboundEndpoints(_NorthboundServer):
     ]
 
     def _created_edges(self):
-        return {p["id"]: p for q, p in self.driver.writes if q.startswith("CREATE (:Hyperedge")}
+        """The hyperedges that the last hot-swap stored. One query stores all of them."""
+        stored = [params["edges"] for query, params in self.driver.writes if "CREATE (e:Hyperedge" in query]
+        return {edge["id"]: edge for edge in stored[-1]}
 
     def test_health(self):
         self.assertEqual(self._request("/health"), (200, {"status": "ok", "database": "ok", "auth_enabled": False}))
@@ -669,9 +670,10 @@ class TestNorthboundEndpoints(_NorthboundServer):
         self.assertTrue(self.driver.committed)
         queries = [query for query, _ in self.driver.writes]
         self.assertIn("ORDER BY n.id SET n._hotswap_lock", queries[0])
-        self.assertTrue(queries[1].startswith("MATCH (e:Hyperedge) DETACH DELETE"))
-        self.assertIn("WHERE EXISTS { MATCH (:ServiceNode)-[:OUTFLOW]->(e) }", queries[-1])
-        self.assertIn("SET e.status = 'ACTIVE'", queries[-1])
+        self.assertIn("DETACH DELETE e", queries[1])
+        self.assertIn("CREATE (e:Hyperedge", queries[2])
+        self.assertIn("SET e.status = 'ACTIVE'", queries[2])
+        self.assertEqual(len(queries), 3)
         created = self._created_edges()
         self.assertEqual(sorted(created), [1, 2])
         self.assertEqual((created[1]["is_blocking"], created[1]["is_feedback"]), (True, False))
@@ -726,7 +728,7 @@ class TestNorthboundEndpoints(_NorthboundServer):
         self.assertEqual(code, 200)
         self.assertEqual((body["status"], body["hyperedges"]), ("swapped", 0))
         self.assertTrue(self.driver.committed)
-        self.assertIn(("MATCH (e:Hyperedge) DETACH DELETE e", {}), self.driver.writes)
+        self.assertTrue(any("DETACH DELETE e" in query for query, _ in self.driver.writes))
         self.assertEqual(self._created_edges(), {})
 
     def test_post_hotswap_validates_is_blocking(self):
