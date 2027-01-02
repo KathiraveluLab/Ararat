@@ -440,6 +440,7 @@ Together with `reuse: true`, a combination only starts the services that its val
 
 - The columns are the numbers, booleans and short texts that the last nodes write, or their `json_fields` if they declare any. `--report <node ID>.<field>` chooses others and can be repeated.
 - `--csv <file>` also writes the table to a file.
+- `result` is `ok`, `failed` if a node failed, or `incomplete` if no node failed but `--iterations` was used up first. An `incomplete` row belongs to a run with the title `WORKFLOW NOT FINISHED`: its values can be those of an earlier round, and `-` stands for what is missing. That is not an error, so raise `--iterations` and start the sweep again. A loop that stopped at its `max_rounds` has finished, so its row is `ok`. The summary of the run says whether it reached its goal.
 - The combinations run one after the other. If a node fails in one of them, the others still run, and the command exits with an error at the end.
 - Mistakes in the options are reported before the first service starts.
 - With `--backend memory`, `--iterations` applies to each combination, so use `1` for a workflow without loops. With `neo4j`, it has to be at least the number of nodes.

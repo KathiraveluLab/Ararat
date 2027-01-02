@@ -231,7 +231,10 @@ def run_sweep(
         for f in range(len(fields)):
             row.append(_read_value(results[c], fields[f]))
         row.append(String(results[c].reused()) + " of " + String(results[c].completed()))
-        row.append("ok" if results[c].succeeded else "failed")
+        if not results[c].succeeded:
+            row.append("failed")
+        else:
+            row.append("ok" if results[c].finished else "incomplete")
         succeeded = succeeded and results[c].succeeded
         rows.append(row^)
     print("\n[Sweep] " + String(len(results)) + " runs of " + yaml_path)

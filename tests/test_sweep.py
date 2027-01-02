@@ -1,11 +1,15 @@
-"""Workflow parameters, `--set` and `--sweep`."""
+"""
+Workflow parameters, `--set` and `--sweep`. The live tests need an empty, disposable Neo4j in
+ARARAT_RECOVERY_TEST_URI, like those in test_neo4j_worker_recovery.py.
+"""
 
 import csv
 import json
+import os
 import unittest
 
-from test_json_data import COUNTER, ROOT
-from test_reuse import CompiledTest, edge
+from test_json_data import COUNTER, ROOT, URI
+from test_reuse import COPY, CompiledTest, edge
 
 # Writes the number and the text from its command line.
 ECHO = "json.dump({'n': float(args[0]), 'text': args[1], 'on': args[2]}, open(out, 'w'))"
@@ -124,6 +128,97 @@ class TestSweep(SweepTest):
         rows = self.table()
         self.assertEqual([row[-4:-1] for row in rows], [["0", "of", "4"], ["3", "of", "4"], ["2", "of", "4"], ["3", "of", "4"]])
         self.assertEqual(len({tuple(row[2:-4]) for row in rows}), 4, "a threshold has no effect")
+
+
+class Results:
+    """What the last column of a sweep says. Both backends have to agree."""
+
+    # Goes the given part of the way to 100 in every round.
+    RELAX = ("x = data['estimate']; x += float(args[0]) * (100 - x); "
+             "json.dump({'estimate': round(x, 4), 'residual': round(100 - x, 4)}, open(out, 'w'))")
+    GOAL = {"until": {"field": "residual", "at_most": 0.01}}
+
+    def relax(self, body=RELAX, **loop):
+        solver = self.agent(0, "solver", body, arguments=["${rate}"], json_input={"estimate": 0}, max_attempts=1,
+                            json_fields={"estimate": "number", "residual": "number"})
+        self.write([solver], [edge(1, [0], [0], **loop)], parameters={"rate": 0.5})
+
+    def sweep(self, iterations, *options, succeeds=True):
+        """The rows of the CSV file, which have to be those of the printed table."""
+        file = self.scratch / "table.csv"
+        code, self.output = self.ararat(self.workflow, "--iterations", iterations, *options, "--csv", file)
+        self.assertEqual(code == 0, succeeds, self.output)
+        with open(file, encoding="utf-8", newline="") as table:
+            header, *rows = csv.reader(table)
+        self.assertEqual(header[-2:], ["reused", "result"])
+        self.assertEqual(self.table(), [" ".join(row).split() for row in rows])
+        return rows
+
+    def test_a_run_that_is_cut_short_is_incomplete(self):
+        self.relax(**self.GOAL)
+        rates = ("--sweep", "rate=0.2,0.5,0.9")
+        others = [["0.5", "99.9939", "0.0061", "0 of 14", "ok"], ["0.9", "99.99", "0.01", "0 of 4", "ok"]]
+        self.assertEqual(self.sweep(20, *rates), [["0.2", "98.8471", "1.1529", "0 of 20", "incomplete"], *others])
+        self.assertEqual(self.output.count("WORKFLOW NOT FINISHED"), 1)
+        self.assertEqual(self.sweep(50, *rates), [["0.2", "99.9915", "0.0085", "0 of 42", "ok"], *others])
+        self.assertNotIn("WORKFLOW NOT FINISHED", self.output)
+
+    def test_a_failure_counts_more_than_an_unfinished_loop(self):
+        self.relax("assert args[0] != '0.5'; " + self.RELAX, **self.GOAL)
+        rows = self.sweep(5, "--sweep", "rate=0.2,0.5,0.9", succeeds=False)
+        self.assertEqual([row[-1] for row in rows], ["incomplete", "failed", "ok"])
+
+    def test_a_loop_that_reaches_its_limit_is_ok(self):
+        self.relax(**self.GOAL, max_rounds=20)
+        rates = ("--sweep", "rate=0.2,0.5")
+        self.assertEqual([row[-2:] for row in self.sweep(60, *rates)], [["0 of 20", "ok"], ["0 of 14", "ok"]])
+        self.assertEqual(self.output.count("WORKFLOW COMPLETED SUCCESSFULLY"), 2)
+        self.assertIn(": 20 round(s), stopped at the limit of 20 without reaching its goal", self.output)
+        self.assertIn(": 14 round(s), reached its goal", self.output)
+        self.assertEqual([row[-2:] for row in self.sweep(10, *rates)], [["0 of 10", "incomplete"]] * 2)
+
+    def test_a_loop_without_a_goal_or_limit_is_ok(self):
+        self.relax()
+        self.assertEqual([row[-2:] for row in self.sweep(3, "--sweep", "rate=0.2,0.5")], [["0 of 3", "ok"]] * 2)
+
+    def chain(self):
+        self.write([self.echo(reuse=False), self.agent(1, "b", COPY), self.agent(2, "c", COPY)],
+                   [edge(1, [0], [1]), edge(2, [1], [2])], parameters=PARAMETERS)
+
+
+class TestMemoryResults(Results, SweepTest):
+    def test_one_pass_finishes_a_workflow_without_a_loop(self):
+        self.chain()
+        self.assertEqual(self.sweep(1, "--sweep", "n=1,2", "--report", "2.n"),
+                         [["1", "1.0", "0 of 3", "ok"], ["2", "2.0", "0 of 3", "ok"]])
+
+
+@unittest.skipUnless(URI, "requires ARARAT_RECOVERY_TEST_URI")
+class TestNeo4jResults(Results, SweepTest):
+    backend = ("--backend", "neo4j")
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from neo4j import GraphDatabase
+
+        auth = (os.getenv("ARARAT_RECOVERY_TEST_USER", "neo4j"), os.environ["ARARAT_RECOVERY_TEST_PASSWORD"])
+        cls.login = {"NEO4J_URI": URI, "NEO4J_USER": auth[0], "NEO4J_PASSWORD": auth[1]}
+        cls.driver = GraphDatabase.driver(URI, auth=auth, warn_notification_severity=None)
+        cls.addClassCleanup(cls.driver.close)
+        if cls.driver.execute_query("MATCH (n) RETURN n LIMIT 1").records:
+            raise RuntimeError("ARARAT_RECOVERY_TEST_URI must point to an empty, disposable database")
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(self.driver.execute_query, "MATCH (n) DETACH DELETE n")
+        self.env.update(self.login)
+
+    def test_a_run_that_does_not_get_to_every_node_is_incomplete(self):
+        self.chain()
+        options = ("--sweep", "n=1,2", "--report", "2.n")
+        self.assertEqual(self.sweep(2, *options), [["1", "-", "0 of 2", "incomplete"], ["2", "-", "0 of 2", "incomplete"]])
+        self.assertEqual(self.sweep(3, *options), [["1", "1.0", "0 of 3", "ok"], ["2", "2.0", "0 of 3", "ok"]])
 
 
 if __name__ == "__main__":

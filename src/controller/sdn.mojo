@@ -8,7 +8,7 @@ from src.infra.saved_results import FileResults, try_find, try_save
 from src.infra.json_exchange import JsonExchange, JsonProducer, add_producer, combine_inputs, describe_inputs
 from src.core.feedback import detect_feedback_edges
 from src.core.loop_goal import LoopProgress, check_loop_goals, goal_node
-from src.controller.run_summary import NodeState, describe_blockers, find_blockers, print_run_summary
+from src.controller.run_summary import NodeState, RunOutcome, describe_blockers, find_blockers, print_run_summary
 
 
 def _contains(ids: List[Int], target: Int) -> Bool:
@@ -197,6 +197,10 @@ struct AraratOrchestrator:
         every loop has reached its goal or limit, or the first failure if stop_on_failure is set.
         Returns False if any node failed in any pass, True otherwise.
         """
+        return self.run_iterations(iterations, stop_on_failure).succeeded
+
+    def run_iterations(mut self, iterations: Int, stop_on_failure: Bool = False) raises -> RunOutcome:
+        """Does the work of run_simulation, and also returns whether the workflow has finished."""
         print("\n" + "="*40)
         print(" Ararat SOFTWARE-DEFINED WORKFLOW ENGINE")
         print("="*40)
@@ -217,8 +221,7 @@ struct AraratOrchestrator:
             if self._finish_rounds():
                 break
 
-        var succeeded = len(self.failures) == 0
-        var title = String("WORKFLOW COMPLETED SUCCESSFULLY") if succeeded else String("WORKFLOW COMPLETED WITH FAILURES")
+        var outcome = RunOutcome(succeeded=len(self.failures) == 0, finished=True)
         var lines = self.failures.copy()
         var nodes = self.node_states()
         for k in range(len(nodes)):
@@ -234,10 +237,10 @@ struct AraratOrchestrator:
             var id = self.hyperedges[e].id
             if self.edge_is_feedback[e] and id in self.loops:
                 lines.append(self.loops[id].describe(self.hyperedges[e].label))
-                if succeeded and self.loops[id].ended == "":
-                    title = "WORKFLOW NOT FINISHED"
-        print_run_summary(title, lines, nodes)
-        return succeeded
+                if self.loops[id].ended == "":
+                    outcome.finished = False
+        print_run_summary(outcome.title(), lines, nodes)
+        return outcome^
 
     def node_states(self) -> List[NodeState]:
         var states = List[NodeState]()

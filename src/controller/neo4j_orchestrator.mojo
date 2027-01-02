@@ -4,7 +4,7 @@ from src.infra.launcher import ServiceLauncher, command_line, is_claim_lost
 from src.infra.fingerprint import Fingerprint
 from src.infra.saved_results import SavedResult, try_find, try_save
 from src.controller.neo4j_results import Neo4jResults
-from src.controller.run_summary import NodeState, describe_unfinished, find_blockers, print_run_summary
+from src.controller.run_summary import NodeState, RunOutcome, describe_unfinished, find_blockers, print_run_summary
 from src.infra.json_exchange import JsonExchange, JsonProducer, add_producer, combine_inputs, describe_inputs
 from src.controller.completion import save_completion
 from src.controller.database_wait import wait_for_database
@@ -750,6 +750,10 @@ struct Neo4jOrchestrator:
         that did not run. `ended_because` explains those that no failure holds back. Returns
         False if there are failures or abandoned claims.
         """
+        return self.report_outcome(ended_because).succeeded
+
+    def report_outcome(self, ended_because: String = "the run ended first") raises -> RunOutcome:
+        """Does the work of report_failed_nodes, and also returns whether the workflow has finished."""
         var session = self.driver.session()
         try:
             var builtins = Python.import_module("builtins")
@@ -767,13 +771,13 @@ struct Neo4jOrchestrator:
             var loops = describe_loops(session)
             for i in range(len(loops[0])):
                 unfinished.append(loops[0][i])
-            if len(records) == 0:
-                var title = String("WORKFLOW COMPLETED SUCCESSFULLY") if loops[1] else String("WORKFLOW NOT FINISHED")
-                for k in range(len(nodes)):
-                    if nodes[k].runs == 0:
-                        title = "WORKFLOW NOT FINISHED"
-                print_run_summary(title, unfinished, nodes)
-                return True
+            var outcome = RunOutcome(succeeded=len(records) == 0, finished=loops[1])
+            for k in range(len(nodes)):
+                if nodes[k].runs == 0:
+                    outcome.finished = False
+            if outcome.succeeded:
+                print_run_summary(outcome.title(), unfinished, nodes)
+                return outcome^
             var lines = List[String]()
             for i in range(len(records)):
                 var record = records[i]
@@ -787,8 +791,8 @@ struct Neo4jOrchestrator:
                 lines.append("Node " + String(record["id"]) + " (" + String(record["name"]) + ") " + description)
             for i in range(len(unfinished)):
                 lines.append(unfinished[i])
-            print_run_summary("WORKFLOW COMPLETED WITH FAILURES", lines, nodes)
-            return False
+            print_run_summary(outcome.title(), lines, nodes)
+            return outcome^
         finally:
             session.close()
 
