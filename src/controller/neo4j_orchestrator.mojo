@@ -10,7 +10,7 @@ from src.infra.json_exchange import JsonExchange, JsonProducer, add_producer, co
 from src.controller.completion import save_completion
 from src.controller.database_wait import wait_for_database
 from src.controller.execution_record import create_execution_record, execution_record
-from src.controller.worker_lease import WorkerLease, claim_columns, find_live_claim, json_inputs, lock_claim, note_json_inputs, result_was_saved
+from src.controller.worker_lease import WorkerLease, claim_columns, find_live_claim, json_inputs, lock_claim, note_json_inputs, result_was_saved, wait_for_json_inputs
 from src.infra.parser import WorkflowParser
 from src.core.workflow_node import WorkflowNode
 from src.core.hyperedge import Hyperedge
@@ -383,10 +383,14 @@ struct Neo4jOrchestrator:
         self.hot_swap_topology(new_edges)
 
     def _ready_condition(self) -> String:
+        """
+        Cypher for whether a PENDING node `n` can run. Asks which hyperedges are ACTIVE and not which are IDLE: while
+        another worker's commit changes the status, a hyperedge can have none for a moment.
+        """
         return (
             "("
             "  (coalesce(n.join_mode, 'ALL') = 'ALL' "
-            "   AND NOT (n)<-[:INFLOW]-(:Hyperedge {status: 'IDLE'})) "
+            "   AND NOT EXISTS { MATCH (n)<-[:INFLOW]-(e:Hyperedge) WHERE coalesce(e.status, '') <> 'ACTIVE' }) "
             "  OR "
             "  (n.join_mode = 'ANY' "
             "   AND (NOT (n)<-[:INFLOW]-(:Hyperedge) "
@@ -423,7 +427,7 @@ struct Neo4jOrchestrator:
             "WITH cands[$worker_slot % sz] AS n "
             "SET n._claim_lock = $worker_id REMOVE n._claim_lock "
             "WITH n "
-            "WHERE n.status = 'PENDING' AND " + ready +
+            "WHERE n.status = 'PENDING' AND " + ready + wait_for_json_inputs() +
             "WITH n, " + json_inputs() + "AS json_producers "
             "SET n.status = 'RUNNING', n.claimed_by = $worker_id, "
             "n.claim_token = $claim_token, n.claim_expires_ms = datetime.realtime().epochMillis + $lease_ms, "

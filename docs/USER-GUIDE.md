@@ -761,7 +761,7 @@ Most of the time of a short step is spent waiting for answers from Neo4j. A step
 
 | Round trip | What it does |
 | --- | --- |
-| Claim | Finds a ready node, locks it, checks again that it is ready, and claims it. The reply also says whether claims of other workers have expired. Only then, or when no node is ready, the worker sends more queries to recover them. |
+| Claim | Finds a ready node, locks it, checks again that it is ready, and claims it. A node that reads JSON waits here until the outputs of its sources are completely saved. The reply also says whether claims of other workers have expired. Only then, or when no node is ready, the worker sends more queries to recover them. |
 | Begin | Opens the transaction for the result. |
 | Save | Checks that the claim still holds, and saves the result, the execution record and the hyperedges that become active, all in one query. |
 | Commit | Makes the result and its record visible together. |

@@ -217,6 +217,33 @@ class TestWorkerContention(unittest.TestCase):
         self.assertIn("COMPLETED True", self.finish(worker))
         self.assertEqual(self.query("MATCH (e:Hyperedge) RETURN e.status AS status"), [{"status": "ACTIVE"}])
 
+    def test_hyperedge_without_a_status_holds_its_node_back(self):
+        """That is how it looks for a moment to everybody else while the save that activates it is committed."""
+        self.tasks(2)
+        self.edge(1, [0], [1])
+        self.query("MATCH (n:ServiceNode {id: 0}) SET n.status = 'COMPLETED'")
+        self.query("MATCH (e:Hyperedge) REMOVE e.status")
+        self.one_pass()
+        self.assertEqual((self.node(1)["status"], self.executions(1)), ("PENDING", []))
+        self.query("MATCH (e:Hyperedge) SET e.status = 'ACTIVE'")
+        self.one_pass()
+        self.assertEqual(self.node(1)["status"], "COMPLETED")
+
+    def test_claim_waits_for_the_outputs_that_are_being_saved(self):
+        """A hyperedge can look ACTIVE before the output of its source can be seen."""
+        self.tasks(2)
+        self.edge(1, [0], [1])
+        self.query("MATCH (n:ServiceNode) SET n.json_io = true")
+        self.query("MATCH (n:ServiceNode {id: 0}) SET n.status = 'COMPLETED', n.json_output = '1', n.json_execution_id = 'old'")
+        self.query("MATCH (e:Hyperedge) SET e.status = 'ACTIVE'")
+        save = self.hold("MATCH (n:ServiceNode {id: 0})-[:OUTFLOW]->(e) SET e._act_lock = 1 REMOVE e._act_lock "
+                         "SET n.json_output = '2', n.json_execution_id = 'new'")
+        worker = self.start("worker_lease_probe", "claim", 30000, "reader")
+        self.wait_until_blocked(worker)
+        save.commit()
+        self.finish(worker)
+        self.assertEqual(self.node(1)["json_input_executions"], ["new"])
+
     def test_hyperedges_are_locked_in_the_order_of_their_ids(self):
         self.tasks(5)
         for edge_id in (2, 1, 4, 3):

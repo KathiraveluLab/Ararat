@@ -47,6 +47,22 @@ def json_inputs() -> String:
     )
 
 
+def wait_for_json_inputs() -> String:
+    """
+    Cypher that makes a claim of a json_io node `n` wait until the outputs it will read are completely saved. A
+    hyperedge can already be seen as ACTIVE while the commit that activates it still writes the output of its source.
+    That commit holds the lock of the hyperedge until it is done. The locks are taken in the order of the IDs, as in
+    save_completion.
+    """
+    return (
+        "OPTIONAL MATCH (n)<-[:INFLOW]-(delivering:Hyperedge {status: 'ACTIVE'}) WHERE n.json_io "
+        "WITH n, delivering ORDER BY delivering.id "
+        "FOREACH (_ IN CASE WHEN delivering IS NULL THEN [] ELSE [1] END | "
+        "  SET delivering._read_lock = true REMOVE delivering._read_lock) "
+        "WITH DISTINCT n "
+    )
+
+
 def note_json_inputs() -> String:
     """Cypher for SET that keeps, for provenance, which executions the inputs came from."""
     return (
