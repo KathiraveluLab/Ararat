@@ -107,6 +107,10 @@ class TestLiveHotSwap(unittest.TestCase):
                 for row in session.run("MATCH (e:Hyperedge) RETURN e.id AS id, e.status AS status, e.ack_status AS ack")
             }
 
+    def node_statuses(self):
+        with self.driver.session() as session:
+            return [row["status"] for row in session.run("MATCH (n:ServiceNode) RETURN n.status AS status ORDER BY n.id")]
+
     def wait_for_blocked_query(self, marker, job):
         deadline = time.monotonic() + 12
         with self.driver.session() as session:
@@ -272,6 +276,58 @@ class TestLiveHotSwap(unittest.TestCase):
         output = self.swap_with_blocked_worker([self.edge(11, [1], 2)], "claim", "_claim_lock")
         self.assertIn("CLAIM none", output)
         self.assertEqual(self.edge_states(), {11: ("IDLE", "NONE")})
+
+    def test_swap_updates_which_nodes_are_blocked(self):
+        edge = self.edge
+        failed_chain = [edge(10, [0], 2), edge(11, [2], 3)]
+        cases = {
+            "rerouted around the failure": (
+                ["FAILED", "COMPLETED", "BLOCKED"], [edge(10, [0], 2)], [edge(10, [1], 2)],
+                ["FAILED", "COMPLETED", "PENDING"], "2"),
+            "nodes further down are freed too": (
+                ["FAILED", "COMPLETED", "BLOCKED", "BLOCKED"], failed_chain, [edge(10, [1], 2), edge(11, [2], 3)],
+                ["FAILED", "COMPLETED", "PENDING", "PENDING"], "2"),
+            "a node that still depends on the failure": (
+                ["FAILED", "COMPLETED", "BLOCKED", "BLOCKED"], failed_chain, [edge(10, [0], 2), edge(11, [1], 3)],
+                ["FAILED", "COMPLETED", "BLOCKED", "PENDING"], "3"),
+            "one of two sources still failed": (
+                ["FAILED", "COMPLETED", "BLOCKED"], [edge(10, [0], 2)], [edge(10, [0, 1], 2)],
+                ["FAILED", "COMPLETED", "BLOCKED"], "none"),
+            "all hyperedges removed": (
+                ["FAILED", "COMPLETED", "BLOCKED"], [edge(10, [0], 2)], [],
+                ["FAILED", "COMPLETED", "PENDING"], "2"),
+            "newly connected to a failure": (
+                ["FAILED", "COMPLETED", "PENDING", "PENDING"], [edge(10, [1], 2), edge(11, [2], 3)], failed_chain,
+                ["FAILED", "COMPLETED", "BLOCKED", "BLOCKED"], "none"),
+            "started nodes keep their status": (
+                ["FAILED", "RUNNING", "COMPLETED"], [], [edge(10, [0], 1, 2)],
+                ["FAILED", "RUNNING", "COMPLETED"], "none"),
+        }
+        for backend in ("python", "mojo"):
+            for name, (before, old_edges, new_edges, after, claim) in cases.items():
+                with self.subTest(backend=backend, case=name):
+                    self.seed(before, old_edges)
+                    self.assertEqual(self.node_statuses(), before)
+                    self.swap(backend, new_edges)
+                    self.assertEqual(self.node_statuses(), after)
+                    self.assertIn(f"CLAIM {claim}", self.mojo("claim"))
+
+    def test_swap_blocks_any_nodes_only_without_another_way_to_start(self):
+        backup = [self.edge(10, [0], 2), self.edge(11, [1], 2)]
+        loop = [self.edge(10, [0], 2), self.edge(11, [2], 1), self.edge(12, [1], 2, is_feedback=True)]
+        cases = {
+            "backup source can still finish": ("PENDING", backup, "PENDING"),
+            "every source failed": ("FAILED", backup, "BLOCKED"),
+            "its loop can start it": ("PENDING", loop, "PENDING"),
+        }
+        for backend in ("python", "mojo"):
+            for name, (other, edges, expected) in cases.items():
+                with self.subTest(backend=backend, case=name):
+                    self.seed(["FAILED", other, "BLOCKED"])
+                    with self.driver.session() as session:
+                        session.run("MATCH (n:ServiceNode {id: 2}) SET n.join_mode = 'ANY'").consume()
+                    self.swap(backend, edges)
+                    self.assertEqual(self.node_statuses(), ["FAILED", other, expected])
 
     def test_invalid_replacement_preserves_existing_graph(self):
         for backend, error in (("python", ValueError), ("mojo", subprocess.CalledProcessError)):

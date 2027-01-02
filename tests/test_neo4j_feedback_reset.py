@@ -213,7 +213,8 @@ class TestNeo4jFeedbackReset(unittest.TestCase):
         ]}), encoding="utf-8")
         self.drive(("swap", destination), ("finish", 1))
         self.assertEqual(self.drive(("claim", 0)), [2])
-        self.assertEqual(self.states()[3], "PENDING")
+        # Node 4 failed, so the swap blocks the ALL node that depends on it.
+        self.assertEqual(self.states()[3], "BLOCKED")
 
     def test_hot_swap_uses_current_destinations_with_same_orchestrator(self):
         self.seed({0: "COMPLETED", 1: "COMPLETED", 2: "RUNNING", 3: "COMPLETED", 4: "COMPLETED"}, [

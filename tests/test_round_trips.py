@@ -145,8 +145,11 @@ class TestBudgets(unittest.TestCase):
         self.assertEqual(self.measure("service", 3, service), [5] * 3)
 
     def test_hot_swap(self):
-        """Six, for 20 hyperedges: begin, look at the nodes, lock them, delete, create, commit."""
-        self.assertEqual(self.measure("hot_swap", 3), [6] * 3)
+        """
+        Nine, for 20 hyperedges: begin, look at the nodes, lock them, delete, create, three to decide again
+        which nodes are blocked, commit. If any are, marking them takes one more.
+        """
+        self.assertEqual(self.measure("hot_swap", 3), [9] * 3)
 
     def test_isolating_a_failed_node(self):
         self.assertEqual(self.measure("isolate_failure", 3), [3] * 3)
@@ -181,7 +184,7 @@ class TestBudgets(unittest.TestCase):
                 )
                 ring = [{"id": i, "label": f"E{i}", "source": i, "destinations": [(i + 1) % size]} for i in range(size)]
                 trips, _ = request("/hotswap", {"edges": ring})
-                self.assertEqual(trips, 6)
+                self.assertEqual(trips, 8)
                 trips, topology = request("/topology")
                 self.assertEqual((len(topology["nodes"]), len(topology["edges"])), (size, size))
                 self.assertEqual(trips, 4)
