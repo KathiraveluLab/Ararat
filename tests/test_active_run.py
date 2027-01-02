@@ -528,10 +528,10 @@ class TestSeveralWorkers(ActiveRunTest):
         self.assertIn("Node 0 (A0) failed after losing its worker", output)
 
     def test_it_ends_once_if_it_is_replaced(self):
-        self.hold("A0", "A1")
+        self.hold(*(f"A{i}" for i in range(6)))
         first = self.start(self.workflow("A", 6, edges=[]), "--workers", 2, "--lease-ms", 1500)
-        self.wait_until_started("A0", first)
-        self.wait_until_started("A1", first)
+        self.wait_for(lambda: len(self.started()) == 2, "the services did not start")
+        started = self.started()
         other = self.program()
         self.assertEqual(other.ask("replace", self.workflow("B", 3, edges=[])), "OK done")
         result = first.end()
@@ -540,7 +540,7 @@ class TestSeveralWorkers(ActiveRunTest):
         self.assertNotIn("ended early", result[1])
         self.assertEqual(self.nodes(), {"B0": "PENDING", "B1": "PENDING", "B2": "PENDING"})
         self.assertEqual(self.records(), [])
-        self.assertEqual(sorted(self.started()), ["A0", "A1"])
+        self.assertEqual(self.started(), started)
 
     def test_it_can_replace_a_run(self):
         self.hold("A0")
