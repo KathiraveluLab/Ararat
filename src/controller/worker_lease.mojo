@@ -56,14 +56,16 @@ def note_json_inputs() -> String:
 
 
 def claim_columns() -> String:
-    """What a worker needs to know about the node it claimed."""
+    """What a worker needs to know about the node it claimed, and whether claims of others have expired."""
     return (
         "n.id AS id, n.name AS name, n.platform AS platform, n.image AS image, "
         "n.claim_token AS claim_token, coalesce(n.json_io, false) AS json_io, "
         "coalesce(n.json_input, '') AS json_input, coalesce(n.json_fields, '') AS json_fields, json_producers, "
         "coalesce(n.timeout_ms, 0) AS timeout_ms, coalesce(n.max_attempts, 3) AS max_attempts, "
         "coalesce(n.retry_delay_ms, 0) AS retry_delay_ms, coalesce(n.arguments, '') AS arguments, "
-        "coalesce(n.reuse, false) AS reuse, coalesce(n.reuse_files, '') AS reuse_files"
+        "coalesce(n.reuse, false) AS reuse, coalesce(n.reuse_files, '') AS reuse_files, "
+        "EXISTS { MATCH (lost:ServiceNode {status: 'RUNNING'}) WHERE lost.claim_token IS NOT NULL "
+        "AND lost.claim_expires_ms <= datetime.realtime().epochMillis } AS expired_claims"
     )
 
 

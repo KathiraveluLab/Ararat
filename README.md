@@ -46,7 +46,7 @@ graph TD
 Ararat decouples the **Control Plane** (graph-native orchestration state and routing) from the **Data Plane** (containerized and local service execution):
 
 - **Neo4j-Native Control Plane**: Directed Hypergraph topologies (`:ServiceNode`, `:Hyperedge`, `:OUTFLOW`, `:INFLOW`) and physical host/link graphs (`:NetworkNode`, `:LINK`, `:MAPPED_TO`) reside directly in Neo4j.
-- **Stateless Concurrent Workers**: Workers claim `PENDING` nodes atomically with renewable leases. Expired claims fail or replay once if the node opts in. See [worker recovery](docs/USER-GUIDE.md#recovering-after-a-neo4j-worker-exits).
+- **Stateless Concurrent Workers**: Workers claim `PENDING` nodes atomically with renewable leases. Expired claims fail or replay once if the node opts in. `--workers 4` runs up to four independent services of one run at the same time. See [running services at the same time](docs/USER-GUIDE.md#running-independent-services-at-the-same-time) and [worker recovery](docs/USER-GUIDE.md#recovering-after-a-neo4j-worker-exits).
 - **Protected Runs**: A workflow in Neo4j is not replaced while it is still running, unless you ask for it with `--replace`. See [starting a workflow while another one runs](docs/USER-GUIDE.md#starting-a-workflow-while-another-one-runs).
 - **Graph Analysis of Any Depth**: Loops, and the nodes that a failure holds back, are found by searching the saved hypergraph, without a limit on the length of a path.
 - **Directed Hypergraphs (DHG)**: Natively supports 1-to-many fan-out hyperedges and directed cycles (dicycles), distinguishing synchronous blocking edges from asynchronous thin edges.
@@ -205,6 +205,9 @@ pixi run mojo main.mojo workflows/neuromodulation.yaml --iterations 5 --backend 
 
 # Stop at the first failed node instead of running the nodes that do not depend on it
 pixi run mojo main.mojo workflows/neuromodulation.yaml --iterations 5 --backend neo4j --stop-on-failure
+
+# Run up to four services at the same time
+pixi run mojo main.mojo workflows/multisource_fusion.yaml --iterations 6 --backend neo4j --workers 4
 
 # Say which services would run, and why
 pixi run mojo main.mojo workflows/cloud_threshold_sweep.yaml --explain

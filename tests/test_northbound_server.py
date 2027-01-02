@@ -467,7 +467,7 @@ class TestNorthboundLiveNeo4j(NorthboundHTTPTestCase):
 
                 def reload_before_records(session, query, *args, **kwargs):
                     nonlocal left
-                    if left and query.startswith("MATCH (r:ExecutionRecord)"):
+                    if left and "(r:ExecutionRecord)" in query:
                         left -= 1
                         load(f"new {left}", same_ids)
                     return run(session, query, *args, **kwargs)

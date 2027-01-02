@@ -220,15 +220,11 @@ class TestRunProvenance(unittest.TestCase):
         self.assertEqual(graph["#exec-0-0"]["endTime"], RECORDS[0]["timestamp_utc"])
 
     def test_live_export_keeps_run_active_between_task_claims(self):
-        nodes = [
-            dict(NODES[0], status="COMPLETED", has_active_work=False),
-            dict(NODES[1], status="PENDING", has_active_work=True),
-        ]
+        nodes = [dict(NODES[0], status="COMPLETED"), dict(NODES[1], status="PENDING")]
         driver = MagicMock()
         session = driver.session.return_value.__enter__.return_value
-        policy = MagicMock()
-        policy.single.return_value = None
-        session.run.side_effect = [nodes, EDGES[:1], RECORDS[:1], policy]
+        workflow = FakeResult([{"nodes": nodes, "edges": EDGES[:1], "policy": None, "run_is_active": True}])
+        session.run.side_effect = [workflow, RECORDS[:1]]
 
         graph = by_id(get_provenance_neo4j(driver))
 
@@ -352,10 +348,11 @@ class FakeDriver:
         return False
 
     def run(self, query, **parameters):
-        if not query.startswith("MATCH (n:ServiceNode)"):
-            return FakeResult()
+        if " AS nodes" not in query:
+            return FakeResult([{"records": [], "policy": None, "loaded": []}])
         # Like Neo4j, return only the fields the query asks for.
-        return FakeResult({k: v for k, v in n.items() if f" AS {k}" in query} for n in self.nodes)
+        nodes = [{k: v for k, v in n.items() if f"{k}: " in query.split(" AS nodes")[0]} for n in self.nodes]
+        return FakeResult([{"nodes": nodes, "edges": [], "loaded": [], "run_is_active": False}])
 
 
 class TestWorkflowDigest(unittest.TestCase):

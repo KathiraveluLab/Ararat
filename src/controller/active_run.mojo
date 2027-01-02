@@ -32,7 +32,8 @@ struct ActiveRun(Movable):
 
     var driver: PythonObject
     var lease_ms: Int
-    var worker_id: String  # Only used in messages.
+    var worker_id: String  # Only used in messages, like the place.
+    var place: String
     var member: String  # Tells this process from the others, also if it loads several workflows in turn.
     var run_id: String  # The run that this process loaded or joined.
     var workflow_name: String
@@ -46,6 +47,8 @@ struct ActiveRun(Movable):
         self.lease_ms = lease_ms
         self.member = String(Python.import_module("uuid").uuid4())
         self.worker_id = ""
+        var process = String(Python.import_module("os").getpid())
+        self.place = String(Python.import_module("platform").node()) + ", process " + process
         self.run_id = ""
         self.workflow_name = ""
         self.loading = ""
@@ -65,13 +68,12 @@ struct ActiveRun(Movable):
             session.close()
 
     def _parameters(self) raises -> PythonObject:
-        var os = Python.import_module("os")
         var parameters = Python.dict()
         parameters["run_id"] = self.run_id
         parameters["member"] = self.member
         parameters["lease_ms"] = self.lease_ms
         parameters["worker_id"] = self.worker_id
-        parameters["place"] = String(Python.import_module("platform").node()) + ", process " + String(os.getpid())
+        parameters["place"] = self.place
         return parameters
 
     # Loading and joining
@@ -203,6 +205,14 @@ struct ActiveRun(Movable):
         finally:
             session.close()
 
+    def work_for(mut self, run_id: String) raises:
+        """
+        Work on a run in which the process that started this one is present. This one is a copy of that, so it has the
+        same member ID: both renew one presence, and only the other one signs off.
+        """
+        self.run_id = run_id
+        self._note_present()
+
     # Being present
 
     def _note_present(mut self) raises:
@@ -217,7 +227,7 @@ struct ActiveRun(Movable):
         var waited_ms = (Int(py=Python.import_module("time").monotonic_ns()) - self.renewed_ns) // 1_000_000
         if self.present and waited_ms * 3 < self.lease_ms and not now:
             return
-        if worker_id != "":
+        if self.worker_id == "":
             self.worker_id = worker_id
         var found = len(self._run(_presence(), self._parameters())) > 0
         if self.run_id != "":

@@ -26,6 +26,7 @@ def _print_usage():
     print("  --place                       Place the services on the bundled topology (neo4j)")
     print("  --replace                     Start even if another workflow is still running, and stop that one (neo4j)")
     print("  --stop-on-failure             Stop at the first failed node")
+    print("  --workers <N>                 Run up to N services at the same time (neo4j), 1 by default")
     print("  --lease-ms <milliseconds>     How long a worker's claim lasts without renewal (neo4j)")
     print("  --reconnect-ms <milliseconds> How long to wait for a database that went away (neo4j)")
     print("\nTrying out settings:")
@@ -71,7 +72,7 @@ def main() raises:
             continue
         if option == "--resume" or (options.resume and not option.startswith("--")):
             raise Error("[Configuration Error] --resume continues the saved Neo4j workflow and cannot be combined with a workflow file.")
-        if option not in ("--iterations", "--backend", "--lease-ms", "--reconnect-ms", "--set", "--sweep", "--report", "--csv"):
+        if option not in ("--iterations", "--backend", "--workers", "--lease-ms", "--reconnect-ms", "--set", "--sweep", "--report", "--csv"):
             raise Error("[Configuration Error] Unknown option '" + option + "'. Run main.mojo without arguments to list them.")
         idx += 1
         if option == "--iterations":
@@ -87,6 +88,11 @@ def main() raises:
             if value == "":
                 raise Error("[Configuration Error] Backend must be 'memory' or 'neo4j'.")
             options.backend = value
+        elif option == "--workers":
+            try:
+                options.workers = Int(py=Python.import_module("builtins").int(value))
+            except:
+                raise Error("[Configuration Error] --workers requires a number of workers.")
         elif option == "--lease-ms":
             options.lease_ms = _milliseconds(option, value)
         elif option == "--reconnect-ms":
@@ -109,6 +115,8 @@ def main() raises:
         raise Error("[Configuration Error] --report and --csv need --sweep.")
     if (options.resume or explain_only) and len(axes) > 0:
         raise Error("[Configuration Error] --sweep cannot be combined with --resume or --explain.")
+    if options.workers > 1 and len(axes) > 0:
+        raise Error("[Configuration Error] --workers cannot be combined with --sweep yet.")
     if options.resume and explain_only:
         raise Error("[Configuration Error] --explain needs a workflow file and cannot be combined with --resume.")
 

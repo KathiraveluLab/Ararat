@@ -64,6 +64,14 @@ jobs:
           pixi run python -m unittest discover -s tests -p test_neo4j_worker_recovery.py
           pixi run python -m unittest discover -s tests -p test_worker_interruptions.py
           pixi run python -m unittest discover -s tests -p test_service_limits.py
+          pixi run python -m unittest discover -s tests -p test_worker_contention.py
+          pixi run python -m unittest discover -s tests -p test_round_trips.py
+
+      - name: Test several workers in one run against Neo4j
+        env:
+          ARARAT_RECOVERY_TEST_URI: bolt://localhost:7687
+          ARARAT_RECOVERY_TEST_PASSWORD: ararat-ci-worker
+        run: pixi run python -m unittest discover -s tests -p test_workers.py
 
       - name: Test the protection of a running workflow against Neo4j
         env:

@@ -488,6 +488,70 @@ class TestRaces(ActiveRunTest):
             self.assertEqual(loader.ask("load", paths[i % 2]), "OK done")
 
 
+class TestSeveralWorkers(ActiveRunTest):
+    """A run with --workers: its main process is present for all of them."""
+
+    def test_the_run_is_protected_as_one(self):
+        self.hold("A0", "A1")
+        first = self.start(self.workflow("A", 3, edges=[
+            {"id": 0, "label": "join", "sources": [0, 1], "destinations": [2]}]), "--workers", 3)
+        self.wait_until_started("A0", first)
+        self.wait_until_started("A1", first)
+        worker, = self.workers()
+        self.assertRegex(worker["id"], r"^cli-worker-[0-9a-f]{8}$")
+        run = self.query("MATCH (n:ServiceNode) RETURN DISTINCT n.run_id AS id")
+        self.assertEqual(run, [{"id": worker["run_id"]}])
+        second = self.workflow("B", 2)
+        for workers in (1, 2):
+            self.assert_refused(
+                self.run_main(second, "--workers", workers), "A", "Node 0 (A0) is claimed by cli-worker-",
+                "Node 1 (A1) is claimed by cli-worker-", f"process {first.process.pid}) is working on it")
+        self.release("A0")
+        self.release("A1")
+        self.assert_succeeded(first.end(), 3)
+        self.assertEqual(self.workers(), [])
+        self.assert_succeeded(self.run_main(second, "--workers", 2), 2)
+
+    def test_it_is_active_while_no_worker_has_a_claim(self):
+        other = self.program(1500)
+        other.ask("load", self.workflow("A", 2))
+        self.assertEqual(other.ask("claim", "helper"), "OK A0")
+        first = self.start("--resume", "--workers", 2)
+        self.wait_for(lambda: any(row["id"].startswith("cli-worker-") for row in self.workers()), "the run did not join")
+        other.kill()
+        # Nobody renews the claim of the helper, and the run goes on once that has expired.
+        self.query("MATCH (n:ServiceNode {id: 0}) SET n.claim_expires_ms = datetime.realtime().epochMillis + 2500")
+        self.query("MATCH (w:RunWorker {worker_id: 'helper'}) DELETE w")
+        self.assert_refused(self.run_main(self.workflow("B", 1)), "A", "is working on it")
+        code, output = first.end()
+        self.assertNotEqual(code, 0)
+        self.assertIn("Node 0 (A0) failed after losing its worker", output)
+
+    def test_it_ends_once_if_it_is_replaced(self):
+        self.hold("A0", "A1")
+        first = self.start(self.workflow("A", 6, edges=[]), "--workers", 2, "--lease-ms", 1500)
+        self.wait_until_started("A0", first)
+        self.wait_until_started("A1", first)
+        other = self.program()
+        self.assertEqual(other.ask("replace", self.workflow("B", 3, edges=[])), "OK done")
+        result = first.end()
+        self.assert_replaced(result, "A", "B")
+        self.assertEqual(result[1].count(LOST), 1, result[1])
+        self.assertNotIn("ended early", result[1])
+        self.assertEqual(self.nodes(), {"B0": "PENDING", "B1": "PENDING", "B2": "PENDING"})
+        self.assertEqual(self.records(), [])
+        self.assertEqual(sorted(self.started()), ["A0", "A1"])
+
+    def test_it_can_replace_a_run(self):
+        self.hold("A0")
+        first = self.start(self.workflow("A", 1), "--lease-ms", 1500)
+        self.wait_until_started("A0", first)
+        result = self.run_main(self.workflow("B", 4, edges=[]), "--workers", 2, "--replace")
+        self.assert_succeeded(result, 4)
+        self.assertIn("Replacing 'Study A'", result[1])
+        self.assert_replaced(first.end(), "A", "B")
+
+
 class TestAfterReplacement(ActiveRunTest):
     def test_a_program_cannot_change_the_workflow_that_replaced_its_own(self):
         first, second = self.program(), self.program()
