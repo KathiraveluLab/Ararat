@@ -84,6 +84,14 @@ def _save(tx, policy, weights, services, placements, hosts, links):
     ).consume()
 
 
+def _without_host(nodes):
+    """All waiting nodes that no host has room for, also those that an earlier switch could not place."""
+    return [
+        {"node_id": node["id"], "name": node["name"]} for node in nodes
+        if node["status"] == "PENDING" and node["cpu"] is not None and node["host"] is None
+    ]
+
+
 def _switch(tx, policy, weights):
     """Returns what the reply to POST /policy says about the nodes."""
     # Lock all nodes like a hot-swap does. Then no worker is in the middle of claiming or finishing one, and those
@@ -114,20 +122,18 @@ def _switch(tx, policy, weights):
         if node["status"] == "PENDING" and node["cpu"] is not None and (node["policy"], node["weights"]) != (policy, weights)
     ]
     if not waiting:
-        return {"moved": [], "unplaced": []}
+        return {"moved": [], "unplaced": _without_host(nodes)}
     services = [Service(*(node[key] for key in ("id", "name", "cpu", "memory", "bandwidth"))) for node in waiting]
     hosts, links = _read_hosts(tx)
     _subtract_kept(tx, [service.id for service in services], hosts, links)
     placements = place_services(hosts, links, services, weights)
     _save(tx, policy, weights, services, placements, hosts, links)
-    moves = [(node, host and host.name) for node, (host, _) in zip(waiting, placements, strict=True)]
-    return {
-        "moved": [
-            {"node_id": node["id"], "name": node["name"], "from": node["host"], "to": host}
-            for node, host in moves if node["host"] != host
-        ],
-        "unplaced": [{"node_id": node["id"], "name": node["name"]} for node, host in moves if host is None],
-    }
+    moved = []
+    for node, (host, _) in zip(waiting, placements, strict=True):
+        old, node["host"] = node["host"], host and host.name
+        if node["host"] != old:
+            moved.append({"node_id": node["id"], "name": node["name"], "from": old, "to": node["host"]})
+    return {"moved": moved, "unplaced": _without_host(nodes)}
 
 
 def switch_policy(driver, policy, weights):

@@ -390,6 +390,9 @@ class TestPolicySwitch(unittest.TestCase):
         self.assertEqual(result["unplaced"], [large])
         self.assertIn({**large, "from": host, "to": None}, result["moved"])
         self.assertIsNone(self.hosts()[12])
+        # Sending the same again moves nothing, but the node still has no host.
+        result = set_policy_neo4j(self.driver, "LATENCY_FIRST", {"mu_w": 0})
+        self.assertEqual((result["moved"], result["unplaced"]), ([], [large]))
         self.check_reservations()
         # It still runs, and its record does not claim a host.
         self.resume(13)

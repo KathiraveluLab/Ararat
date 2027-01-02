@@ -156,7 +156,7 @@ $ curl -s localhost:8080/policy -d '{"policy": "CARBON_AWARE"}'
 | Runs again later, in the next round of a loop or after its worker was lost | It moves then. The worker prints `[Placement] CARBON_AWARE moved Node ...`. |
 | Fits on no host any more | It loses its host, is listed in `unplaced`, and still runs. |
 
-The weights `lambda_w`, `mu_w`, `eta_w`, `carbon_w` and `kappa_w` in the request replace those of the policy, for this and all later placements of the run. Sending the same policy and weights again moves nothing. If the workflow was started without `--place`, or placed by a version of Ararat that did not save what a switch needs, the policy is stored and `note` says why no node moved.
+The weights `lambda_w`, `mu_w`, `eta_w`, `carbon_w` and `kappa_w` in the request replace those of the policy, for this and all later placements of the run. Sending the same policy and weights again moves nothing, but `unplaced` still lists every waiting node without a host. If the workflow was started without `--place`, or placed by a version of Ararat that did not save what a switch needs, the policy is stored and `note` says why no node moved.
 
 ### Passing data between services
 
