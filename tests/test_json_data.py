@@ -271,6 +271,10 @@ class TestNeo4jBackend(JsonDataTest):
         self.assertEqual(code, 0, text)
         self.assertEqual([line.split(":")[0].strip() for line in text.splitlines()[:3]],
                          ["a (node 0, run 2)", "<- b (node 1, run 2)", "<- a (node 0, run 1)"])
+        # The workflow was started without --place, so the records have no host, but the active policy.
+        code, text = trace("--format", "json")
+        self.assertEqual(code, 0, text)
+        self.assertEqual([(e["host"], e["policy"]) for e in json.loads(text)["executions"]], [(None, "LATENCY_FIRST")] * 3)
         self.query("MATCH (n:ServiceNode {id: 0}) SET n.json_output = '{}'")
         code, text = trace("--verify")
         self.assertEqual(code, 1)

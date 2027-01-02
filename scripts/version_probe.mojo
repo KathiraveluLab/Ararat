@@ -13,7 +13,7 @@ from src.core.workflow_node import WorkflowNode
 
 
 struct Samples:
-    """Writes one line per measurement to a file, because the orchestrators print to stdout."""
+    """Writes when each measurement began and ended to a file, because the orchestrators print to stdout."""
 
     var clock: PythonObject
     var file: PythonObject
@@ -29,7 +29,7 @@ struct Samples:
 
     def stop(mut self) raises:
         var ended = self.clock.perf_counter_ns()
-        self.file.write(String(ended - self.started) + "\n")
+        self.file.write(String(self.started) + " " + String(ended) + "\n")
 
 
 def tasks(count: Int, platform: String = "", image: String = "") -> List[WorkflowNode]:
@@ -123,21 +123,37 @@ def measure(workload: String, repeats: Int, mut neo: Neo4jOrchestrator, mut samp
         raise Error("Unknown workload " + workload)
 
 
-def drain(mut neo: Neo4jOrchestrator, mut samples: Samples, slot: Int) raises:
-    """One of several workers. Starts on a signal and writes when it began and ended, and how many tasks it did."""
+def is_work_left(neo: Neo4jOrchestrator) raises -> Bool:
+    var session = neo.driver.session()
+    var task = session.run("MATCH (n:ServiceNode {status: 'PENDING'}) RETURN n.id AS id LIMIT 1").single()
+    session.close()
+    return task is not None
+
+
+def drain(mut neo: Neo4jOrchestrator, mut samples: Samples, slot: Int, name: String) raises:
+    """
+    One of several workers. Starts on a signal and writes when it began and ended, and how many tasks it did. Goes on
+    until no task is left, because a pass can also end without one if other workers were faster.
+    """
     Python.import_module("builtins").print("READY", flush=True)
     _ = Python.import_module("sys").stdin.readline()
     var began = samples.clock.perf_counter_ns()
     var ended = began
     var completed = 0
-    while neo.run_orchestration_loop("probe-" + String(slot), slot):
-        ended = samples.clock.perf_counter_ns()
-        completed += 1
+    while True:
+        if neo.run_orchestration_loop(name, slot):
+            ended = samples.clock.perf_counter_ns()
+            completed += 1
+        elif not is_work_left(neo):
+            break
     samples.file.write(String(began) + " " + String(ended) + " " + String(completed) + "\n")
 
 
 def main() raises:
-    """`<workload> <repeats> <file for the samples> [<script to run as a service>]`."""
+    """
+    `<workload> <repeats> <file for the samples> <script to run as a service>`, or for one of several workers
+    `drain <worker slot> <file for the samples> <worker ID>`.
+    """
     var args = sys.argv()
     var workload = String(args[1])
     var samples = Samples(args[3])
@@ -156,7 +172,7 @@ def main() raises:
             if workload == "prepare":
                 neo.initialize_workflow(tasks(atol(args[2])), List[Hyperedge]())
             elif workload == "drain":
-                drain(neo, samples, atol(args[2]))
+                drain(neo, samples, atol(args[2]), String(args[4]))
             else:
                 measure(workload, atol(args[2]), neo, samples, String(args[4]))
         finally:

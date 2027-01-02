@@ -4,8 +4,8 @@ Compares two versions of Ararat on this machine: `compare_versions.py 0.0.2 HEAD
 
 Most benchmark suites in this directory claim tasks with their own copy of the query, so they cannot show what a change
 of the orchestrator costs. This script compiles version_probe.mojo against the sources of both versions and times the
-orchestrators themselves, in turns, on the same Neo4j. It also checks that the placement results, which do not depend
-on the machine, are the same in both versions and in the published result files.
+orchestrators themselves, in turns, on the same Neo4j, and counts how often they wait for it. It also checks that the
+placement results, which do not depend on the machine, are the same in both versions and in the published result files.
 
 Needs mojo (use `pixi run`) and an empty, disposable Neo4j in NEO4J_URI. It removes everything it puts there, and all
 indexes and constraints.
@@ -24,12 +24,14 @@ import sys
 from tempfile import TemporaryDirectory
 import threading
 import time
+from unittest.mock import patch
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
     sys.path[0] = str(ROOT)
 from scripts.paired_comparison import compare, min_rounds  # noqa: E402
+from scripts.round_trips import RoundTrips  # noqa: E402
 
 PROBE = Path(__file__).with_name("version_probe.mojo")
 # Name in the report, workload of the probe, repeats in one round.
@@ -45,6 +47,10 @@ WORKLOADS = [
     ("In memory: 20 passes, 21 tasks", "memory", 15),
 ]
 WORKERS, WORKER_TASKS = 4, 160
+WORKER_WORKLOADS = {
+    "workers": f"{WORKERS} workers, time per task",
+    "workers_same_slot": f"{WORKERS} workers in one slot, per task",
+}
 HTTP_REPEATS = 40
 # Where the published files keep the results of bench_heuristic.mojo, and what they are called in its output.
 PUBLISHED = {
@@ -96,10 +102,10 @@ class Version:
         return program
 
     def samples(self, workload, repeats, service=""):
-        """Milliseconds of each repeat."""
+        """When each repeat began and ended, in nanoseconds."""
         output = self.directory.with_name("samples")
         run([self.probe, workload, repeats, output, service], cwd=self.directory)
-        return [int(line) / 1e6 for line in output.read_text().split()]
+        return [tuple(map(int, line.split())) for line in output.read_text().splitlines()]
 
 
 class Database:
@@ -143,14 +149,17 @@ class Database:
             self.driver.close()
 
 
-def time_workers(version, database):
-    """Milliseconds per task when several workers share independent tasks. Checks that none ran twice or got lost."""
+def time_workers(version, database, same_slot):
+    """
+    When several workers began and ended to work on independent tasks. Checks that no task ran twice or got lost. With
+    the same slot, all of them try to claim the same task first, like workers started with main.mojo.
+    """
     version.samples("prepare", WORKER_TASKS)
     files = [version.directory.with_name(f"worker-{slot}") for slot in range(WORKERS)]
     workers = [
         subprocess.Popen(
-            [version.probe, "drain", str(slot), file], cwd=version.directory, stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            [version.probe, "drain", "0" if same_slot else str(slot), file, f"probe-{slot}"], cwd=version.directory,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         ) for slot, file in enumerate(files)
     ]
     try:
@@ -178,7 +187,7 @@ def time_workers(version, database):
             worker.wait()
     began, ended, completed = zip(*(map(int, file.read_text().split()) for file in files))
     check_records(version, database, sum(completed))
-    return (max(ended) - min(began)) / 1e6 / WORKER_TASKS
+    return min(began), max(ended)
 
 
 def check_records(version, database, completed):
@@ -191,7 +200,7 @@ def check_records(version, database, completed):
 
 
 def serve_and_time(directory, repeats):
-    """Runs in its own process, so that it imports the HTTP API of that version. Prints milliseconds per request."""
+    """Runs in its own process, so that it imports the HTTP API of that version. Prints when each request began and ended."""
     sys.path.insert(0, directory)
     from http.server import HTTPServer
     from neo4j import GraphDatabase
@@ -215,7 +224,7 @@ def serve_and_time(directory, repeats):
                 started = time.perf_counter_ns()
                 with urllib.request.urlopen(request, timeout=30) as response:
                     response.read()
-                times[name].append((time.perf_counter_ns() - started) / 1e6)
+                times[name].append((started, time.perf_counter_ns()))
         server.shutdown()
     print(json.dumps(times))
 
@@ -226,35 +235,54 @@ def time_http(version):
     return json.loads(output.strip().splitlines()[-1])
 
 
+def measure(version, database, workload, repeats, service):
+    """name -> when each operation began and ended, and how many tasks it did."""
+    database.reset()
+    if workload in WORKER_WORKLOADS:
+        return {WORKER_WORKLOADS[workload]: ([time_workers(version, database, workload == "workers_same_slot")], WORKER_TASKS)}
+    if workload == "http":
+        return {name: (spans, 1) for name, spans in time_http(version).items()}
+    name = next(name for name, key, _ in WORKLOADS if key == workload)
+    return {name: (version.samples(workload, repeats, service), 1)}
+
+
 def one_round(version, database, workload, repeats, service):
     """The median of each measurement of a workload: name -> milliseconds. A median, because the first few warm up."""
-    database.reset()
-    if workload == "workers":
-        return {f"{WORKERS} workers, time per task": time_workers(version, database)}
-    if workload == "http":
-        return {name: statistics.median(times) for name, times in time_http(version).items()}
-    name = next(name for name, key, _ in WORKLOADS if key == workload)
-    return {name: statistics.median(version.samples(workload, repeats, service))}
+    return {name: statistics.median((ended - began) / 1e6 / tasks for began, ended in spans)
+            for name, (spans, tasks) in measure(version, database, workload, repeats, service).items()}
+
+
+def count_round_trips(version, database, workload, repeats, service):
+    """The same, but name -> round trips to Neo4j. The times would be wrong here, because a proxy counts the trips."""
+    with RoundTrips(os.environ["NEO4J_URI"]) as trips, patch.dict(os.environ, NEO4J_URI=trips.uri):
+        return {name: statistics.median(trips.between(*span) / tasks for span in spans)
+                for name, (spans, tasks) in measure(version, database, workload, repeats, service).items()}
 
 
 def time_versions(base, head, database, rounds, only, progress):
-    """name -> (times of base, times of head), one entry per round. The first round only warms up the database."""
+    """
+    name -> (times of base, times of head), one entry per round, and name -> (round trips of base, of head). The round
+    trips are counted in an extra round at the start, which also warms up the database.
+    """
     service = base.directory.with_name("service.py")
     service.write_text("print('done')\n")
-    jobs = [(key, repeats) for _, key, repeats in WORKLOADS] + [("workers", 0), ("http", 0)]
+    jobs = [(key, repeats) for _, key, repeats in WORKLOADS] + [(key, 0) for key in (*WORKER_WORKLOADS, "http")]
     if only:
         jobs = [job for job in jobs if job[0] in only]
-    times = {}
+    times, trips = {}, {}
     for number in range(rounds + 1):
         for position, (workload, repeats) in enumerate(jobs):
-            progress(f"{f'Round {number} of {rounds}' if number else 'Warming up'}: {workload}")
+            progress(f"{f'Round {number} of {rounds}' if number else 'Counting round trips'}: {workload}")
             # Change places every time, so that being second is no advantage.
             order = (0, 1) if (number + position) % 2 == 0 else (1, 0)
             for side in order:
-                for name, value in one_round((base, head)[side], database, workload, repeats, service).items():
+                values = (one_round if number else count_round_trips)((base, head)[side], database, workload, repeats, service)
+                for name, value in values.items():
                     if number:
                         times.setdefault(name, ([], []))[side].append(value)
-    return times
+                    else:
+                        trips.setdefault(name, [0, 0])[side] = value
+    return times, trips
 
 
 def flatten(value, path=""):
@@ -312,6 +340,14 @@ def check_results(base, head):
     return checks
 
 
+def format_table(rows):
+    """Lines with the first and the sixth column on the left, and the others on the right."""
+    widths = [max(map(len, column)) for column in zip(*rows)]
+    return ["  ".join(
+        cell.ljust(width) if i in (0, 5) else cell.rjust(width) for i, (cell, width) in enumerate(zip(row, widths))
+    ).rstrip() for row in rows]
+
+
 def format_report(report):
     base, head = report["base"], report["head"]
     lines = [f"Base: {base['ref']} ({base['commit'][:12]})", f"Head: {head['ref']} ({head['commit'][:12]})", ""]
@@ -320,16 +356,16 @@ def format_report(report):
         for name, row in report["times"].items():
             change, low, high = (f"{(row[key] - 1) * 100:+.0f}%" for key in ("ratio", "low", "high"))
             rows.append((name, f"{row['base']:.3f}", f"{row['head']:.3f}", change, f"{low} to {high}", row["verdict"]))
-        widths = [max(len(row[i]) for row in rows) for i in range(6)]
-        for row in rows:
-            lines.append("  ".join(
-                cell.ljust(width) if i in (0, 5) else cell.rjust(width) for i, (cell, width) in enumerate(zip(row, widths))
-            ).rstrip())
+        lines += format_table(rows)
         lines += ["", f"{report['rounds']} rounds, in turns. 'same' means that a change of more than "
                       f"{report['margin']:.0%} can be ruled out."]
         if any(row["verdict"] == "unclear" for row in report["times"].values()):
             lines.append("'unclear' means that these rounds cannot tell. Use more with --rounds.")
         lines.append("")
+    trips = {name: row for name, row in report["round_trips"].items() if any(row.values())}  # Not those without Neo4j.
+    if trips:
+        rows = [("Round trips to Neo4j", "base", "head")]
+        lines += format_table(rows + [(name, f"{row['base']:.3g}", f"{row['head']:.3g}") for name, row in trips.items()]) + [""]
     for title, check in report["results"].items():
         state = f"{len(check['different'])} of {check['compared']} differ" if check["different"] else f"all {check['compared']} equal"
         lines.append(f"Placement results in {title}: {state}")
@@ -339,7 +375,7 @@ def format_report(report):
     return "\n".join(lines).rstrip() + "\n"
 
 
-def build_report(base, head, times, checks, rounds, margin, neo4j_version):
+def build_report(base, head, times, trips, checks, rounds, margin, neo4j_version):
     return {
         "base": {"ref": base.ref, "commit": base.commit}, "head": {"ref": head.ref, "commit": head.commit},
         "environment": {
@@ -349,12 +385,13 @@ def build_report(base, head, times, checks, rounds, margin, neo4j_version):
         "rounds": rounds, "margin": margin,
         "times": {name: {**asdict(compare(*pair, margin)), "samples": {"base": pair[0], "head": pair[1]}}
                   for name, pair in times.items()},
+        "round_trips": {name: {"base": pair[0], "head": pair[1]} for name, pair in trips.items()},
         "results": {title: {"compared": count, "different": lines} for title, (lines, count) in checks.items()},
     }
 
 
 def parse_arguments(argv):
-    names = [key for _, key, _ in WORKLOADS] + ["workers", "http"]
+    names = [key for _, key, _ in WORKLOADS] + [*WORKER_WORKLOADS, "http"]
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("base", help="commit, branch or tag to compare with, such as 0.0.2")
     parser.add_argument("head", nargs="?", default="HEAD", help="the other one (default: HEAD)")
@@ -395,11 +432,11 @@ def main(argv=None):
                 versions.append(Version(ref, Path(scratch).resolve() / side))
             progress("Checking the placement results")
             checks = check_results(*versions)
-            times = {}
+            times, trips = {}, {}
             if database:
-                times = time_versions(*versions, database, arguments.rounds, arguments.only, progress)
+                times, trips = time_versions(*versions, database, arguments.rounds, arguments.only, progress)
         report = build_report(
-            *versions, times, checks, arguments.rounds, arguments.margin, database.version if database else None)
+            *versions, times, trips, checks, arguments.rounds, arguments.margin, database.version if database else None)
     except CompareError as error:
         print(f"Error: {error}", file=sys.stderr)
         return 2

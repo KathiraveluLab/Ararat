@@ -132,7 +132,7 @@ def format_json(lineage, start, depth):
             "json_bytes": record["json_bytes"],
             "reused_from": record.get("reused_from") or None,
             "host": record.get("host"),
-            "policy": record["policy"] if record.get("host") else None,
+            "policy": record["policy"],
             "used": lineage.inputs_of(execution_id),
             "inputs_left_out": state == "cut",
         }

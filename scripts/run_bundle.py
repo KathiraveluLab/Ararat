@@ -115,13 +115,17 @@ def read_inside(root, path):
     """The bundle path and content of a file below root, or None for one that is elsewhere or missing."""
     root = Path(root).resolve()
     file = (root / path).resolve()
-    if not file.is_relative_to(root) or not file.is_file():
+    # Asking for the path as given also ends the search in a folder that links to itself: the system follows few links.
+    if not file.is_relative_to(root) or not (root / path).is_file():
         return None
     return file.relative_to(root).as_posix(), file.read_bytes()
 
 
 def imported_modules(source):
-    """The names of all modules a Python file imports, also inside functions. Empty if it is not Python."""
+    """
+    The modules a Python file imports, also inside functions, as (level, name). The level is the number of dots
+    before the name, so it is 0 for an absolute import. Empty if the file is not Python.
+    """
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError):
@@ -129,35 +133,44 @@ def imported_modules(source):
     names = set()
     for item in ast.walk(tree):
         if isinstance(item, ast.Import):
-            names.update(alias.name for alias in item.names)
+            names.update((0, alias.name) for alias in item.names)
         elif isinstance(item, ast.ImportFrom):
-            module = item.module or ""
-            names.add(module)
-            names.update(f"{module}.{alias.name}".strip(".") for alias in item.names)
+            prefix = f"{item.module}." if item.module else ""
+            names.update((item.level, prefix + alias.name) for alias in item.names)
     # Importing a.b also runs a/__init__.py.
-    return {name.rsplit(".", cut)[0] for name in names - {""} for cut in range(name.count(".") + 1)}
+    return {(level, name.rsplit(".", cut)[0]) for level, name in names for cut in range(name.count(".") + 1)}
 
 
 def collect_script(root, script):
     """
     A service's script and the modules below root that it imports: bundle path -> content. Modules are
     looked for next to the importing file and in each folder above it, where services usually point sys.path.
+    The dots of a relative import name one folder, counted from where Python found the importing file. If that
+    is a link, it is not the folder of the file itself.
     """
     files = {}
-    waiting = [read_inside(root, script)]
+    seen = set()
+    found = read_inside(root, script)
+    waiting = [(Path(found[0]), found)] if found else []
     while waiting:
-        found = waiting.pop()
-        if found is None or found[0] in files:
+        place, (name, source) = waiting.pop()
+        if place in seen:
             continue
-        files[found[0]] = found[1]
-        if not found[0].endswith(".py"):
+        seen.add(place)
+        files[name] = source
+        if not name.endswith(".py"):
             continue
-        for module in imported_modules(found[1]):
+        for level, module in imported_modules(source):
             relative = module.replace(".", "/")
-            for folder in Path(found[0]).parents:
-                match = read_inside(root, folder / f"{relative}.py") or read_inside(root, folder / relative / "__init__.py")
-                if match:
-                    waiting.append(match)
+            choices = [f"{relative}.py", f"{relative}/__init__.py"]
+            folders = Path(name).parents
+            if level:
+                choices.reverse()  # Python prefers the package.
+                folders = place.parents[level - 1:level]  # Empty if the dots lead out of root.
+            for match in (folder / choice for folder in folders for choice in choices):
+                found = read_inside(root, match)
+                if found:
+                    waiting.append((match, found))
                     break
     return files
 
@@ -232,7 +245,9 @@ def collect_software(sources):
     software = {"Python": platform.python_version(), platform.system(): f"{platform.release()} {platform.machine()}"}
     installed = metadata.packages_distributions()
     for name, data in sources.items():
-        for module in imported_modules(data) if name.endswith(".py") else ():
+        for level, module in imported_modules(data) if name.endswith(".py") else ():
+            if level > 0:
+                continue  # Part of the service, whatever its name is.
             for package in installed.get(module.split(".")[0], ()):
                 software[package] = metadata.version(package)
     return software
