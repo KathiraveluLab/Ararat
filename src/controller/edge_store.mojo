@@ -1,5 +1,6 @@
 from std.collections import Dict, List
 from std.python import Python, PythonObject
+from src.core.feedback import detect_feedback_edges
 from src.core.hyperedge import Hyperedge
 from src.core.loop_goal import LoopProgress, check_loop_goals
 
@@ -21,6 +22,44 @@ def check_endpoints(edges: List[Hyperedge], node_ids: List[Int]) raises:
         for j in range(len(edges[i].destination_ids)):
             if edges[i].destination_ids[j] not in known:
                 raise Error(context + " references unknown destination node ID: " + String(edges[i].destination_ids[j]))
+
+
+def _python_ids(ids: List[Int]) raises -> PythonObject:
+    var values = Python.list()
+    for i in range(len(ids)):
+        values.append(ids[i])
+    return values
+
+
+def hotswap_feedback_ids(saved: PythonObject, edges: List[Hyperedge]) raises -> List[Int]:
+    """Reuse feedback choices when the routing and explicit overrides are unchanged."""
+    var feedback = List[Int]()
+    if len(edges) == 0:
+        return feedback^
+    var builtins = Python.import_module("builtins")
+    if len(saved) != len(edges):
+        return detect_feedback_edges(edges)
+    var previous = Python.dict()
+    for row in saved:
+        if row["effective"] is None:
+            return detect_feedback_edges(edges)
+        previous[row["id"]] = Python.list(
+            builtins.sorted(row["sources"]), builtins.sorted(row["destinations"]), row["override"],
+        )
+        if Bool(row["effective"]):
+            feedback.append(Int(py=row["id"]))
+    var requested = Python.dict()
+    for i in range(len(edges)):
+        ref edge = edges[i]
+        var override = Python.none()
+        if edge.is_feedback is not None:
+            override = edge.is_feedback.value()
+        requested[edge.id] = Python.list(
+            builtins.sorted(_python_ids(edge.source_ids)), builtins.sorted(_python_ids(edge.destination_ids)), override,
+        )
+    if len(previous) == len(edges) and Bool(previous.__eq__(requested)):
+        return feedback^
+    return detect_feedback_edges(edges)
 
 
 def replace_edges(tx: PythonObject, edges: List[Hyperedge], feedback_ids: List[Int]) raises:
@@ -67,14 +106,8 @@ def replace_edges(tx: PythonObject, edges: List[Hyperedge], feedback_ids: List[I
         if is_feedback and row["id"] in progress:
             row["rounds"] = progress[row["id"]]["rounds"]
             row["ended"] = progress[row["id"]]["ended"]
-        var sources = builtins.list()
-        for j in range(len(edge.source_ids)):
-            sources.append(edge.source_ids[j])
-        var destinations = builtins.list()
-        for j in range(len(edge.destination_ids)):
-            destinations.append(edge.destination_ids[j])
-        row["sources"] = sources
-        row["destinations"] = destinations
+        row["sources"] = _python_ids(edge.source_ids)
+        row["destinations"] = _python_ids(edge.destination_ids)
         rows.append(row)
     var parameters = Python.dict()
     parameters["edges"] = rows

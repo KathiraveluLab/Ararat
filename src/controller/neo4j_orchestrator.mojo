@@ -16,7 +16,9 @@ from src.core.hyperedge import Hyperedge
 from src.core.feedback import detect_feedback_edges
 from src.core.loop_goal import check_loop_goals
 from src.core.loops import find_loops
-from src.controller.edge_store import check_endpoints, check_stored_goals, describe_loops, finish_round, reopen_ended_loops, replace_edges
+from src.controller.edge_store import (
+    check_endpoints, check_stored_goals, describe_loops, finish_round, hotswap_feedback_ids, reopen_ended_loops, replace_edges,
+)
 from src.sim.topology import EuropeanCoreTopology
 from src.optimization.placement import BANDWIDTH_SAFETY_FACTOR, place_services
 from src.core.service import Service
@@ -318,7 +320,6 @@ struct Neo4jOrchestrator:
         Atomically replaces active Hyperedge vertices and OUTFLOW/INFLOW links in Neo4j
         and restores readiness from completed sources without resetting ServiceNode states.
         """
-        var feedback_ids = detect_feedback_edges(new_edges)
         var builtins = Python.import_module("builtins")
         var session = self.driver.session()
         try:
@@ -331,8 +332,13 @@ struct Neo4jOrchestrator:
             var locked = tx.run(
                 "MATCH (n:ServiceNode) WHERE n.id IS NOT NULL WITH n ORDER BY n.id "
                 "SET n._hotswap_lock = true REMOVE n._hotswap_lock "
-                "RETURN collect([n.id, elementId(n)]) AS node_refs, "
-                "collect([n.id, coalesce(n.json_fields, '')]) AS json_fields"
+                "WITH collect([n.id, elementId(n)]) AS node_refs, "
+                "collect([n.id, coalesce(n.json_fields, '')]) AS json_fields "
+                "OPTIONAL MATCH (e:Hyperedge) WHERE $has_edges AND size(node_refs) > 0 "
+                "RETURN node_refs, json_fields, collect(e{.id, override: e[$override], effective: e[$effective], "
+                "sources: [(s:ServiceNode)-[:OUTFLOW]->(e) | s.id], "
+                "destinations: [(e)-[:INFLOW]->(d:ServiceNode) | d.id]}) AS saved_edges",
+                has_edges=len(new_edges) > 0, override="is_feedback_override", effective="is_feedback",
             ).single()
             var locked_nodes = builtins.dict(locked["node_refs"])
             if not Bool(observed_nodes.__eq__(locked_nodes)):
@@ -342,6 +348,7 @@ struct Neo4jOrchestrator:
             for ri in range(len(locked_ids)):
                 existing_ids.append(atol(String(locked_ids[ri])))
             check_endpoints(new_edges, existing_ids)
+            var feedback_ids = hotswap_feedback_ids(locked["saved_edges"], new_edges)
             check_stored_goals(new_edges, feedback_ids, locked["json_fields"])
 
             if len(existing_ids) == 0:

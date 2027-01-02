@@ -755,6 +755,8 @@ When Neo4j is running, `scripts/northbound_api.py` exposes `GET /health`, `GET /
 
 `GET /topology` includes `is_feedback` on an edge when its workflow or hot-swap supplied an explicit `true` or `false`. Clients can pass those values back to `POST /hotswap` to preserve the choices. An omitted or `null` value in the request lets Ararat determine whether the edge closes a loop. Workflows stored by older versions must be reloaded from their source to recover explicit choices.
 
+Hot-swaps preserve the automatically selected feedback edges when the edge IDs, source and destination memberships, and explicit feedback settings are unchanged. This lets an editor save the edges it read from `GET /topology`, even if the API returns them in a different order from the workflow file.
+
 An edge that sets `until` or `max_rounds` has these too, in the form `POST /hotswap` accepts, and `loop` with the `rounds` so far and why the loop has `ended` (`null` while it goes on). `POST /hotswap` ignores `loop` and keeps the stored count.
 
 ### Connection and request limits

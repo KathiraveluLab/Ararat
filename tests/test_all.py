@@ -514,7 +514,8 @@ class _FakeNeo4j:
             if "SET n._hotswap_lock" in query:
                 self.writes.append((query, params))
             return _FakeResult([{"node_refs": [[node["id"], str(node["id"])] for node in self.nodes],
-                                 "json_fields": [[node["id"], node.get("json_fields", "")] for node in self.nodes]}])
+                                 "json_fields": [[node["id"], node.get("json_fields", "")] for node in self.nodes],
+                                 "saved_edges": []}])
         if "DETACH DELETE e" in query:
             self.writes.append((query, params))
             return _FakeResult(self.loops)
@@ -828,7 +829,6 @@ class TestNorthboundEndpoints(_NorthboundServer):
             {"edges": [dict(edge, source=None, sources=[])]},
             {"edges": [edge, dict(edge, label="COPY")]},
             {"edges": [dict(edge, is_feedback="yes")]},
-            {"edges": [dict(edge, is_feedback=True)]},
         ):
             with self.subTest(payload=payload):
                 code, body = self._request("/hotswap", payload)
@@ -836,6 +836,15 @@ class TestNorthboundEndpoints(_NorthboundServer):
                 self.assertIn("error", body)
         self.assertEqual(self.driver.writes, [])
         self.assertFalse(self.driver.committed)
+
+    def test_post_hotswap_rejects_explicit_feedback_outside_a_loop(self):
+        edge = {"id": 1, "label": "E", "source": 0, "destinations": [1], "is_feedback": True}
+        code, body = self._request("/hotswap", {"edges": [edge]})
+        self.assertEqual(code, 400)
+        self.assertIn("is not part of a loop", body["error"])
+        self.assertFalse(self.driver.committed)
+        self.assertEqual(len(self.driver.writes), 1)
+        self.assertIn("SET n._hotswap_lock", self.driver.writes[0][0])
 
     def test_post_rejects_invalid_content_length(self):
         # A negative length made the server read until the client hung up, blocking every other request.

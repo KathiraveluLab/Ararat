@@ -562,6 +562,27 @@ class TestNorthboundLiveNeo4j(NorthboundHTTPTestCase):
         save([detected])
         self.assertEqual(read_edges(), [dict(detected, status="IDLE")])
 
+    def test_topology_round_trip_keeps_automatically_selected_feedback(self):
+        headers = {"Authorization": f"Bearer {self.token}"}
+        first = {"id": 20, "label": "A to B", "source": 0, "destinations": [1]}
+        second = {"id": 10, "label": "A to C", "source": 0, "destinations": [2]}
+        forward = {"id": 30, "label": "B to C", "source": 1, "destinations": [2]}
+        back = {"id": 40, "label": "C to B", "source": 2, "destinations": [1]}
+
+        for loop_settings in ({}, {"max_rounds": 3}):
+            with self.subTest(loop_settings=loop_settings):
+                initial = [first, second, forward, {**back, **loop_settings}]
+                code, _, body = self.request("/hotswap", payload={"edges": initial}, headers=headers)
+                self.assertEqual(code, 200, body)
+                saved = self.request("/topology")[2]["edges"]
+                self.assertEqual([edge["id"] for edge in saved], [10, 20, 30, 40])
+                self.assertEqual([edge["id"] for edge in saved if edge["status"] == "ACTIVE"], [40])
+                self.assertTrue(all("is_feedback" not in edge for edge in saved))
+
+                code, _, body = self.request("/hotswap", payload={"edges": saved}, headers=headers)
+                self.assertEqual(code, 200, body)
+                self.assertEqual(self.request("/topology")[2]["edges"], saved)
+
     def test_concurrent_hot_swaps_and_policy_write_commit_complete_updates(self):
         routes = (
             [
