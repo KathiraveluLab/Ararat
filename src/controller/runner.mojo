@@ -6,7 +6,7 @@ from src.controller.neo4j_orchestrator import Neo4jOrchestrator
 from src.controller.database_wait import wait_for_database
 from src.controller.neo4j_results import Neo4jResults
 from src.controller.run_plan import plan_run, print_plan
-from src.controller.run_summary import NodeState
+from src.controller.run_summary import NodeState, RunOutcome
 from src.controller.sdn import AraratOrchestrator
 from src.controller.worker_pool import MAX_WORKERS, WorkerPool, serve
 from src.core.feedback import detect_feedback_edges
@@ -62,11 +62,13 @@ struct RunOptions(Copyable, Movable):
 
 struct RunResult(Copyable, Movable):
     var succeeded: Bool  # No node failed.
+    var finished: Bool  # Nothing was cut short. Only says something if no node failed.
     var outputs: Dict[Int, String]  # Node ID -> its latest JSON output.
     var nodes: List[NodeState]
 
-    def __init__(out self, succeeded: Bool, outputs: Dict[Int, String], nodes: List[NodeState]):
-        self.succeeded = succeeded
+    def __init__(out self, outcome: RunOutcome, outputs: Dict[Int, String], nodes: List[NodeState]):
+        self.succeeded = outcome.succeeded
+        self.finished = outcome.finished
         self.outputs = outputs.copy()
         self.nodes = nodes.copy()
 
@@ -111,8 +113,8 @@ def run(yaml_path: String, options: RunOptions) raises -> RunResult:
     var graph = parser.load_from_yaml(yaml_path)
     var orchestrator = AraratOrchestrator(options.use_saved)
     orchestrator.initialize_workflow(graph[0], graph[1])
-    var succeeded = orchestrator.run_simulation(options.iterations, options.stop_on_failure)
-    return RunResult(succeeded, orchestrator.json_outputs, orchestrator.node_states())
+    var outcome = orchestrator.run_iterations(options.iterations, options.stop_on_failure)
+    return RunResult(outcome, orchestrator.json_outputs, orchestrator.node_states())
 
 
 def _prepare_workflow(neo: Neo4jOrchestrator, yaml_path: String, options: RunOptions) raises:
@@ -147,8 +149,8 @@ def _run_neo4j(yaml_path: String, options: RunOptions) raises -> RunResult:
                 ended_because = "it is waiting for a node that has not completed"
                 break
         neo.wait_for_database()
-        var succeeded = neo.report_failed_nodes(ended_because)
-        return RunResult(succeeded, neo.json_outputs(), neo.node_states())
+        var outcome = neo.report_outcome(ended_because)
+        return RunResult(outcome, neo.json_outputs(), neo.node_states())
     finally:
         neo.close()
 
@@ -174,8 +176,10 @@ def _run_neo4j_workers(yaml_path: String, options: RunOptions) raises -> RunResu
         var ended = pool.run(neo, processes, interrupts)
         processes.stop()
         wait_for_database(neo.driver, neo.reconnect_ms, interrupts.arrived)
-        var succeeded = neo.report_failed_nodes(ended.ended_because) and ended.had_workers
-        return RunResult(succeeded, neo.json_outputs(), neo.node_states())
+        var outcome = neo.report_outcome(ended.ended_because)
+        # A run that lost all its workers fails, even if none of its nodes did.
+        outcome.succeeded = outcome.succeeded and ended.had_workers
+        return RunResult(outcome, neo.json_outputs(), neo.node_states())
     except error:
         interrupts.ignore()
         var signal = interrupts.received()

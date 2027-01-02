@@ -32,6 +32,22 @@ struct NodeState(Copyable, Movable):
         return self.status == "PENDING" or self.status == "BLOCKED"
 
 
+struct RunOutcome(Copyable, Movable):
+    """How a run ended. Both the summary and the table of a sweep go by this."""
+
+    var succeeded: Bool  # No node failed.
+    var finished: Bool  # Nothing was cut short. Only says something if no node failed.
+
+    def __init__(out self, succeeded: Bool, finished: Bool):
+        self.succeeded = succeeded
+        self.finished = finished
+
+    def title(self) -> String:
+        if not self.succeeded:
+            return "WORKFLOW COMPLETED WITH FAILURES"
+        return "WORKFLOW COMPLETED SUCCESSFULLY" if self.finished else "WORKFLOW NOT FINISHED"
+
+
 def find_blockers(nodes: List[NodeState], edges: List[Hyperedge], feedback: List[Bool]) raises -> List[List[Int]]:
     """
     For each node, the positions of the failed nodes that keep it from running.
