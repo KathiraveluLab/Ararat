@@ -140,6 +140,24 @@ RETURN s.name, h.name, m.cpu, m.memory, m.bandwidth, h.available_cpu, h.availabl
 
 Placement is a model of the network: it does not move the service to another machine, or limit what its process uses.
 
+#### Switching the policy during a run
+
+`POST /policy` (see [Northbound HTTP Control Interface](#3-northbound-http-control-interface)) stores the new policy and, in the same transaction, chooses new hosts for the nodes that have not started. The reply says which ones moved. Here, `LATENCY_FIRST` had spread three equal nodes, and the first one had already run:
+
+```console
+$ curl -s localhost:8080/policy -d '{"policy": "CARBON_AWARE"}'
+{"policy": "CARBON_AWARE", "lambda_w": 0.5, "mu_w": 0.01, "eta_w": 0.0, "carbon_w": 10.0, "kappa_w": 0.0, "latency_ms": 21.4, "status": "updated", "moved": [{"node_id": 1, "name": "Detect", "from": "Berlin", "to": "Paris"}, {"node_id": 2, "name": "Report", "from": "Prague", "to": "Paris"}], "unplaced": []}
+```
+
+| Node | What the switch does |
+| --- | --- |
+| Waiting | It is placed by the new policy, in the order of the workflow file, next to what the other nodes reserve. |
+| Running, finished, failed or blocked | It keeps its host and what it reserves there. |
+| Runs again later, in the next round of a loop or after its worker was lost | It moves then. The worker prints `[Placement] CARBON_AWARE moved Node ...`. |
+| Fits on no host any more | It loses its host, is listed in `unplaced`, and still runs. |
+
+The weights `lambda_w`, `mu_w`, `eta_w`, `carbon_w` and `kappa_w` in the request replace those of the policy, for this and all later placements of the run. Sending the same policy and weights again moves nothing, but `unplaced` still lists every waiting node without a host. If the workflow was started without `--place`, or placed by a version of Ararat that did not save what a switch needs, the policy is stored and `note` says why no node moved.
+
 ### Passing data between services
 
 By default a hyperedge only says *when* a service may run. With `json_io: true` on both ends, it also carries the output of its sources to its destinations:
@@ -706,7 +724,7 @@ Most of the time of a short step is spent waiting for answers from Neo4j. A step
 | Save | Checks that the claim still holds, and saves the result, the execution record and the hyperedges that become active, all in one query. |
 | Commit | Makes the result and its record visible together. |
 
-A service adds one for each renewal of its claim. The end of a round of a loop adds two, or up to four if the loop has a goal. `tests/test_round_trips.py` checks these numbers, so that a new query in a step does not go unnoticed:
+A service adds one for each renewal of its claim. The end of a round of a loop adds two, or up to four if the loop has a goal. With `--place` it adds two more, to see whether the policy was switched. `tests/test_round_trips.py` checks these numbers, so that a new query in a step does not go unnoticed:
 
 ```bash
 ARARAT_RECOVERY_TEST_URI=bolt://localhost:7687 \
@@ -749,7 +767,7 @@ def run_api() raises:
 
 ## 3. Northbound HTTP Control Interface
 
-When Neo4j is running, `scripts/northbound_api.py` exposes `GET /health`, `GET /topology`, `POST /hotswap`, `GET /policy`, `POST /policy`, `GET /data/<node ID>`, and `GET /provenance` (Workflow Run RO-Crate JSON-LD) to inspect workflow state and provenance, switch active energy/carbon/cost placement policies, and commit atomic hyperedge updates over HTTP without restarting workers. Mutating `POST` routes enforce Bearer authentication when `ARARAT_API_TOKEN` (or `--api-token`) is set. Offline or live RO-Crate metadata can also be generated via `scripts/export_rocrate.py`.
+When Neo4j is running, `scripts/northbound_api.py` exposes `GET /health`, `GET /topology`, `POST /hotswap`, `GET /policy`, `POST /policy`, `GET /data/<node ID>`, and `GET /provenance` (Workflow Run RO-Crate JSON-LD) to inspect workflow state and provenance, switch active energy/carbon/cost placement policies and [move the waiting nodes](#switching-the-policy-during-a-run), and commit atomic hyperedge updates over HTTP without restarting workers. Mutating `POST` routes enforce Bearer authentication when `ARARAT_API_TOKEN` (or `--api-token`) is set. Offline or live RO-Crate metadata can also be generated via `scripts/export_rocrate.py`.
 
 `POST /hotswap` replaces the full hyperedge list. Send `{"edges": []}` to remove all hyperedges while keeping the service nodes.
 
@@ -770,7 +788,7 @@ pixi run python scripts/northbound_api.py --port 8080 \
   --workers 8 --request-timeout 10 --max-body-bytes 2097152
 ```
 
-Read requests can proceed concurrently. Policy updates and topology hot-swaps run one at a time within each API process, while their Neo4j transactions retain their existing commit behavior.
+Read requests can proceed concurrently. Policy updates and topology hot-swaps run one at a time within each API process, and each one is a single Neo4j transaction. A policy update that collides with a worker is tried again.
 
 Send POST bodies as UTF-8 JSON with one `Content-Length` header. The size limit includes UTF-8 bytes and any JSON whitespace. Clients using an HTTP library can pass a JSON body and let the library set the header.
 
@@ -779,7 +797,7 @@ Send POST bodies as UTF-8 JSON with one `Content-Length` header. The size limit 
 | `400 Bad Request` | Invalid body framing, incomplete body, or invalid JSON. |
 | `408 Request Timeout` | Reading a POST body timed out. |
 | `413 Content Too Large` | The declared body exceeds the configured size limit. |
-| `503 Service Unavailable` | All worker slots are in use or the database is unavailable. The JSON response identifies the cause when the connection can still carry a reply. |
+| `503 Service Unavailable` | All worker slots are in use, or the database is unavailable or too busy. The JSON response identifies the cause when the connection can still carry a reply. |
 
 ### Live concurrency test
 
@@ -804,6 +822,16 @@ Every attempt to run a node on Neo4j leaves an `:ExecutionRecord`, which `GET /p
 | Reused | the digests and sizes of the first execution, with `reused_from`, `reused_worker` and `reused_time` to name it | the action is called `Reuse an earlier result of ...` and has `ararat:reusedFrom` |
 
 Every record also has the `arguments` of the service and the `parameters` it used, in the crate as `ararat:arguments` and `ararat:parameters`.
+
+For a workflow that was started with `--place`, the record says where the node was placed at that time:
+
+| Record in Neo4j | In the exported crate | |
+| --- | --- | --- |
+| `host` | the action's `location`, a `Place` with the name of the host | Missing if no host had room, and for a reused result, because its service did not run. |
+| `policy` | `ararat:policy` | The policy that chose the host. After [a switch](#switching-the-policy-during-a-run) that is the old one for a node that was already running. |
+| `policy_weights` | `ararat:policyWeights`, such as `carbon_w=10.0` | The weights it used, in the order `lambda_w`, `mu_w`, `eta_w`, `carbon_w`, `kappa_w`. |
+
+Without `--place` there is no host, and `policy` is the one that was active when the node finished. `scripts/trace_data.py` shows the host and the policy next to each execution that has a host. With `--format json` it always gives the policy.
 
 The digest is of the exact bytes, so you can check a saved output against it:
 

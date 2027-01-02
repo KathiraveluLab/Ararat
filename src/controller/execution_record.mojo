@@ -7,6 +7,9 @@ def create_execution_record() -> String:
     Cypher that appends an immutable :ExecutionRecord to the node `n`, with a :USED relationship to
     each execution whose JSON output it read. It takes $record (see execution_record) and the
     variable `worker`, and leaves only `n`, in one row.
+    The record names the host the node was placed on, and the policy that chose it. That is not always
+    the active one, because a running node keeps its host when the policy is switched. A node that was
+    not placed has no host, and gets the active policy. A reused result has no host either: nothing ran.
     """
     return (
         "OPTIONAL MATCH (p:ControlPolicy {id: 'active'}) "
@@ -14,7 +17,10 @@ def create_execution_record() -> String:
         "node_id: n.id, node_name: n.name, worker_id: worker, "
         "status: $record.status, timestamp_utc: $record.timestamp_utc, output_sha256: $record.output_sha256, "
         "output_bytes: $record.output_bytes, platform: n.platform, image: n.image, "
-        "policy: coalesce(p.policy, 'LATENCY_FIRST'), failure_reason: $record.failure_reason, "
+        "policy: coalesce(n[$record.placement[0]], p.policy, 'LATENCY_FIRST'), "
+        "policy_weights: n[$record.placement[1]], "
+        "host: CASE WHEN $record.reused_from = '' THEN n[$record.placement[2]] END, "
+        "failure_reason: $record.failure_reason, "
         "failure_detail: $record.failure_detail, "
         "execution_id: n.execution_id, json_sha256: $record.json_sha256, json_bytes: $record.json_bytes, "
         "arguments: coalesce(n.arguments, ''), parameters: coalesce(n.parameters, ''), "
@@ -44,6 +50,8 @@ def execution_record(
     record["timestamp_utc"] = clock.datetime.now(clock.timezone.utc).isoformat()
     record["failure_reason"] = failure_reason
     record["failure_detail"] = failure_detail
+    # A graph that was never placed lacks these keys, which Neo4j would warn about.
+    record["placement"] = Python.list("placement_policy", "placement_weights", "placement_host")
 
     record["output_sha256"] = Python.none()
     record["output_bytes"] = Python.none()

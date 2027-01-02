@@ -218,7 +218,8 @@ class TestNeo4jWorkflow(ServiceTest):
         self.assertIn(FAILURE_REASONS["timed_out"], json.dumps(failed))
 
     def test_backup_cohort_takes_over_from_a_sensor_that_hangs(self):
-        _, output = self.run_main(self.fusion_with_a_sensor_that_hangs(), "--backend", "neo4j")
+        # Ready nodes start in any order, so leave enough iterations for all six.
+        _, output = self.run_main(self.fusion_with_a_sensor_that_hangs(), "--backend", "neo4j", "--iterations", 6)
         self.assert_backup_took_over(output)
         self.assertEqual([record["reason"] for record in self.records(1)], ["timed_out"])
 
@@ -226,7 +227,7 @@ class TestNeo4jWorkflow(ServiceTest):
         workflow = self.workflow([
             {"image": self.service("first", "")},
             {"image": self.service("hangs", HANG), "timeout_seconds": 1, "max_attempts": 2, "retry_delay_seconds": 0.5},
-        ])
+        ], [{"id": 1, "label": "NEXT", "source": 0, "destinations": [1]}])  # Ready nodes start in any order.
         self.assertEqual(self.run_main(workflow, "--backend", "neo4j", "--iterations", 1)[0], 0)
         self.assertEqual(self.starts("hangs"), [])
         code, output = self.run_main("--resume")
