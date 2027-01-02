@@ -30,6 +30,14 @@ def _read_yaml(path: String) raises -> PythonObject:
     return document^
 
 
+def _workflow_name(document: PythonObject, path: String) raises -> String:
+    """Only used in messages, so it can be anything."""
+    var name = document.get("workflow_name")
+    if name is None or String(name) == "":
+        return String(Python.import_module("os").path.basename(path))
+    return String(name)
+
+
 def _read_section(document: PythonObject, field: String, path: String, builtins: PythonObject) raises -> PythonObject:
     var value = document.get(field)
     if value is None:
@@ -339,12 +347,15 @@ struct WorkflowParser:
     """Loads and validates YAML workflow definitions."""
 
     var settings: Dict[String, String]  # Values that replace those of the file's parameters.
+    var workflow_name: String  # Of the file that was loaded last, or the name of the file if it has none.
 
     def __init__(out self):
         self.settings = Dict[String, String]()
+        self.workflow_name = ""
 
     def __init__(out self, settings: Dict[String, String]):
         self.settings = settings.copy()
+        self.workflow_name = ""
 
     def _validate_image_name(self, image: String) raises:
         """
@@ -512,4 +523,5 @@ struct WorkflowParser:
         self.validate_edge_references(nodes, edges)
         _report_data_flow(nodes, edges)
         var policy = self._parse_policy(document, builtins)
+        self.workflow_name = _workflow_name(document, yaml_path)
         return (nodes^, edges^, policy^)

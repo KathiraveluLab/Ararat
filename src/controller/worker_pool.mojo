@@ -2,6 +2,7 @@
 
 from std.collections import List
 from std.python import Python
+from src.controller.active_run import is_run_lost
 from src.controller.database_wait import wait_for_database
 from src.controller.neo4j_orchestrator import MAX_DATABASE_ERRORS, Neo4jOrchestrator
 from src.infra.interrupts import Interrupts
@@ -44,14 +45,15 @@ def read_workload(neo: Neo4jOrchestrator, limit: Int) raises -> Workload:
     """One query instead of a claim attempt by every idle worker."""
     var params = Python.dict()
     params["limit"] = limit
+    params["run_id"] = neo.run.run_id
     # Without edges or before the first claim, Neo4j would warn each time that it does not know a name yet.
     var session = neo.driver.session(notifications_min_severity="OFF")
     try:
         var row = session.run(
-            "MATCH (n:ServiceNode {status: 'PENDING'}) WHERE " + neo._ready_condition() +
+            "MATCH (n:ServiceNode {status: 'PENDING'}) WHERE " + neo._ready_condition() + neo.run.node_condition() +
             "WITH n LIMIT $limit WITH count(n) AS ready "
             "OPTIONAL MATCH (n:ServiceNode {status: 'RUNNING'}) "
-            "WHERE n.claim_token IS NOT NULL AND n.claim_expires_ms IS NOT NULL "
+            "WHERE n.claim_token IS NOT NULL AND n.claim_expires_ms IS NOT NULL " + neo.run.node_condition() +
             "WITH ready, n.claimed_by AS owner, n.claim_expires_ms > datetime.realtime().epochMillis AS valid "
             "WITH ready, collect(CASE WHEN valid THEN owner END) AS owners, count(CASE WHEN NOT valid THEN 1 END) AS expired "
             "RETURN ready, owners, expired, COUNT { (:ServiceNode {status: 'FAILED'}) } AS failed",
@@ -85,8 +87,17 @@ def serve(mut neo: Neo4jOrchestrator, channel: WorkerChannel, worker_id: String,
         except:
             pass  # The first pass waits for the database and says so.
         channel.tell(READY)
+        var run_id = channel.wait_for_run()
+        if run_id != "":
+            neo.run.work_for(run_id)
         while channel.wait_for_turn():
-            var completed = neo.run_orchestration_loop(worker_id, worker_slot)
+            var completed = False
+            try:
+                completed = neo.run_orchestration_loop(worker_id, worker_slot)
+            except error:
+                if not is_run_lost(String(error)):
+                    raise Error(String(error))
+                # The main process finds that out as well, and says it once for all workers.
             channel.tell(COMPLETED if completed else NOT_COMPLETED)
         neo.driver.close()
     except error:
@@ -197,7 +208,7 @@ struct WorkerPool(Movable):
         return None
 
     def run(
-        mut self, neo: Neo4jOrchestrator, mut processes: WorkerProcesses, interrupts: Interrupts
+        mut self, mut neo: Neo4jOrchestrator, mut processes: WorkerProcesses, interrupts: Interrupts
     ) raises -> PoolResult:
         """Returns once no worker is in a pass and none should start another one. Raises an error if interrupted."""
         var clock = Python.import_module("time")
@@ -234,17 +245,20 @@ struct WorkerPool(Movable):
             message += " If it had a claim, the node is recovered when that expires."
         print(message + " Workers left: " + String(processes.alive()))
 
-    def _look(mut self, neo: Neo4jOrchestrator, interrupts: Interrupts) raises -> Workload:
+    def _look(mut self, mut neo: Neo4jOrchestrator, interrupts: Interrupts) raises -> Workload:
         """Read the workload and find out about lost workers. Waits if the database went away."""
         var errors = 0
         while True:
             interrupts.check()
             try:
+                neo.run.stay()
                 var workload = read_workload(neo, len(self.members))
                 self._settle_lost(neo, workload)
                 return workload^
             except error:
                 interrupts.check()
+                if is_run_lost(String(error)):
+                    raise Error(String(error))
                 errors += 1
                 if errors == MAX_DATABASE_ERRORS:
                     raise Error(String(error))

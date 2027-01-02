@@ -829,24 +829,23 @@ def build_rocrate_provenance(
     }
 
 
-def get_provenance_neo4j(driver, workflow_name="Ararat Workflow", workflow_sha256=""):
+class WorkflowReplaced(RuntimeError):
+    """Another workflow was loaded while one was read, so what was read is not from one run."""
+
+
+def get_provenance_neo4j(driver, workflow_name="Ararat Workflow", workflow_sha256="", *, attempts=3):
     """
     Queries live Neo4j topology, policy, and immutable :ExecutionRecord lineage and returns
-    a Workflow Run RO-Crate JSON-LD provenance bundle alongside query latency.
+    a Workflow Run RO-Crate JSON-LD provenance bundle alongside query latency. Reads again if
+    another workflow is loaded meanwhile, and raises WorkflowReplaced after the last attempt.
     """
     t0 = time.perf_counter_ns()
     with driver.session() as session:
+        # What tells the run apart is read first here and last below, so a load in between is always noticed.
         workflow = session.run(
-            "MATCH (s:ServiceNode)-[:OUTFLOW]->(e:Hyperedge)-[:INFLOW]->(d:ServiceNode) "
-            "WITH e, collect(DISTINCT s.id) AS sources, min(s.id) AS source, "
-            "collect(DISTINCT d.id) AS destinations ORDER BY e.id "
-            "WITH collect({id: e.id, label: e.label, is_blocking: e.is_blocking, sources: sources, source: source, "
-            "destinations: destinations, until: e[$until], max_rounds: e[$max_rounds]}) AS edges "
-            "OPTIONAL MATCH (p:ControlPolicy {id: 'active'}) WITH edges, collect(p.policy)[0] AS policy "
-            "OPTIONAL MATCH (n:ServiceNode) WITH edges, policy, n ORDER BY n.id "
+            "OPTIONAL MATCH (n:ServiceNode) WITH n ORDER BY n.id "
             # A PENDING node can be ready between claims. Match the scheduler's ALL and ANY rules.
-            "WITH edges, policy, n, "
-            "     (n.status = 'RUNNING' OR (n.status = 'PENDING' AND ("
+            "WITH n, (n.status = 'RUNNING' OR (n.status = 'PENDING' AND ("
             "       (coalesce(n.join_mode, 'ALL') = 'ALL' "
             "        AND NOT EXISTS { MATCH (n)<-[:INFLOW]-(:Hyperedge {status: 'IDLE'}) }) "
             "       OR (n.join_mode = 'ANY' AND ("
@@ -854,10 +853,18 @@ def get_provenance_neo4j(driver, workflow_name="Ararat Workflow", workflow_sha25
             "         OR EXISTS { MATCH (n)<-[:INFLOW]-(:Hyperedge {status: 'ACTIVE'}) }"
             "       ))"
             "     ))) AS has_active_work "
-            "RETURN edges, policy, collect(CASE WHEN n IS NOT NULL THEN {id: n.id, name: n.name, platform: n.platform, "
+            "WITH collect(CASE WHEN n IS NOT NULL THEN {id: n.id, name: n.name, platform: n.platform, "
             "image: n.image, join_mode: coalesce(n.join_mode, 'ALL'), status: n.status} END) AS nodes, "
-            "coalesce(max(CASE WHEN has_active_work THEN 1 END), 0) = 1 AS run_is_active",
-            until="until", max_rounds="max_rounds",
+            "collect(CASE WHEN n IS NOT NULL THEN [elementId(n), n[$run_id]] END) AS loaded, "
+            "coalesce(max(CASE WHEN has_active_work THEN 1 END), 0) = 1 AS run_is_active "
+            "OPTIONAL MATCH (s:ServiceNode)-[:OUTFLOW]->(e:Hyperedge)-[:INFLOW]->(d:ServiceNode) "
+            "WITH nodes, loaded, run_is_active, e, collect(DISTINCT s.id) AS sources, min(s.id) AS source, "
+            "collect(DISTINCT d.id) AS destinations ORDER BY e.id "
+            "RETURN nodes, loaded, run_is_active, collect(CASE WHEN e IS NOT NULL THEN {id: e.id, label: e.label, "
+            "is_blocking: e.is_blocking, sources: sources, source: source, destinations: destinations, "
+            "until: e[$until], max_rounds: e[$max_rounds]} END) AS edges",
+            # An older version saved none of these, which Neo4j would warn about.
+            until="until", max_rounds="max_rounds", run_id="run_id",
         ).single()
         nodes, edges = workflow["nodes"], workflow["edges"]
         for edge in edges:
@@ -865,21 +872,30 @@ def get_provenance_neo4j(driver, workflow_name="Ararat Workflow", workflow_sha25
             for key in ("until", "max_rounds"):
                 if not edge.get(key):
                     edge.pop(key, None)
-        records = [dict(r) for r in session.run(
-            "MATCH (r:ExecutionRecord) "
-            "RETURN r.node_id AS node_id, r.node_name AS node_name, r.worker_id AS worker_id, "
-            "r.status AS status, r.timestamp_utc AS timestamp_utc, r.output_sha256 AS output_sha256, "
-            "r.output_bytes AS output_bytes, r.platform AS platform, r.image AS image, r.policy AS policy, "
-            "r.failure_reason AS failure_reason, r.execution_id AS execution_id, "
-            "r.json_sha256 AS json_sha256, r.json_bytes AS json_bytes, "
-            "r[$names[0]] AS arguments, r[$names[1]] AS parameters, "
-            "r[$names[2]] AS reused_from, r[$names[3]] AS reused_worker, r[$names[4]] AS reused_time, "
-            "[(r)-[:USED]->(used:ExecutionRecord) | used.execution_id] AS used_executions "
-            "ORDER BY r.timestamp_utc, r.node_id",
-            names=["arguments", "parameters", "reused_from", "reused_worker", "reused_time"],
-        )]
+        saved = session.run(
+            "OPTIONAL MATCH (r:ExecutionRecord) WITH r ORDER BY r.timestamp_utc, r.node_id "
+            "WITH collect(CASE WHEN r IS NOT NULL THEN {node_id: r.node_id, node_name: r.node_name, "
+            "worker_id: r.worker_id, status: r.status, timestamp_utc: r.timestamp_utc, output_sha256: r.output_sha256, "
+            "output_bytes: r.output_bytes, platform: r.platform, image: r.image, policy: r.policy, "
+            "failure_reason: r.failure_reason, execution_id: r.execution_id, "
+            "json_sha256: r.json_sha256, json_bytes: r.json_bytes, "
+            "arguments: r[$names[0]], parameters: r[$names[1]], "
+            "reused_from: r[$names[2]], reused_worker: r[$names[3]], reused_time: r[$names[4]], "
+            "used_executions: [(r)-[:USED]->(used:ExecutionRecord) | used.execution_id]} END) AS records "
+            "OPTIONAL MATCH (p:ControlPolicy {id: 'active'}) WITH records, collect(p.policy)[0] AS policy "
+            "OPTIONAL MATCH (n:ServiceNode) "
+            "RETURN records, policy, collect(CASE WHEN n IS NOT NULL THEN [elementId(n), n[$run_id]] END) AS loaded",
+            names=["arguments", "parameters", "reused_from", "reused_worker", "reused_time"], run_id="run_id",
+        ).single()
+    # A workflow that is loaded deletes the nodes and records of the one before. Neo4j can give its nodes the element
+    # IDs of those, so compare the run as well.
+    if set(map(tuple, saved["loaded"])) != set(map(tuple, workflow["loaded"])):
+        if attempts <= 1:
+            raise WorkflowReplaced("Another workflow was loaded while this one was read. Please retry.")
+        return get_provenance_neo4j(driver, workflow_name, workflow_sha256, attempts=attempts - 1)
+    records = saved["records"]
     latency_ms = round((time.perf_counter_ns() - t0) / 1e6, 3)
-    pol_info = {"policy": workflow["policy"] or "LATENCY_FIRST"}
+    pol_info = {"policy": saved["policy"] or "LATENCY_FIRST"}
     crate = build_rocrate_provenance(
         nodes, edges, records, pol_info, workflow_name, workflow_sha256, run_is_active=workflow["run_is_active"],
     )
@@ -1028,6 +1044,8 @@ def make_handler(driver, api_token=None, *, max_body_bytes=DEFAULT_LIMITS.max_bo
                 handle()
             except (ServiceUnavailable, SessionExpired) as exc:
                 self._send_503("Database unavailable", exc)
+            except WorkflowReplaced as exc:
+                self._send_503("The workflow is being replaced. Please retry.", exc)
             except AuthError as exc:
                 self._send_503("Cannot access database", exc)
             except ClientError as exc:

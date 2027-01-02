@@ -24,6 +24,7 @@ def _print_usage():
     print("  --iterations <N>              Iterations (memory) or service executions (neo4j), 5 by default")
     print("  --backend memory|neo4j        Where the state of the run is kept")
     print("  --place                       Place the services on the bundled topology (neo4j)")
+    print("  --replace                     Start even if another workflow is still running, and stop that one (neo4j)")
     print("  --stop-on-failure             Stop at the first failed node")
     print("  --workers <N>                 Run up to N services at the same time (neo4j), 1 by default")
     print("  --lease-ms <milliseconds>     How long a worker's claim lasts without renewal (neo4j)")
@@ -62,10 +63,11 @@ def main() raises:
         var option = String(args[idx])
         var value = String(args[idx + 1]) if idx + 1 < len(args) else String("")
         idx += 1
-        if option in ("--place", "--stop-on-failure", "--explain", "--no-reuse"):
+        if option in ("--place", "--stop-on-failure", "--explain", "--no-reuse", "--replace"):
             options.place_topology = options.place_topology or option == "--place"
             options.stop_on_failure = options.stop_on_failure or option == "--stop-on-failure"
             options.use_saved = options.use_saved and option != "--no-reuse"
+            options.replace = options.replace or option == "--replace"
             explain_only = explain_only or option == "--explain"
             continue
         if option == "--resume" or (options.resume and not option.startswith("--")):

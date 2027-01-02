@@ -47,6 +47,7 @@ Ararat decouples the **Control Plane** (graph-native orchestration state and rou
 
 - **Neo4j-Native Control Plane**: Directed Hypergraph topologies (`:ServiceNode`, `:Hyperedge`, `:OUTFLOW`, `:INFLOW`) and physical host/link graphs (`:NetworkNode`, `:LINK`, `:MAPPED_TO`) reside directly in Neo4j.
 - **Stateless Concurrent Workers**: Workers claim `PENDING` nodes atomically with renewable leases. Expired claims fail or replay once if the node opts in. `--workers 4` runs up to four independent services of one run at the same time. See [running services at the same time](docs/USER-GUIDE.md#running-independent-services-at-the-same-time) and [worker recovery](docs/USER-GUIDE.md#recovering-after-a-neo4j-worker-exits).
+- **Protected Runs**: A workflow in Neo4j is not replaced while it is still running, unless you ask for it with `--replace`. See [starting a workflow while another one runs](docs/USER-GUIDE.md#starting-a-workflow-while-another-one-runs).
 - **Graph Analysis of Any Depth**: Loops, and the nodes that a failure holds back, are found by searching the saved hypergraph, without a limit on the length of a path.
 - **Directed Hypergraphs (DHG)**: Natively supports 1-to-many fan-out hyperedges and directed cycles (dicycles), distinguishing synchronous blocking edges from asynchronous thin edges.
 - **Zero-Downtime Hot-Swapping**: Atomic Cypher transactions update `:Hyperedge` routes at runtime without restarting active workers or service processes.

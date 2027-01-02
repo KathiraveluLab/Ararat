@@ -6,12 +6,13 @@ from std.python import Python, PythonObject
 from src.infra.launcher import failure_cause, stop_marked_services
 
 
-# What a worker tells the main process, and the only thing the main process tells a worker.
+# What a worker tells the main process, and what the main process tells a worker.
 comptime READY = "r"
 comptime COMPLETED = "+"
 comptime NOT_COMPLETED = "-"
 comptime ENDED = "x"  # Not sent: the connection of a worker closes when its process ends.
 comptime GO = "g"
+comptime RUN_ID_BYTES = 36  # Before the first GO. It is a UUID.
 
 comptime _INTERRUPT = -1  # Marks the socket in the selector that belongs to no worker.
 
@@ -32,6 +33,11 @@ struct WorkerChannel(Movable):
 
     def __init__(out self, socket: PythonObject):
         self._socket = socket
+
+    def wait_for_run(self) raises -> String:
+        """Block until the main process has a workflow, and return its run ID. Empty if this worker should end."""
+        var id = self._socket.recv(RUN_ID_BYTES, Python.import_module("socket").MSG_WAITALL)
+        return String(id.decode()) if len(id) == RUN_ID_BYTES else String("")
 
     def wait_for_turn(self) raises -> Bool:
         """Block until the main process wants one more pass. False if this worker should end."""
@@ -146,10 +152,20 @@ struct WorkerProcesses(Movable):
     def _marker(self, worker: Int) -> String:
         return "ARARAT_WORKER_" + self.run_id + "_" + String(worker)
 
+    def tell_run(self, run_id: String) raises:
+        """Tell every worker which run it belongs to. None of them starts a pass before it knows."""
+        if run_id.byte_length() != RUN_ID_BYTES:
+            raise Error("[Workers] Not a run ID: " + run_id)
+        for k in range(len(self._processes)):
+            self._send(k, run_id)
+
     def go(self, worker: Int) raises:
         """Let a worker do one pass."""
+        self._send(worker, GO)
+
+    def _send(self, worker: Int, text: String) raises:
         try:
-            _ = self._processes[worker].socket.sendall(PythonObject(GO).encode())
+            _ = self._processes[worker].socket.sendall(PythonObject(text).encode())
         except:
             pass  # It has just ended, which next_events will report.
 

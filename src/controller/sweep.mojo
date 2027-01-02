@@ -203,8 +203,13 @@ def run_sweep(
     if csv_path != "":
         _write_csv(csv_path, List[List[String]]())  # Fails now if the file cannot be written.
 
+    # In Neo4j, the sweep holds the database from its first run to its last.
+    var member = String(Python.import_module("uuid").uuid4())
     var results = List[RunResult]()
     for c in range(len(runs)):
+        runs[c].member = member
+        runs[c].more_follow = c + 1 < len(runs)
+        runs[c].replace = options.replace and c == 0
         var title = "[Sweep] Run " + String(c + 1) + " of " + String(len(runs)) + ":"
         for a in range(len(axes)):
             title += " " + axes[a].name + "=" + combinations[c][axes[a].name]

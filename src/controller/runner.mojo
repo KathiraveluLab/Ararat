@@ -26,6 +26,9 @@ struct RunOptions(Copyable, Movable):
     var reconnect_ms: Int
     var use_saved: Bool  # Take saved results of nodes that set reuse.
     var settings: Dict[String, String]  # Parameter name -> value for this run.
+    var replace: Bool  # Load the workflow even if the saved one is still running (neo4j).
+    var member: String  # Set by a sweep: its runs follow each other without letting another workflow in between.
+    var more_follow: Bool  # Set by a sweep: this is not its last run.
     var workers: Int  # How many services may run at the same time (neo4j).
 
     def __init__(out self, iterations: Int = 5, backend: String = "memory"):
@@ -38,6 +41,9 @@ struct RunOptions(Copyable, Movable):
         self.reconnect_ms = 60_000
         self.use_saved = True
         self.settings = Dict[String, String]()
+        self.replace = False
+        self.member = ""
+        self.more_follow = False
         self.workers = 1
 
     def check(self, yaml_path: String) raises:
@@ -51,6 +57,8 @@ struct RunOptions(Copyable, Movable):
                 raise Error("[Configuration Error] --resume requires the Neo4j backend and cannot be combined with --place.")
             if len(self.settings) > 0:
                 raise Error("[Configuration Error] --resume continues with the parameters of the saved workflow and cannot be combined with --set.")
+            if self.replace:
+                raise Error("[Configuration Error] --resume continues the saved workflow and cannot be combined with --replace.")
             return
         if not (yaml_path.endswith(".yaml") or yaml_path.endswith(".yml")):
             raise Error("[Security Error] Workflow file must have a .yaml or .yml extension: " + yaml_path)
@@ -115,20 +123,24 @@ def run(yaml_path: String, options: RunOptions) raises -> RunResult:
     return RunResult(succeeded, orchestrator.json_outputs, orchestrator.node_states())
 
 
-def _prepare_workflow(neo: Neo4jOrchestrator, yaml_path: String, options: RunOptions) raises:
+def _prepare_workflow(mut neo: Neo4jOrchestrator, yaml_path: String, options: RunOptions) raises:
     if not options.resume:
-        neo.initialize_workflow_from_yaml(yaml_path, options.place_topology, options.settings)
-    elif not neo.has_workflow():
+        neo.initialize_workflow_from_yaml(yaml_path, options.place_topology, options.settings, options.replace)
+    elif not neo.join_workflow():
         raise Error("[Configuration Error] There is no saved Neo4j workflow to resume.")
 
 
 def _run_neo4j(yaml_path: String, options: RunOptions) raises -> RunResult:
     var neo = _connect(options)
     try:
-        _prepare_workflow(neo, yaml_path, options)
-
         # Provenance has to tell a worker that was lost from the one that took over.
         var worker_id = "cli-worker-" + String(Python.import_module("uuid").uuid4().hex[:8])
+        neo.run.worker_id = worker_id
+        if options.member != "":
+            neo.run.member = options.member
+            neo.run.wait_for_helpers()
+        _prepare_workflow(neo, yaml_path, options)
+
         var clock = Python.import_module("time")
         var completed = 0
         # A resumed graph can already have failed nodes. Only a new one should stop this run.
@@ -148,7 +160,12 @@ def _run_neo4j(yaml_path: String, options: RunOptions) raises -> RunResult:
                 break
         neo.wait_for_database()
         var succeeded = neo.report_failed_nodes(ended_because)
-        return RunResult(succeeded, neo.json_outputs(), neo.node_states())
+        var result = RunResult(succeeded, neo.json_outputs(), neo.node_states())
+        neo.run.check()
+        if options.more_follow:
+            neo.run.stay(now=True)
+            neo.run.keep = True
+        return result^
     finally:
         neo.close()
 
@@ -168,14 +185,18 @@ def _run_neo4j_workers(yaml_path: String, options: RunOptions) raises -> RunResu
                 serve(neo, channel.value(), ids[k], k)
         print("[Workers] Started " + String(len(ids)) + " workers, " + ids[0] + " to " + ids[len(ids) - 1])
 
+        neo.run.worker_id = "cli-worker-" + processes.run_id
         _prepare_workflow(neo, yaml_path, options)
+        processes.tell_run(neo.run.run_id)
         var failed_before = neo.failed_node_count() if options.stop_on_failure else 0
         var pool = WorkerPool(ids, options.iterations, options.stop_on_failure, failed_before)
         var ended = pool.run(neo, processes, interrupts)
         processes.stop()
         wait_for_database(neo.driver, neo.reconnect_ms, interrupts.arrived)
         var succeeded = neo.report_failed_nodes(ended.ended_because) and ended.had_workers
-        return RunResult(succeeded, neo.json_outputs(), neo.node_states())
+        var result = RunResult(succeeded, neo.json_outputs(), neo.node_states())
+        neo.run.check()
+        return result^
     except error:
         interrupts.ignore()
         var signal = interrupts.received()

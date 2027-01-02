@@ -317,6 +317,8 @@ class _Session:
             self.claimed = True
             return _Result([{"id": 0, "name": "Worker", "platform": "local", "image": IMAGE,
                              "claim_token": "test-claim", "json_io": False}])
+        if query.endswith("RETURN r.run_id AS run_id"):  # The run of this worker is still the one that is loaded.
+            return _Result([{"run_id": params["run_id"]}])
         if "SET n.claim_expires_ms = now + $lease_ms" in query:
             return _Result([{"id": 0}])
         if "RETURN n.claimed_by AS worker" in query:
@@ -343,7 +345,7 @@ class _Driver:
     def verify_connectivity(self):
         pass
 
-    def session(self):
+    def session(self, **config):
         return _Session()
 
     def close(self):
@@ -523,11 +525,12 @@ class _FakeNeo4j:
             return _FakeResult([])
         if "AS run_is_active" in query:
             return _FakeResult([{"nodes": [dict(node) for node in self.nodes], "edges": [dict(edge) for edge in self.edges],
-                                 "policy": self.policy and self.policy["policy"], "run_is_active": False}])
+                                 "loaded": [[str(node["id"]), "run"] for node in self.nodes], "run_is_active": False}])
+        if "ExecutionRecord" in query:
+            return _FakeResult([{"records": self.records, "policy": self.policy and self.policy["policy"],
+                                 "loaded": [[str(node["id"]), "run"] for node in self.nodes]}])
         if "ControlPolicy" in query:
             return _FakeResult([self.policy] if self.policy else [])
-        if "ExecutionRecord" in query:
-            return _FakeResult(self.records)
         if " AS edge_elements" in query:
             return _FakeResult([{"node_elements": [str(node["id"]) for node in self.nodes],
                                  "edge_elements": [str(edge["id"]) for edge in self.edges]}])

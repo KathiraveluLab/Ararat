@@ -437,7 +437,7 @@ class TestWorkers(ProgramTest):
         ):
             with self.subTest(name):
                 self.log.unlink(missing_ok=True)
-                process, output = self.start_workers(nodes, (), 4)
+                process, output = self.start_workers(nodes, (), 4, 100, "--replace")
                 self.wait_for(lambda: len(self.notes("ready")) == 2, "the services did not start")
                 workers = self.worker_pids(process)
                 self.assertEqual(len(workers), 4)
@@ -474,7 +474,7 @@ class TestWorkers(ProgramTest):
         for round_number in range(12):
             with self.subTest(round_number):
                 self.log.unlink(missing_ok=True)
-                process, output = self.start_workers(nodes, (), 6, 200)
+                process, output = self.start_workers(nodes, (), 6, 200, "--replace")
                 self.wait_for(lambda: self.notes(), "no service started")
                 time.sleep(rng.random() / 2)
                 number = rng.choice((signal.SIGINT, signal.SIGTERM))
@@ -497,7 +497,7 @@ class TestWorkers(ProgramTest):
                 proxy.cut()
                 proxy.answers = True
                 proxy.restore()
-                process, output = self.start_workers(nodes, (), 3)
+                process, output = self.start_workers(nodes, (), 3, 100, "--replace")
                 self.wait_for(lambda: self.notes("start").count("n0"), "the service did not start")
                 workers = self.worker_pids(process)
                 fail()
