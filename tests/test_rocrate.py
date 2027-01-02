@@ -223,8 +223,9 @@ class TestRunProvenance(unittest.TestCase):
         nodes = [dict(NODES[0], status="COMPLETED"), dict(NODES[1], status="PENDING")]
         driver = MagicMock()
         session = driver.session.return_value.__enter__.return_value
-        workflow = FakeResult([{"nodes": nodes, "edges": EDGES[:1], "policy": None, "run_is_active": True}])
-        session.run.side_effect = [workflow, RECORDS[:1]]
+        workflow = FakeResult([{"nodes": nodes, "edges": EDGES[:1], "loaded": [], "run_is_active": True}])
+        records = FakeResult([{"records": RECORDS[:1], "policy": None, "loaded": []}])
+        session.run.side_effect = [workflow, records]
 
         graph = by_id(get_provenance_neo4j(driver))
 
