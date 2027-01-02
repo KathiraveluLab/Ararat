@@ -518,18 +518,40 @@ def apply_hotswap_neo4j(driver, edges):
             # An empty swap on an empty graph must not touch a concurrent first load.
             tx.commit()
             return round((time.perf_counter_ns() - t0) / 1e6, 3)
-        progress = {row["id"]: (row["rounds"], row["ended"]) for row in tx.run(
+        previous_edges = {row["id"]: row for row in tx.run(
             "MATCH (e:Hyperedge) "
-            "WITH e, e.id AS id, coalesce(e[$names[0]], 0) AS rounds, coalesce(e[$names[1]], '') AS ended "
+            "WITH e, e.id AS id, coalesce(e[$names[0]], 0) AS rounds, "
+            "coalesce(e[$names[1]], '') AS ended, coalesce(e[$names[2]], '') AS until, "
+            "coalesce(e[$names[3]], '') AS last_value, coalesce(e[$names[4]], false) AS feedback, "
+            "[(s:ServiceNode)-[:OUTFLOW]->(e) | s.id] AS sources, "
+            "[(e)-[:INFLOW]->(d:ServiceNode) | d.id] AS destinations "
             "DETACH DELETE e "
-            "WITH id, rounds, ended WHERE rounds > 0 RETURN id, rounds, ended",
-            names=["rounds", "loop_ended"],  # As parameters, so that Neo4j does not warn before the first loop.
+            "RETURN id, rounds, ended, until, last_value, feedback, sources, destinations",
+            names=["rounds", "loop_ended", "until", "last_value", "is_feedback"],
         )}
+        # Even an upstream reroute can change the input to the node that supplies the reading.
+        same_routing = (
+            any(edge["last_value"] for edge in previous_edges.values())
+            and len(previous_edges) == len(edges)
+            and all(
+                (saved := previous_edges.get(edge["id"])) is not None
+                and saved["feedback"] == (edge["id"] in feedback_ids)
+                and sorted(saved["sources"]) == sorted(_edge_sources(edge))
+                and sorted(saved["destinations"]) == sorted(edge["destinations"])
+                for edge in edges
+            )
+        )
         rows = []
         for edge in edges:
-            sources = edge["sources"] if edge.get("sources") is not None else [edge["source"]]
+            sources = [int(node_id) for node_id in _edge_sources(edge)]
             is_feedback = edge["id"] in feedback_ids
-            rounds, ended = progress.get(edge["id"], (0, "")) if is_feedback else (0, "")
+            previous = previous_edges.get(edge["id"], {}) if is_feedback else {}
+            goal = edge.get("until")
+            last_value = ""
+            if same_routing and previous.get("last_value") and previous["until"] and goal is not None:
+                # For a single source, an omitted "node" means that source.
+                if {"node": sources[0], **json.loads(previous["until"])} == {"node": sources[0], **goal}:
+                    last_value = previous["last_value"]
             rows.append({
                 "id": int(edge["id"]),
                 "label": str(edge["label"]),
@@ -537,11 +559,12 @@ def apply_hotswap_neo4j(driver, edges):
                 "is_blocking": bool(edge.get("is_blocking", True)),
                 "is_feedback": is_feedback,
                 "override": edge.get("is_feedback"),
-                "until": "" if edge.get("until") is None else json.dumps(edge["until"], ensure_ascii=False),
+                "until": "" if goal is None else json.dumps(goal, ensure_ascii=False),
                 "max_rounds": edge.get("max_rounds") or 0,
-                "rounds": rounds,
-                "ended": ended,
-                "sources": [int(node_id) for node_id in sources],
+                "rounds": previous.get("rounds", 0),
+                "ended": previous.get("ended", ""),
+                "last_value": last_value,
+                "sources": sources,
                 "destinations": [int(node_id) for node_id in edge["destinations"]],
             })
         # One statement for all hyperedges, the same as in replace_edges in src/controller/edge_store.mojo.
@@ -550,7 +573,7 @@ def apply_hotswap_neo4j(driver, edges):
             "CREATE (e:Hyperedge {id: edge.id, label: edge.label, status: edge.status, "
             "is_blocking: edge.is_blocking, is_feedback: edge.is_feedback, "
             "is_feedback_override: edge.override, ack_status: 'NONE', until: edge.until, "
-            "max_rounds: edge.max_rounds, rounds: edge.rounds, loop_ended: edge.ended, last_value: ''}) "
+            "max_rounds: edge.max_rounds, rounds: edge.rounds, loop_ended: edge.ended, last_value: edge.last_value}) "
             "WITH e, edge UNWIND edge.sources AS id MATCH (n:ServiceNode {id: id}) CREATE (n)-[:OUTFLOW]->(e) "
             "WITH DISTINCT e, edge UNWIND edge.destinations AS id MATCH (n:ServiceNode {id: id}) CREATE (e)-[:INFLOW]->(n) "
             # Feedback edges already start ACTIVE. Keep their bootstrap state.

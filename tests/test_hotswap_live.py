@@ -273,6 +273,38 @@ class TestLiveHotSwap(unittest.TestCase):
         self.assertIn("CLAIM none", output)
         self.assertEqual(self.edge_states(), {11: ("IDLE", "NONE")})
 
+    def test_swap_keeps_a_loop_reading_only_for_the_same_routing_and_goal(self):
+        forward = self.edge(10, [0], 1, 2)
+        goal = {"node": 1, "field": "x", "at_least": 0, "settles_within": 1}
+        feedback = self.edge(20, [1, 2], 0, is_feedback=True, until=goal, max_rounds=5)
+        equivalent = dict(feedback, sources=[2, 1], label="Renamed", max_rounds=7,
+                          until={"settles_within": 1.0, "at_least": 0, "field": "x", "node": 1})
+        cases = (
+            ("reordered endpoints and goal keys", [equivalent, dict(forward, destinations=[2, 1])], "0"),
+            ("new producer", [forward, dict(feedback, until=dict(goal, node=2))], ""),
+            ("new field", [forward, dict(feedback, until=dict(goal, field="y"))], ""),
+            ("new threshold", [forward, dict(feedback, until=dict(goal, settles_within=2))], ""),
+            ("removed goal", [forward, {key: value for key, value in feedback.items() if key != "until"}], ""),
+            ("rerouted input", [dict(forward, destinations=[1]), feedback], ""),
+        )
+        for backend in ("python", "mojo"):
+            for case, replacement, expected in cases:
+                with self.subTest(backend=backend, case=case):
+                    self.seed(["PENDING"] * 3)
+                    self.driver.execute_query(
+                        "MATCH (n:ServiceNode) WHERE n.id IN [1, 2] SET n.json_fields = $fields",
+                        fields=json.dumps({"x": "number", "y": "number"}),
+                    )
+                    self.swap("python", [forward, feedback])
+                    self.driver.execute_query(
+                        "MATCH (e:Hyperedge {id: 20}) SET e.rounds = 1, e.last_value = '0'",
+                    )
+                    self.swap(backend, replacement)
+                    state = self.driver.execute_query(
+                        "MATCH (e:Hyperedge {id: 20}) RETURN e.rounds AS rounds, e.last_value AS value"
+                    ).records[0]
+                    self.assertEqual(dict(state), {"rounds": 1, "value": expected})
+
     def test_invalid_replacement_preserves_existing_graph(self):
         for backend, error in (("python", ValueError), ("mojo", subprocess.CalledProcessError)):
             with self.subTest(backend=backend):

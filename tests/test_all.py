@@ -680,7 +680,7 @@ class TestNorthboundEndpoints(_NorthboundServer):
 
     def test_post_hotswap_stores_loop_goals_and_keeps_the_count(self):
         self.driver.nodes[1]["json_fields"] = '{"error": "number"}'
-        self.driver.loops = [{"id": 2, "rounds": 4, "ended": ""}]
+        self.driver.loops = [{"id": 2, "rounds": 4, "ended": "", "last_value": ""}]
         goal = {"field": "error", "at_most": 0.5}
         forward, back = self.LOOP
         code, body = self._request("/hotswap", {"edges": [forward, {**back, "until": goal, "max_rounds": 9}]})

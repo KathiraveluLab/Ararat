@@ -321,6 +321,7 @@ With `--backend neo4j`:
 - Nodes after the loop run once the loop has ended, with the output of its last round.
 - A loop inside another one starts counting again in each round of the outer loop.
 - The count is stored on the hyperedge, so `--resume` and further workers continue it. A hot-swap keeps it if the hyperedge keeps its ID.
+- A hot-swap keeps the previous reading for `settles_within` when the routing, chosen feedback edges, and goal stay the same. If any of these change, the comparison starts with the next reading.
 - A loop that has ended does not start again. Load the workflow again to run it once more.
 
 With `--backend memory` every iteration runs the whole workflow, including the nodes after the loop. The run ends after the first iteration in which every loop has reached its goal or limit. A loop without either never ends, so then `--iterations` decides.
