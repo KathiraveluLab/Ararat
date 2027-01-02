@@ -134,15 +134,18 @@ struct ActiveRun(Movable):
         """
         self._prepare()
         if not replace:
-            # Usually this is the answer already, without making the busy workers wait.
-            self._refuse_if_active(self._run(self._activity(), self._parameters()))
+            # Usually this is the answer already, without making the busy workers wait. Without a lock, a run that is
+            # just being replaced by the next one of a sweep has lost its name, so then the check below decides.
+            var activity = self._run(self._activity(), self._parameters())
+            if _name(activity) != "":
+                self._refuse_if_active(activity)
         var tx = self._begin(session, lock_nodes=True)
         try:
             var activity = Python.import_module("builtins").list(tx.run(self._activity(), self._parameters()))
             if not replace:
                 self._refuse_if_active(activity)
             elif len(activity) > 0:
-                print("[Neo4j Orchestrator] Replacing " + self._saved_name() + ", which was still running: " + _describe(activity))
+                print("[Neo4j Orchestrator] Replacing " + _title(activity) + ", which was still running: " + _describe(activity))
             tx.run("MATCH (w:RunWorker) DELETE w").consume()
             tx.run("MATCH (r:WorkflowRun) DELETE r").consume()
             self.loading = _create_run(tx, self._parameters(), nodes, workflow_name)
@@ -332,7 +335,8 @@ struct ActiveRun(Movable):
             message += ", '" + self.workflow_name + "',"
         message += " is no longer in the database"
         var other = Python.import_module("builtins").list(session.run(
-            "MATCH (r:WorkflowRun) WHERE r.run_id <> $run_id RETURN r.workflow_name AS name LIMIT 1", self._parameters()
+            "MATCH (r:WorkflowRun) WHERE r.run_id <> $run_id RETURN coalesce(r.workflow_name, '') AS name LIMIT 1",
+            self._parameters(),
         ))
         if len(other) > 0 and String(other[0]["name"]) != "":
             message += ": '" + String(other[0]["name"]) + "' has replaced it"
@@ -343,26 +347,24 @@ struct ActiveRun(Movable):
     def _activity(self) -> String:
         """
         Cypher for what still goes on, apart from this process being present. A claim counts by itself, because older
-        versions and programs that call claim_next_ready_node() have nothing else.
+        versions and programs that call claim_next_ready_node() have nothing else. Each row names its workflow, because
+        a second query could already find another one.
         """
         return (
             "MATCH (n:ServiceNode {status: 'RUNNING'}) "
             "WHERE n.claim_token IS NOT NULL AND n.claim_expires_ms > datetime.realtime().epochMillis "
-            "RETURN 'Node ' + toString(n.id) + ' (' + coalesce(n.name, '') + ') is claimed by ' "
+            "OPTIONAL MATCH (r:WorkflowRun {run_id: n.run_id}) "
+            "RETURN coalesce(r.workflow_name, '') AS name, "
+            "'Node ' + toString(n.id) + ' (' + coalesce(n.name, '') + ') is claimed by ' "
             "+ coalesce(n.claimed_by, 'a worker') AS what, n.claim_expires_ms - datetime.realtime().epochMillis AS left_ms "
             "ORDER BY n.id "
             "UNION ALL "
             "MATCH (w:RunWorker) WHERE w.member <> $member AND w.expires_ms > datetime.realtime().epochMillis "
-            "AND EXISTS { MATCH (r:WorkflowRun) WHERE r.run_id = w.run_id } "
-            "RETURN CASE w.worker_id WHEN '' THEN 'a worker' ELSE w.worker_id END + ' (' + w.place + ') is working on it' "
+            "MATCH (r:WorkflowRun {run_id: w.run_id}) "
+            "RETURN coalesce(r.workflow_name, '') AS name, "
+            "CASE w.worker_id WHEN '' THEN 'a worker' ELSE w.worker_id END + ' (' + w.place + ') is working on it' "
             "AS what, w.expires_ms - datetime.realtime().epochMillis AS left_ms ORDER BY what"
         )
-
-    def _saved_name(self) raises -> String:
-        var rows = self._run("MATCH (r:WorkflowRun) RETURN coalesce(r.workflow_name, '') AS name LIMIT 1", Python.dict())
-        if len(rows) == 0 or String(rows[0]["name"]) == "":
-            return "the workflow in this database"
-        return "'" + String(rows[0]["name"]) + "'"
 
     def _refuse_if_active(self, activity: PythonObject) raises:
         if len(activity) == 0:
@@ -371,10 +373,22 @@ struct ActiveRun(Movable):
         for i in range(len(activity)):
             left_ms = max(left_ms, Int(py=activity[i]["left_ms"]))
         raise Error(
-            "[Run Error] Not started, because " + self._saved_name() + " is still running: " + _describe(activity)
+            "[Run Error] Not started, because " + _title(activity) + " is still running: " + _describe(activity)
             + ". Wait until it has ended, or use --replace (replace=True in Mojo) to stop it and delete its results. "
             "If its workers were killed, it no longer counts as running in " + String((left_ms + 999) // 1000) + " s."
         )
+
+
+def _name(activity: PythonObject) raises -> String:
+    for i in range(len(activity)):
+        if String(activity[i]["name"]) != "":
+            return String(activity[i]["name"])
+    return ""
+
+
+def _title(activity: PythonObject) raises -> String:
+    var name = _name(activity)
+    return "'" + name + "'" if name != "" else "the workflow in this database"  # Of an older version.
 
 
 def _describe(activity: PythonObject) raises -> String:
