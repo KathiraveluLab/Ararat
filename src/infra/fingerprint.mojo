@@ -24,7 +24,8 @@ def _hash_file(path: PythonObject) raises -> String:
 
 def _imported_modules(source: PythonObject) raises -> PythonObject:
     """
-    The modules a Python file imports, also inside functions, with the packages around them. Must find what
+    The modules a Python file imports, also inside functions, with the packages around them, as (level, name).
+    The level is the number of dots before the name, so it is 0 for an absolute import. Must find what
     imported_modules in scripts/run_bundle.py finds, so that a bundle holds the files a result depends on.
     """
     var ast = Python.import_module("ast")
@@ -37,20 +38,20 @@ def _imported_modules(source: PythonObject) raises -> PythonObject:
         return names^  # Not Python. The file itself still counts.
     for item in ast.walk(tree):
         var prefix = String("")
+        var level = PythonObject(0)
         if builtins.isinstance(item, ast.ImportFrom):
+            level = item.level
             if item.module is not None:
-                prefix = String(item.module)
-                names.add(prefix)
-                prefix += "."
+                prefix = String(item.module) + "."
         elif not builtins.isinstance(item, ast.Import):
             continue
         for entry in item.names:
-            names.add(prefix + String(entry.name))
+            names.add(Python.tuple(level, prefix + String(entry.name)))
     var parts = builtins.set()
-    for name in names:
-        var pieces = name.split(".")
+    for entry in names:
+        var pieces = entry[1].split(".")
         for i in range(1, len(pieces) + 1):
-            parts.add(PythonObject(".").join(pieces[:i]))
+            parts.add(Python.tuple(entry[0], PythonObject(".").join(pieces[:i])))
     return builtins.sorted(parts)
 
 
@@ -58,32 +59,47 @@ def _collect_script(script: String) raises -> PythonObject:
     """
     A local script and the modules next to it or in the folders above it that it imports: path -> digest.
     Paths below the working directory are relative, so that workers in different checkouts agree.
+    The dots of a relative import name one folder, counted from where Python found the importing file. If that
+    is a link, it is not the folder of the file itself. Must find what collect_script in scripts/run_bundle.py finds.
     """
     var pathlib = Python.import_module("pathlib")
     var root = pathlib.Path.cwd().resolve()
     var digests = Python.dict()
+    var seen = Python.import_module("builtins").set()
     var waiting = Python.list(pathlib.Path(script).resolve())
     while len(waiting) > 0:
-        var file = waiting.pop()
+        var place = waiting.pop()
+        if place in seen:
+            continue
+        seen.add(place)
+        var file = place.resolve()
         var inside = Bool(file.is_relative_to(root))
         var name = file.relative_to(root).as_posix() if inside else file.as_posix()
-        if name in digests:
-            continue
         var source = file.read_bytes()
         digests[name] = _sha256(source)
         if String(file.suffix) != ".py":
             continue
-        for module in _imported_modules(source):
-            var relative = module.replace(".", "/")
+        for entry in _imported_modules(source):
+            var level = Int(py=entry[0])
+            var relative = entry[1].replace(".", "/")
             var folder = file.parent
+            if level > 0:
+                var above = place.parents
+                if level > len(above):
+                    continue
+                folder = above[level - 1]
+                if Bool(place.is_relative_to(root)) and not Bool(folder.is_relative_to(root)):
+                    continue
             while True:
                 var found = folder.joinpath(relative + ".py")
-                if not Bool(found.is_file()):
-                    found = folder.joinpath(relative, "__init__.py")
+                var package = folder.joinpath(relative, "__init__.py")
+                # Python prefers the package.
+                if not Bool(found.is_file()) or (level > 0 and Bool(package.is_file())):
+                    found = package
                 if Bool(found.is_file()):
-                    waiting.append(found.resolve())
+                    waiting.append(found)
                     break
-                if not inside or Bool(folder == root):
+                if level > 0 or not inside or Bool(folder == root):
                     break
                 folder = folder.parent
     return digests^
