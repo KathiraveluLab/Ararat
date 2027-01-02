@@ -770,7 +770,7 @@ struct Neo4jOrchestrator:
         var rows = Python.import_module("builtins").list(session.run(
             "MATCH (e:Hyperedge) RETURN e.id AS id, e.label AS label, coalesce(e.is_feedback, false) AS is_feedback, "
             "[(source:ServiceNode)-[:OUTFLOW]->(e) | source.id] AS sources, "
-            "[(e)-[:INFLOW]->(target:ServiceNode) | target.id] AS targets"
+            "[(e)-[:INFLOW]->(target:ServiceNode) | target.id] AS targets ORDER BY e.id"
         ))
         var edges = List[Hyperedge]()
         var feedback = List[Bool]()
